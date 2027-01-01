@@ -27,6 +27,7 @@ mod crew;
 mod endpoint;
 mod imports;
 mod memory;
+mod once;
 mod opus;
 mod program;
 mod quiet;
@@ -63,6 +64,8 @@ struct Sound {
     apart: std::sync::atomic::AtomicBool,
     voices: xma::Voices,
     streams: opus::Streams,
+    /// What streams that play the same need not decode again.
+    once: once::Once,
     rooms: reverb::Rooms,
     counts: counts::Counts,
     record: Option<record::Recorder>,
@@ -76,6 +79,7 @@ impl Sound {
             apart: std::sync::atomic::AtomicBool::new(false),
             voices: xma::Voices::new(),
             streams: opus::Streams::new(),
+            once: once::Once::new(xiaohu_native_core::switch::on(once::SWITCH), false),
             rooms: reverb::Rooms::new(),
             counts: counts::Counts::default(),
             record: record.map(record::Recorder::new),
@@ -102,6 +106,9 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
         tracing::info!("sound: the first voices are recorded in {}", folder.display());
     }
     SOUND.set(Sound::new(host.record)).map_err(|_| "the sound is installed already")?;
+    if sound().once.on {
+        tracing::info!("sound: a packet is decoded once for all streams that have had the same ones from their beginning ({}=1)", once::SWITCH);
+    }
     // SAFETY: by contract.
     let count = unsafe { program::install(base) }?;
     tracing::info!("sound: {count} places of the game's program are ours");

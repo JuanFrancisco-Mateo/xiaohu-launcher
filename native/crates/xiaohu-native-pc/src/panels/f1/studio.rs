@@ -37,6 +37,8 @@ enum PageId {
     Plan,
     /// The last benchmark's results.
     Results,
+    /// "Tune my PC": the goals, and whether the player's own choices may be lowered too.
+    Tune,
 }
 #[derive(Default)]
 pub(super) struct Studio {
@@ -71,6 +73,12 @@ pub(super) struct Studio {
     /// The results page's rows and the slot the result was saved to.
     results: Vec<(String, String)>,
     results_slot: Option<usize>,
+    /// The results are the card of "Tune my PC"; true: the settings from before it can be put back.
+    results_tune: Option<crate::panels::f1::tune::Kind>,
+    /// Its page: the player's own choices may be lowered too; the screen's rate (0: not known), and whether that was asked.
+    tune_hand: bool,
+    tune_hz: u32,
+    tune_asked: bool,
     /// The profiles there are, by their slots, and their names.
     mine: Vec<usize>,
     names: Vec<String>,
@@ -548,19 +556,32 @@ pub(in crate::panels::f1) fn bench_job(
 /// The results screen with `rows` (`label<TAB>value` lines, a first `#slot N`), kept as the
 /// last results (`GraphicsProfiles\last-benchmark.txt`) and shown with the menu opened.
 pub(in crate::panels::f1) fn show_results(s: &mut State, rows: &str) {
-    if let Err(e) = write(s, dir(s).join("last-benchmark.txt"), rows) {
-        tracing::warn!("benchmark results not kept: {e}");
-    }
+    keep_results(s, rows);
     read_results(s, rows);
     menu::open_now(s);
     open(s, PageId::Results);
     super::show(s);
 }
+/// Keeps `rows` as the last results, for the results page to read whenever it is opened.
+pub(in crate::panels::f1) fn keep_results(s: &mut State, rows: &str) {
+    if let Err(e) = write(s, dir(s).join("last-benchmark.txt"), rows) {
+        tracing::warn!("benchmark results not kept: {e}");
+    }
+    // (What the page had read before is not the last any more.)
+    edit(s).results.clear();
+}
 fn read_results(s: &mut State, rows: &str) {
     let mut slot = None;
+    let mut tune = None;
     let mut list = Vec::new();
     for line in rows.lines() {
-        if let Some(n) = line.strip_prefix("#slot ") {
+        if let Some(rest) = line.strip_prefix("#tune") {
+            tune = Some(match rest.trim() {
+                "restore" => crate::panels::f1::tune::Kind::Restore,
+                "offer" => crate::panels::f1::tune::Kind::Offer,
+                _ => crate::panels::f1::tune::Kind::Plain,
+            });
+        } else if let Some(n) = line.strip_prefix("#slot ") {
             slot = n.trim().parse::<usize>().ok().filter(|n| *n < 6);
         } else if let Some((a, b)) = line.split_once('\t') {
             list.push((a.to_owned(), b.to_owned()));
@@ -569,6 +590,24 @@ fn read_results(s: &mut State, rows: &str) {
     let u = edit(s);
     u.results = list;
     u.results_slot = slot;
+    u.results_tune = tune;
+}
+/// The results page's rows, and whether they are the card of "Tune my PC".
+pub(in crate::panels::f1) fn results(s: &State) -> (&[(String, String)], bool) {
+    (&ui(s).results, ui(s).results_tune.is_some())
+}
+/// The rows of the card of "Tune my PC" that do something, before its other rows: what its kind's first row does, if anything, and the picture.
+fn tune_actions(kind: crate::panels::f1::tune::Kind) -> usize {
+    1 + usize::from(kind != crate::panels::f1::tune::Kind::Plain)
+}
+/// The card is shown: the cursor stands on the row that says what came of it, below the ones that do something, so that a key pressed too early does
+/// nothing and the result is read in full beside the list.
+pub(in crate::panels::f1) fn results_cursor(s: &mut State, kind: crate::panels::f1::tune::Kind) {
+    edit(s).cursor = tune_actions(kind) + 1;
+}
+/// Opens the page of "Tune my PC".
+pub(in crate::panels::f1) fn launch_tune(s: &mut State) {
+    open(s, PageId::Tune);
 }
 /// The plan page's rows.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -837,6 +876,14 @@ fn open(s: &mut State, page: PageId) {
             .map(|g| format!("{} • {} MB", g.name, mb))
             .unwrap_or("GPU unknown".into());
     }
+    if page == PageId::Tune && !ui(s).tune_asked {
+        #[cfg(windows)]
+        let hw = crate::panels::f1::base::rig::detect_in_game();
+        #[cfg(not(windows))]
+        let hw = crate::panels::f1::base::rig::Hardware::default();
+        edit(s).tune_hz = hw.monitor.map_or(0, |m| m.refresh_hz);
+        edit(s).tune_asked = true;
+    }
     if page == PageId::Results && ui(s).results.is_empty() {
         let rows = fs::read_to_string(dir(s).join("last-benchmark.txt")).unwrap_or_default();
         read_results(s, &rows);
@@ -905,13 +952,31 @@ fn entries(s: &State, page: PageId) -> Vec<(String, String)> {
             .collect(),
         PageId::Plan => plan_entries(s),
         PageId::Results => {
-            let mut list = u.results.clone();
-            if list.is_empty() {
+            // (The card of "Tune my PC" has what it can do first: nobody has to look for the way back.)
+            let mut list = Vec::new();
+            if let Some(kind) = u.results_tune {
+                match kind {
+                    crate::panels::f1::tune::Kind::Restore => list.push(row(tr("tune.restore"), "")),
+                    crate::panels::f1::tune::Kind::Offer => list.push(row(tr("tune.offer"), "")),
+                    crate::panels::f1::tune::Kind::Plain => {}
+                }
+                list.push(row(tr("tune.save"), ""));
+            }
+            list.extend(u.results.iter().cloned());
+            if u.results.is_empty() {
                 list.push(row(tr("bench.results.none"), ""));
             }
             if u.results_slot.is_some() {
                 list.push(row(tr("bench.results.load"), tr("bench.results.load_value")));
             }
+            list.push(row(tr("bench.plan.back"), ""));
+            list
+        }
+        PageId::Tune => {
+            let start = fmt("tune.start", &[&crate::panels::f1::tune::minutes()]);
+            let mut list: Vec<_> = crate::panels::f1::tune::goals(u.tune_hz).iter().map(|(label, _)| row(label, &start)).collect();
+            list.push(row(tr("tune.hand.label"), &on_off(u.tune_hand)));
+            list.push(row(tr("tune.last"), tr("bench.results.open_value")));
             list.push(row(tr("bench.plan.back"), ""));
             list
         }
@@ -1230,12 +1295,38 @@ pub(super) fn act(s: &mut State, a: u32) {
             }
         }
         PageId::About => leave(s),
+        PageId::Results if ui(s).results_tune.is_some() => {
+            use crate::panels::f1::tune::{self, Kind};
+            let kind = ui(s).results_tune.unwrap_or(Kind::Plain);
+            let (save, back) = (tune_actions(kind) - 1, tune_actions(kind) + ui(s).results.len().max(1));
+            match (kind, i) {
+                (Kind::Restore, 0) => tune::restore(s),
+                (Kind::Offer, 0) => tune::take_offer(s),
+                (_, i) if i == save => tune::save_picture(s),
+                (_, i) if i >= back => leave(s),
+                _ => {}
+            }
+        }
         PageId::Results => {
             let n = ui(s).results.len().max(1);
             match (ui(s).results_slot, i.checked_sub(n)) {
                 (Some(slot_n), Some(0)) => restore_file(s, slot(s, slot_n)),
                 (_, Some(_)) => open(s, PageId::Advisor),
                 _ => {}
+            }
+        }
+        PageId::Tune => {
+            let goals = crate::panels::f1::tune::goals(ui(s).tune_hz);
+            match i.checked_sub(goals.len()) {
+                None => {
+                    let hand = ui(s).tune_hand;
+                    if let Err(why) = crate::panels::f1::tune::begin(s, goals[i].1, hand) {
+                        s.menu.note = Some(why);
+                    }
+                }
+                Some(0) => edit(s).tune_hand = !ui(s).tune_hand,
+                Some(1) => open(s, PageId::Results),
+                Some(_) => leave(s),
             }
         }
         _ => {}
@@ -1289,7 +1380,7 @@ pub(super) fn decorate(s: &State, v: &mut View) {
     let data = entries(s, page);
     let at = u.cursor.min(data.len() - 1);
     let tab = match page {
-        PageId::Plan | PageId::Results => 1,
+        PageId::Plan | PageId::Results | PageId::Tune => 1,
         _ => PAGES.iter().position(|p| *p == page).unwrap_or(2),
     };
     v.tabs = TITLES.iter().map(|t| t.to_string()).collect();
@@ -1313,7 +1404,13 @@ pub(super) fn decorate(s: &State, v: &mut View) {
             "Apply now: sets this goal's settings without testing. Ctrl + Z undoes."
         }),
         PageId::Plan=>plan_help(s, at),
+        // (The row's own words in full: the box beside it has room for some fifty letters, and a result's sentence is longer. Seen on the bench.)
+        PageId::Results if u.results_tune.is_some()=>match data[at].1.as_str() {
+            "" => fmt("look.tune.about", &[&crate::panels::f1::tune::minutes()]),
+            whole => whole.to_owned(),
+        },
         PageId::Results=>tr("bench.results.help").to_owned(),
+        PageId::Tune=>crate::panels::f1::tune::help(at, u.tune_hz),
         PageId::Profiles=>tr("look.mine.about").to_owned(),
         PageId::Mine=>tr("look.mine.one_about").to_owned(),
         PageId::Changes=>"Opening values are shown. Select one to restore it without changing other settings.".into(),
@@ -1341,7 +1438,9 @@ pub(super) fn decorate(s: &State, v: &mut View) {
     };
     let heading = match page {
         PageId::Plan => tr("bench.plan.title").to_owned(),
+        PageId::Results if u.results_tune.is_some() => tr("look.tune.label").to_owned(),
         PageId::Results => tr("bench.results.title").to_owned(),
+        PageId::Tune => tr("look.tune.label").to_owned(),
         PageId::Mine | PageId::Rename => mine::name(s, u.slot),
         PageId::Profiles => tr("look.mine.title").to_owned(),
         _ => TITLES[tab].into(),

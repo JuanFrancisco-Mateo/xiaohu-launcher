@@ -4,7 +4,10 @@
 //! And in missions: a script may wait for how far somebody out of sight is in what he does, and looks for a moment that steps of 0.2 to 0.8 seconds pass
 //! over. `XIAOHU_NATIVE_FAR_RATES=2` holds back there too, for a test. (Outside missions scripts wait for people as well, in chance meetings: with `1` nobody's
 //! steps are longer than 0.2 seconds.)
-use super::{SECTOR, Title, read};
+//!
+//! And while the part `far_rates` is held off (`engine/parts.rs`: a turn of `XIAOHU_NATIVE_PC_PARTS`, or a scene that compares two pictures).
+use super::{LENS, SECTOR, THE_CAMERA, Title, read};
+use crate::engine::parts::FAR_RATES;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -38,6 +41,14 @@ static FAST: AtomicBool = AtomicBool::new(false);
 static UNTIL: AtomicU32 = AtomicU32::new(0);
 static CUTS: AtomicU32 = AtomicU32::new(1);
 static LAST: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// What [`look`] found a frame to be.
+pub(super) struct Look {
+    /// Everything moves at the title's own rate in it.
+    pub(super) whole: bool,
+    /// Something is looked at closely in it ([`close`]).
+    pub(super) close: bool,
+}
 
 /// Whether everything moves at the title's own rate in this frame.
 pub(super) fn now() -> bool {
@@ -74,6 +85,20 @@ fn is_scoped(view: f32) -> bool {
     (1.0..=SCOPE).contains(&view)
 }
 
+/// Whether something is looked at closely: another camera than that of play has the picture, one of the title's scenes or a cutscene plays, or the lens is a
+/// scope's. Whoever is far away may fill the picture then. (Also for [`crate::engine::far_beat`], which asks nothing else of this.)
+///
+/// # Safety
+/// The title's program of this build lies at `base`.
+pub(in crate::engine) unsafe fn close(base: usize) -> bool {
+    // SAFETY: by contract; the title writes these meanwhile.
+    let (another, scene, view) = unsafe {
+        let director = |rva: usize| ((base + rva) as *const u64).read_volatile();
+        (director(FIRST) != director(PLAYS), ((base + SCENES) as *const u32).read_volatile() & SCENE != 0, read::<f32>((base + THE_CAMERA) as *const u8, LENS))
+    };
+    another || scene || is_scoped(view) || crate::script_watch::cutscene_plays()
+}
+
 /// Where the camera is, and the angle of its lens.
 fn is_cut(before: [f32; 4], now: [f32; 4]) -> bool {
     if before.iter().chain(&now).any(|n| !n.is_finite()) || !(1.0..179.0).contains(&now[3]) {
@@ -100,37 +125,38 @@ fn lasts(until: u32, frame: u32) -> bool {
 ///
 /// # Safety
 /// The title's program of this build lies at `title.base`.
-pub(super) unsafe fn look(title: &Title, step: f32) -> bool {
+pub(super) unsafe fn look(title: &Title, step: f32) -> Look {
     // SAFETY: by contract; the title writes these meanwhile.
-    let (frame, another, flagged, at) = unsafe {
+    let (frame, close, faded, flagged, at) = unsafe {
         let word = |rva: usize| ((title.base + rva) as *const u32).read_volatile();
-        let director = |rva: usize| ((title.base + rva) as *const u64).read_volatile();
         let covers = |rva: &usize| {
             let part = f32::from_bits(word(*rva));
             part.is_nan() || part > 0.0
         };
         let view = title.view();
-        let another = director(FIRST) != director(PLAYS) || word(SCENES) & SCENE != 0 || FADE.iter().any(covers) || is_scoped(view);
         let camera = title.camera();
         let [x, y, z]: [f32; 3] = read(camera, 0x70);
         let sector: [i16; 2] = read(camera, 0x7c);
         let at = [x + f32::from(sector[0]) * SECTOR, y + f32::from(sector[1]) * SECTOR, z, view];
-        (word(FRAME), another, read::<u8>(camera, FLAGS) & CUT != 0, at)
+        (word(FRAME), close(title.base), FADE.iter().any(covers), read::<u8>(camera, FLAGS) & CUT != 0, at)
     };
     let before = std::array::from_fn(|i| f32::from_bits(LAST[i].swap(at[i].to_bits(), Ordering::Relaxed)));
     let cut = is_cut(before, at) || flagged;
     FAST.store(is_fast(before, at, step), Ordering::Release);
     // SAFETY: by contract.
-    let begins = cut || another || crate::script_watch::cutscene_plays() || unsafe { on_mission(title.base) };
+    let begins = cut || close || faded || unsafe { on_mission(title.base) };
     if begins {
         UNTIL.store(frame.wrapping_add(BEHIND), Ordering::Relaxed);
     }
-    let whole = begins || lasts(UNTIL.load(Ordering::Relaxed), frame);
+    // (Held off, as a part: everything moves at the title's own rate too, and at once at the lower one again behind it. Where the part is not in place, the
+    // rates came with `XIAOHU_NATIVE_FAST_SIM=1` and are not its to hold.)
+    let held = FAR_RATES.is_in_place() && !FAR_RATES.works();
+    let whole = begins || held || lasts(UNTIL.load(Ordering::Relaxed), frame);
     let was = NOW.swap(whole, Ordering::AcqRel);
     if cut || whole && !was {
         CUTS.fetch_add(1, Ordering::AcqRel);
     }
-    whole
+    Look { whole, close }
 }
 
 #[cfg(test)]

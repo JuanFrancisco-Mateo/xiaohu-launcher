@@ -1098,6 +1098,7 @@ pub fn recording_threads(base: usize) {
         match disable_async_compute(s, base) {
             Ok(()) => {
                 ONE_QUEUE.store(true, Ordering::Relaxed);
+                super::threads_async::puts_more(false);
                 tracing::info!(
                     "recording threads: keeping title's {BUILT} on {logical} threads; async compute off ({why})"
                 );
@@ -1280,6 +1281,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, keep_asyn
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     // (Its places changed, or, with nothing of them written, the title's switch off.)
     let on = keep_async && super::threads_async::keep(base).inspect_err(|e| tracing::warn!("async compute: {e}; it stays off")).is_ok();
+    super::threads_async::puts_more(on);
     if !on {
         patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     }

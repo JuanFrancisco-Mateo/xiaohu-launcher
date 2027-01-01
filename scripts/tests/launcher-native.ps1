@@ -1216,6 +1216,71 @@ public static class XiaohuCloudTest {
         Test-That (($xMsg -match 'libxess_fg\.dll' -and $xMsg -match 'Get-Intel-XeSS\.cmd') -and
             (@($xAskOk.Ask | Where-Object { $_.Id -eq 'xess_fg' }).Count -eq 0) -and
             (@($xAskDef.Ask | Where-Object { $_.Id -eq 'xess_fg' }).Count -eq 0)) 'missing XeSS FG files warn in plain words only when XeSS is chosen'
+
+    # ---- Intel's frame generation, fetched when the player says yes ----
+    # Which cards it is offered to by itself.
+    $xkCards = 'NVIDIA GeForce RTX 3060', 'NVIDIA GeForce RTX 2070 SUPER', 'NVIDIA GeForce GTX 1660 Ti', 'NVIDIA RTX A4000', 'Quadro RTX 4000', 'NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 5080',
+        'NVIDIA RTX 2000 Ada Generation', 'NVIDIA GeForce GTX 1080', 'AMD Radeon RX 7800 XT', 'AMD Radeon RX 6700 XT', 'AMD Radeon RX 9070 XT', 'AMD Radeon RX 580', 'Intel(R) Arc(TM) B580 Graphics', 'Intel(R) UHD Graphics 630', ''
+    $xk = @(foreach ($c in $xkCards) { $k = Get-NativeXessKind $c; if ($k) { $k } else { '-' } }) -join ' '
+    Test-That ($xk -ceq 'geforce geforce geforce geforce geforce - - - - radeon radeon - - intel - -') "Intel's frame generation is offered to RTX 20/30 and GTX 16, a Radeon before the RX 9000, and Intel; to no other ($xk)"
+    # What a page is told: the five states, the button only where there is something to press, the question only without the files.
+    $xs = @(foreach ($a in @('NVIDIA GeForce RTX 3060', $false, $false), @('NVIDIA GeForce RTX 3060', $false, $true), @('NVIDIA GeForce RTX 3060', $true, $true), @('NVIDIA GeForce RTX 3060', $true, $false),
+            @('NVIDIA GeForce RTX 4070', $false, $false), @('NVIDIA GeForce RTX 4070', $false, $true), @('NVIDIA GeForce GTX 1080', $false, $true), @('', $false, $false)) {
+            $o = Get-NativeXessOffer $a[0] $a[1] $a[2] 'en'; "$(if ($o.State) { $o.State } else { '-' })$([int][bool]$o.Button)$([int][bool]$o.Ask)" }) -join ' '
+    Test-That ($xs -ceq 'offer11 fetch11 on00 offer10 can01 fetch11 -01 -01') "the states of Intel's frame generation, its button and its question ($xs)"
+    $xoEn = Get-NativeXessOffer 'NVIDIA GeForce RTX 3060' $false $false 'en'; $xoDe = Get-NativeXessOffer 'NVIDIA GeForce RTX 3060' $false $false 'de'
+    Test-That ($xoEn.What -ceq $NativeEnglish.xess_what -and $xoEn.What -match '\(2x\)' -and $xoEn.What -match 'made by Intel' -and $xoEn.Ask -match 'about 77 MB' -and $xoEn.Ask -match 'With No' -and
+        $xoEn.Button -ceq 'Get 2x frame generation from Intel' -and $xoEn.MB -eq 77 -and $xoEn.Kind -eq 'geforce' -and $xoDe.What -match 'stammt von Intel' -and $xoDe.Ask -match 'etwa 77 MB' -and $xoDe.Button -match '2x') 'it says 2x, that it is Intel''s, and how much is fetched, in the player''s language'
+    # Every language says "2x" and "Intel" in that sentence and on the button, and the size in the question.
+    $xLacks = @(foreach ($f in [IO.Directory]::GetFiles("$tree\locales", '*.json')) {
+            $m = ([IO.File]::ReadAllText($f, [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
+            if ("$($m.'launcher.native.xess_what')" -notmatch '2x' -or "$($m.'launcher.native.xess_what')" -notmatch 'Intel' -or "$($m.'launcher.native.xess_button')" -notmatch '2x' -or "$($m.'launcher.native.xess_button')" -notmatch 'Intel' -or
+                "$($m.'launcher.native.xess_ask')" -notmatch '\{0\}' -or "$($m.'launcher.native.xess_ask')" -notmatch 'Intel') { [IO.Path]::GetFileName($f) } })
+    Test-That ($xLacks.Count -eq 0) "every language says 2x and Intel ($($xLacks -join ', '))"
+    # Read from a PC: the files in xess\ of the folder, the choice in the lines.
+    $xRepo = Join-Path $root 'xess-fetch\app'; $xScripts = Join-Path $xRepo 'scripts'
+    [void][IO.Directory]::CreateDirectory($xScripts)
+    $xPlace = @{ Title = "$root\xess-fetch\data\$NativeTitle"; Data = "$root\xess-fetch\data"; Cache = "$root\xess-fetch\cache"; ClassicIni = ''; ClassicData = ''; Trouble = '' }
+    [void][IO.Directory]::CreateDirectory($xPlace.Title)
+    $xSt0 = (Get-NativeXessState $xRepo @{} $xPlace 'NVIDIA GeForce RTX 3060' 'en').State
+    $xSt1 = (Get-NativeXessState $xRepo @{ VICTORY_MENU_FG_TYPE = 'xess'; VICTORY_MENU_FRAMEGEN = '2' } $xPlace 'NVIDIA GeForce RTX 3060' 'en').State
+    # The fetch, with scripts of ours in the place of the real one: nothing is fetched here.
+    $xGood = "param([string]`$To = '')`r`n[void][IO.Directory]::CreateDirectory(`$To)`r`nforeach (`$f in 'libxess_fg.dll', 'libxell.dll') { [IO.File]::WriteAllText((Join-Path `$To `$f), 'x') }`r`nWrite-Host 'Done. They are used from the next start.'`r`n"
+    Put "$xScripts\none.ps1" "param([string]`$To = '')`r`nWrite-Host 'Done. They are used from the next start.'`r`n"
+    Put "$xScripts\net.ps1" "param([string]`$To = '')`r`nthrow 'could not get https://example.invalid/XeSS_SDK.zip (no way there)'`r`n"
+    Put "$xScripts\check.ps1" "param([string]`$To = '')`r`nthrow 'libxess_fg.dll is not validly signed by Intel (NotSigned); not kept'`r`n"
+    Put "$xScripts\slow.ps1" "param([string]`$To = '')`r`nStart-Sleep -Seconds 60`r`n"
+    $xf = @{}
+    $xf.Missing = Invoke-NativeXessFetch $xRepo
+    foreach ($n in 'none', 'net', 'check') { $xf[$n] = Invoke-NativeXessFetch $xRepo $null 120 "$xScripts\$n.ps1" }
+    $xSw = [Diagnostics.Stopwatch]::StartNew()
+    $xf.Stopped = Invoke-NativeXessFetch $xRepo @{ Stop = $true } 120 "$xScripts\slow.ps1"
+    $xf.Late = Invoke-NativeXessFetch $xRepo $null 1 "$xScripts\slow.ps1"
+    $xSlowSeconds = $xSw.Elapsed.TotalSeconds
+    Test-That (-not $xf.Missing.Ok -and $xf.Missing.Why -eq 'script' -and -not $xf.none.Ok -and $xf.none.Why -eq 'failed' -and -not $xf.net.Ok -and $xf.net.Why -eq 'net' -and $xf.net.Said -match 'could not get' -and
+        -not $xf.check.Ok -and $xf.check.Why -eq 'check' -and $xf.Stopped.Why -eq 'stopped' -and $xf.Late.Why -eq 'net' -and $xSlowSeconds -lt 30 -and -not [IO.Directory]::Exists("$xRepo\xess")) "a fetch that goes wrong says why in one word and leaves nothing ($(@('Missing', 'none', 'net', 'check', 'Stopped', 'Late' | ForEach-Object { $xf[$_].Why }) -join ','); $([int]$xSlowSeconds) s)"
+    Test-That ((Get-NativeXessWhy 'XeSS_SDK_3.0.2.zip is not the archive this build was tested with (SHA-256 AB); not kept') -eq 'check' -and (Get-NativeXessWhy 'curl: (6) Could not resolve host') -eq 'net' -and (Get-NativeXessWhy 'Access to the path is denied.') -eq 'failed') 'what the real script says when it fails is told apart'
+    Put "$xScripts\get-intel-xess.ps1" $xGood
+    $xOk = Invoke-NativeXessFetch $xRepo
+    Test-That ($xOk.Ok -and $xOk.Why -eq '' -and $xOk.Dir -ceq "$xRepo\xess" -and (Test-NativeXessFgFiles "$xRepo\xess") -and (Get-NativeXessDir $xRepo @{}) -ceq "$xRepo\xess") "a fetch that goes well puts the files where Native's start looks ($($xOk.Why) $($xOk.Said))"
+    $xSt2 = (Get-NativeXessState $xRepo @{ VICTORY_MENU_FG_TYPE = 'xess'; VICTORY_MENU_FRAMEGEN = '2' } $xPlace 'NVIDIA GeForce RTX 3060' 'en').State
+    Test-That ("$xSt0,$xSt1,$xSt2" -ceq 'offer,fetch,on') "a PC's state is read from its files and lines ($xSt0,$xSt1,$xSt2)"
+    # The choice, written where Native reads it; everything else in both files stays.
+    $xSet = Join-Path $xRepo 'victory-settings.txt'
+    Put $xSet "# mine`r`nXIAOHU_ENGINE=native`r`nVICTORY_MENU_FG_TYPE=fsr`r`nVICTORY_MENU_FRAMEGEN=0`r`nVICTORY_MENU_FG_TYPE=dlss`r`nXIAOHU_LANGUAGE=de`r`n"
+    $xWas = Test-NativeWantsXessFg (Read-VictorySettingsMap $xSet) $xPlace
+    $xNow = Set-NativeXessChosen $xSet $xPlace
+    $xText = [IO.File]::ReadAllText($xSet)
+    Test-That (-not $xWas -and $xNow -and $xText -ceq "# mine`r`nXIAOHU_ENGINE=native`r`nVICTORY_MENU_FRAMEGEN=2`r`nVICTORY_MENU_FG_TYPE=xess`r`nXIAOHU_LANGUAGE=de`r`n") "the choice is written into the lines: XeSS, and 2x where frame generation was off ($($xText -replace "`r`n", '|'))"
+    # (A number the player chose stays; Native's own file, which goes first, is changed where it says otherwise, and nowhere else.)
+    Put $xSet "XIAOHU_FRAME_GENERATION=3x`r`nXIAOHU_NATIVE_FRAME_GENERATOR=fsr`r`n"
+    Put "$($xPlace.Title)\settings.ini" "; kept`r`nresolution = 2560x1440`r`nframe_generator = dlss ; was`r`nframe_generation = off`r`n"
+    $xNow2 = Set-NativeXessChosen $xSet $xPlace
+    $xText2 = [IO.File]::ReadAllText($xSet); $xIni2 = [IO.File]::ReadAllText("$($xPlace.Title)\settings.ini")
+    Test-That ($xNow2 -and $xText2 -ceq "XIAOHU_FRAME_GENERATION=3x`r`nXIAOHU_NATIVE_FRAME_GENERATOR=xess`r`nVICTORY_MENU_FG_TYPE=xess`r`n" -and
+        $xIni2 -ceq "; kept`r`nresolution = 2560x1440`r`nframe_generator = xess ; was`r`nframe_generation = 2x`r`n") "a number the player chose stays, and Native's own file is changed only where it said otherwise ($($xText2 -replace "`r`n", '|'); $($xIni2 -replace "`r`n", '|'))"
+    $xRefused = $false; try { Set-NativeSettingsLines (Join-Path $xRepo 'other.txt') @{ A = '1' } } catch { $xRefused = $true }
+    Test-That ($xRefused -and -not [IO.File]::Exists((Join-Path $xRepo 'other.txt'))) 'no other file than victory-settings.txt is written'
         if ([IO.File]::Exists($real)) {
             $every2 = Read-NativeTable $tree
             Test-That (Test-NativeWord $every2.frame_generator.Values 'xess') 'classic-settings.txt accepts frame_generator = xess'

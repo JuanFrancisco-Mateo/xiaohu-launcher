@@ -13,6 +13,7 @@ mod classic;
 mod controller;
 mod file;
 mod flare_floor;
+mod handheld;
 mod optimised;
 pub(crate) mod shape;
 mod sooner;
@@ -282,6 +283,10 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         }
         within(&mut opts, |o| by_card(o) || (radeon && o.def.key == RAYS), card);
     }
+    // (Behind what goes by the card: its rows are smaller than a small card's.)
+    if handheld::asked() != handheld::Asked::No {
+        handheld::fill(&mut opts, handheld::asked(), crate::system::ram::is_small());
+    }
     clear_by_mode_dlss_preset(&mut opts, crate::render::dlss::card_defaults_on());
     opts
 }
@@ -325,6 +330,40 @@ const LAMPS: &str = "rt_local_shadows";
 
 fn lamps_not_by_classic_of(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// `XIAOHU_NATIVE_LAMP_STRUCTURES`: `1` shows the lamps' own structures for rays to the programs, `0` never (`render/views.rs`).
+const LAMP_STRUCTURES: &str = "XIAOHU_NATIVE_LAMP_STRUCTURES";
+/// `XIAOHU_NATIVE_LAMPS_BY_SETTING=1` (off by itself; after pull request 32, where it was so without a word): [`LAMPS`] above `low` is enough to have them
+/// shown, on an NVIDIA card, and what was chosen in Classic alone counts here then. Off until a run with lamps behind walls has shown the shadows.
+const LAMPS_BY_SETTING: &str = "XIAOHU_NATIVE_LAMPS_BY_SETTING";
+
+/// Whether the settings that count have lamps with structures of their own: [`LAMPS`] above `low`, and rays, without which the engine builds none.
+fn lamps_above_low(opts: &[Opt]) -> bool {
+    if opts.iter().find(|o| o.def.key == RAYS).and_then(Opt::value) == Some(0.0) {
+        return false;
+    }
+    let Some(o) = opts.iter().find(|o| o.def.key == LAMPS) else { return false };
+    let Some(low) = choice(o.def, "low").flatten().map(|i| o.def.choices[i].value) else { return false };
+    o.value().is_some_and(|v| v > low)
+}
+
+/// Whether the views will show the lamps' structures, as far as that is known before there is a card: what [`LAMP_STRUCTURES`] says itself (`own`) goes
+/// first; without a word, where [`LAMPS_BY_SETTING`] is on (`by_setting`), the settings have such lamps (`above_low`) and an NVIDIA card will draw.
+/// (`render/views.rs` asks the card itself later, and has the last word.)
+fn lamps_will_be_shown(own: Option<bool>, by_setting: bool, above_low: bool, nvidia: bool) -> bool {
+    own.unwrap_or(by_setting && above_low && nvidia)
+}
+
+fn is_nvidia(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name.contains("nvidia") || name.contains("geforce")
+}
+
+/// Whether an NVIDIA card will draw, as far as the player chose the card.
+fn is_for_an_nvidia(opts: &[Opt]) -> bool {
+    let chosen = opts.iter().find(|o| o.def.target == Target::Ours(Ours::Adapter)).and_then(Opt::value);
+    classic::drawing(chosen, &crate::render::cards_to_choose()).is_some_and(|(name, _)| is_nvidia(name))
 }
 
 fn radeon_lamps_cap_from(raw: Option<&str>) -> bool {
@@ -694,6 +733,7 @@ pub fn load(path: PathBuf) {
     let of_classic = xiaohu_native_core::classic::carried().pads();
     xiaohu_native_input::pad_bindings::load(of_classic.chain(file.entries().map(|e| (e.key, e.value))));
     let mut opts = options(&path, &file);
+    handheld::tell(&opts);
     if create_file {
         let (keep_rr, keep_fg) = chosen_for_native(std::env::var(CHOSEN_FOR_NATIVE).ok().as_deref());
         let kept_off = if is_first_native_start(&path) { first_start_without_classic_rr_fg(&mut opts, keep_rr, keep_fg) } else { Vec::new() };
@@ -714,7 +754,16 @@ pub fn load(path: PathBuf) {
     if xiaohu_native_core::switch::on(LESS_PROBES) {
         less_of_what_is_drawn_over(&mut opts);
     }
-    if !crate::render::views::shows_lamp_structures() {
+    // (Not asked of the views here: there is no card yet, and what they answer first holds for the run.)
+    let lamps_own = std::env::var_os(LAMP_STRUCTURES).is_some().then(|| xiaohu_native_core::switch::on(LAMP_STRUCTURES));
+    let (lamps_by_setting, lamps_above) = (xiaohu_native_core::switch::on(LAMPS_BY_SETTING), lamps_above_low(&opts));
+    let lamps_asked = lamps_own.is_none() && lamps_by_setting && lamps_above;
+    crate::render::views::lamps_by_setting(lamps_asked);
+    if lamps_asked {
+        tracing::info!("settings: {LAMPS} is above low: on an NVIDIA card the lamps' own structures for rays are shown to the programs ({LAMPS_BY_SETTING}=1; {LAMP_STRUCTURES}=0: not)");
+    }
+    // (Which cards there are is asked only where it matters.)
+    if !lamps_will_be_shown(lamps_own, lamps_by_setting, lamps_above, lamps_asked && is_for_an_nvidia(&opts)) {
         lamps_nobody_shows(&mut opts, lamps_not_by_classic_of(std::env::var(LAMPS_NOT_BY_CLASSIC).ok().as_deref()));
     }
     let radeon = is_for_a_radeon(&opts);
@@ -726,7 +775,11 @@ pub fn load(path: PathBuf) {
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
     if watched_start(&path) && !crate::panels::on_wine() {
         crate::render::watch_the_card();
-        tracing::info!("the card was lost lately: this start alone writes down what it is at, and the card needs about a fifth longer for a frame; the next one is as fast as ever (XIAOHU_NATIVE_D3D12_DRED=0: not)");
+        if crate::render::watches_lightly() {
+            tracing::info!("the card was lost lately: this start alone keeps the address it could not read and marks of our own in place of every command: for two minutes of the world a mark at every draw, then few; the next one is as fast as ever (XIAOHU_NATIVE_PC_LIGHT_WATCH=1; XIAOHU_NATIVE_D3D12_DRED=0: nothing of it)");
+        } else {
+            tracing::info!("the card was lost lately: this start alone writes down what it is at, and the card needs about a fifth longer for a frame; the next one is as fast as ever (XIAOHU_NATIVE_D3D12_DRED=0: not)");
+        }
     }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
@@ -2740,6 +2793,35 @@ mod tests {
         opt(&mut all, "rt_directional_shadows").classic = high;
         lamps_nobody_shows(&mut all, true);
         assert_eq!(opt(&mut all, "rt_directional_shadows").value(), high);
+    }
+
+    /// (After pull request 32, whose test this was; there the lamps were shown without a word, on every card.)
+    #[test]
+    fn lamps_above_low_are_shown_by_the_settings_only_where_that_is_asked_for_on_an_nvidia_card() {
+        let of = |file: &str, classic: Option<f64>| {
+            let mut all = opts(file);
+            (opt(&mut all, RAYS).classic, opt(&mut all, RAYS).by_mode) = (None, false);
+            (opt(&mut all, LAMPS).classic, opt(&mut all, LAMPS).by_mode) = (classic, false);
+            lamps_above_low(&all)
+        };
+        let high = Some(2.0);
+        assert!(of("", high), "what Classic raised counts");
+        assert_eq!([None, Some(0.0)].map(|classic| of("", classic)), [false, false], "nothing raised, nothing to show");
+        assert!(of("rt_local_shadows = medium\n", None) && of("rt_local_shadows = medium\n", Some(0.0)));
+        assert!(!of("rt_local_shadows = low\n", high), "chosen low here");
+        assert!(!of("ray_tracing = off\n", high), "no rays, nothing built");
+        // The sun's are another option.
+        let mut all = opts("");
+        opt(&mut all, "rt_directional_shadows").classic = high;
+        assert!(!lamps_above_low(&all));
+        // Off by itself: without a word of either switch nothing is shown, whatever the settings and the card.
+        assert!(!lamps_will_be_shown(None, false, true, true));
+        // Asked for: only with such lamps, and only where an NVIDIA card draws.
+        assert!(lamps_will_be_shown(None, true, true, true));
+        assert!(!lamps_will_be_shown(None, true, false, true) && !lamps_will_be_shown(None, true, true, false));
+        // The older switch's own word goes first, either way, as before.
+        assert!(lamps_will_be_shown(Some(true), false, false, false) && !lamps_will_be_shown(Some(false), true, true, true));
+        assert!(is_nvidia("NVIDIA GeForce RTX 4070") && is_nvidia(" geforce gtx 1660 ") && !is_nvidia("AMD Radeon RX 6800 XT") && !is_nvidia("Intel(R) Arc(TM) A770"));
     }
 
     #[test]

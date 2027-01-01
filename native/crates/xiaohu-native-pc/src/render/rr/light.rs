@@ -27,9 +27,30 @@ pub(super) fn takes() -> Vec<ID3D12Resource> {
     all.unwrap_or_default()
 }
 
+/// The two join those that lists on their way may still use ([`super::rests`]). Nothing: a recorder has them just now.
+pub(super) fn leave(now: Instant) -> Option<()> {
+    super::super::reset::at_once(&KEPT, |kept| {
+        let Some(kept) = kept else { return };
+        let old = kept.made.take().map(|made| (now, made.1));
+        kept.left.extend(old);
+    })
+}
+
+/// Of those, the ones that no list can use any more, to be let go of outside the lock.
+pub(super) fn go(now: Instant) -> Option<Vec<ID3D12Resource>> {
+    super::super::reset::at_once(&KEPT, |kept| {
+        let Some(kept) = kept else { return Vec::new() };
+        let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut kept.left).into_iter().partition(|(since, _)| now.saturating_duration_since(*since) >= LEFT_FOR);
+        kept.left = stay;
+        gone.into_iter().flat_map(|(_, old)| old).collect()
+    })
+}
+
 /// Records what makes the two of the engine's picture, and of its mask if it has one, all of which are at home, before and after.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: Seen, mask: Option<Seen>, size: [u32; 2]) -> Result<[ID3D12Resource; 2], String> {
     let mut kept = held(&KEPT);
+    // (Behind the lock, as with the guides.)
+    LIGHT_REST.used.store(true, std::sync::atomic::Ordering::Relaxed);
     let kept = kept.get_or_insert_default();
     kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
     if kept.made.as_ref().is_some_and(|m| m.0 != size) {

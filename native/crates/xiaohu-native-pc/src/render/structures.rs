@@ -3,7 +3,7 @@ use super::super::careful::{self, Part};
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Place, Program as Step, SMALL_HEAD, TOP, Waits};
 use super::super::records;
 use super::*;
-use crate::engine::parts::RAY_BUILDS_FAST;
+use crate::engine::parts::{RAY_BUILDS_FAST, RAY_LENGTHS_KEPT};
 use crate::system::pieces;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
@@ -571,12 +571,14 @@ impl Recorder {
         if va == 0 { (0, 0) } else { (va, backed) }
     }
 
-    /// True (or safely upper-bounded) byte length of a `PACKED` index buffer before showing it to the card.
-    fn packed_input_bytes(&self, g: &Geometry) -> u64 {
+    /// True (or safely upper-bounded) byte length of a `PACKED` index buffer before showing it to the card, and whether it is the true one
+    /// ([`Geometry::packed_length`]). (Dear, for each geometry in every frame: the title's buffers are looked through for the one it lies in, among 84,000 of
+    /// them, and where that one ends before the bound does, through all the large ones and all that are shown in place; its head and blocks are read.)
+    fn packed_input_bytes(&self, g: &Geometry) -> (u64, bool) {
         let space = &self.shared().space;
         let address = space.title_address(g.numbers_at());
         if address == 0 {
-            return g.bytes()[0];
+            return (g.bytes()[0], false);
         }
         let cap = |enough| super::super::hooks::buffer_room(address, enough)
             .or_else(|| pieces::around(address as usize).map(|p| (p.to as u64).saturating_sub(address)))
@@ -587,7 +589,7 @@ impl Recorder {
                     committed_room(address)
                 }
             });
-        g.packed_bytes(
+        g.packed_length(
             address,
             |at, buf| {
                 // SAFETY: `buf` has room for `buf.len()` bytes; `space.read` and `files::copied` validate readability.
@@ -649,6 +651,11 @@ impl Recorder {
         if top && job.of.count != 0 && instances == 0 {
             return Err("a structure whose instances are nowhere".into());
         }
+        // (From the first update on and not from the build: what is not all there yet when a structure is built is looked at once more. The switch is asked
+        // only where there is something to keep, and costs nothing where it is off.)
+        let has_packed = !top && geometries.iter().any(|g| g.packed() && g.counts().0 != 0);
+        let keeps_lengths = has_packed && again && RAY_LENGTHS_KEPT.on();
+        let mut lengths = Lengths::new(if keeps_lengths { all.packed_before(job.to) } else { Vec::new() });
         let mut places = Vec::with_capacity(geometries.len());
         for g in &geometries {
             if !g.of_triangles() {
@@ -656,7 +663,18 @@ impl Recorder {
                 r.why("a geometry of boxes for rays");
             }
             let [base_numbers, corners] = g.bytes();
-            let numbers = if g.packed() && g.counts().0 != 0 { self.packed_input_bytes(g) } else { base_numbers };
+            let numbers = if !g.packed() || g.counts().0 == 0 {
+                base_numbers
+            } else if let Some(bytes) = lengths.known(g.packed_key()) {
+                all.counts.lengths_kept.fetch_add(1, Relaxed);
+                bytes
+            } else {
+                let (bytes, read) = self.packed_input_bytes(g);
+                if keeps_lengths && read {
+                    lengths.learned(g.packed_key(), bytes);
+                }
+                bytes
+            };
             let (numbers_at, numbers_backed) = if g.counts().0 != 0 && numbers != 0 { self.on_card(g.numbers_at(), numbers) } else { (0, 0) };
             // (What says how to read small corners lies in front of them.)
             let head = if g.small() { SMALL_HEAD } else { 0 };
@@ -694,6 +712,14 @@ impl Recorder {
         let place = all.built_with(job.to, is, kept, top.then_some((self.number, job.of.count)));
         if !top && !again {
             all.built_on(job.to, self.number);
+        }
+        if keeps_lengths {
+            if let Some(now) = lengths.changed() {
+                all.packed_are(job.to, now);
+            }
+        } else if !top && !again && RAY_LENGTHS_KEPT.is_in_place() {
+            // (Built anew: of other lists, of none, or of the same ones filled anew. Also in a turn in which nothing is kept.)
+            all.packed_are(job.to, Vec::new());
         }
         if let Some(watch) = &all.watch {
             if top && watch.looks_into(job.of.count) {
@@ -1012,6 +1038,7 @@ impl Recorder {
                 self.reach("a ray structure's size", address, 8);
                 crate::render::porter::nothing_in(address, 8);
                 crate::render::changed::by_card(address, 8);
+                r.space.card_writes(address, 8);
                 if let Some(p) = r.space.pointer(address) {
                     p.cast::<u64>().write_unaligned(0);
                 }
@@ -1039,6 +1066,72 @@ impl Recorder {
         }
         self.worked = true;
     }
+}
+
+/// The lengths of a structure's packed lists of triangles from one update to the next (`engine::parts::RAY_LENGTHS_KEPT`): those kept at the update before
+/// that are met again, and those looked up now.
+struct Lengths {
+    before: Vec<[u64; 3]>,
+    now: Vec<[u64; 3]>,
+    /// One was looked up, or one from before was not met again.
+    new: bool,
+}
+
+impl Lengths {
+    fn new(before: Vec<[u64; 3]>) -> Lengths {
+        Lengths { now: Vec::with_capacity(before.len()), before, new: false }
+    }
+
+    /// The bytes kept for the list that goes by `key` ([`Geometry::packed_key`]): the same place and the same counts, or nothing is known of it.
+    fn known(&mut self, key: [u64; 2]) -> Option<u64> {
+        let kept = *self.before.iter().find(|k| k[..2] == key)?;
+        if !self.now.contains(&kept) {
+            self.now.push(kept);
+        }
+        Some(kept[2])
+    }
+
+    /// It was looked up, and what came out is what the list itself says.
+    fn learned(&mut self, key: [u64; 2], bytes: u64) {
+        self.now.retain(|k| k[..2] != key);
+        self.now.push([key[0], key[1], bytes]);
+        self.new = true;
+    }
+
+    /// What is to be kept from here on, if that is not what was kept before. (A list that is no longer where it was is not kept for the day another lies there.)
+    fn changed(self) -> Option<Vec<[u64; 3]>> {
+        (self.new || self.now.len() != self.before.len()).then_some(self.now)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_length_of_a_packed_list_is_kept_for_the_same_list_alone() {
+    let (a, b, c) = ([0x1000, 300], [0x2000, 300], [0x3000, 90]);
+    // Nothing is known at the first update: each is looked up, and what was read is kept.
+    let mut first = Lengths::new(Vec::new());
+    assert_eq!([first.known(a), first.known(b)], [None, None]);
+    first.learned(a, 348);
+    first.learned(b, 512);
+    let kept = first.changed().expect("two new ones");
+    assert_eq!(kept, [[0x1000, 300, 348], [0x2000, 300, 512]]);
+    // The next one finds both, in any order, and has nothing to say.
+    let mut second = Lengths::new(kept.clone());
+    assert_eq!([second.known(b), second.known(a), second.known(a)], [Some(512), Some(348), Some(348)]);
+    assert!(second.changed().is_none());
+    // Another place or other counts are another list: looked up, and the one that is gone is forgotten.
+    let mut third = Lengths::new(kept.clone());
+    assert_eq!([third.known(a), third.known([0x2000, 301]), third.known([0x2008, 300]), third.known(c)], [Some(348), None, None, None]);
+    third.learned(c, 96);
+    assert_eq!(third.changed(), Some(vec![[0x1000, 300, 348], [0x3000, 90, 96]]));
+    // One that could not be read is not kept, and is asked for again next time; one that is gone goes from what is kept even when nothing is new.
+    let mut fourth = Lengths::new(kept.clone());
+    assert_eq!([fourth.known(a), fourth.known(c)], [Some(348), None]);
+    assert_eq!(fourth.changed(), Some(vec![[0x1000, 300, 348]]));
+    // Where nothing is kept (the switch is off, or it is a build) nothing is found and nothing is written.
+    let mut off = Lengths::new(Vec::new());
+    assert_eq!(off.known(a), None);
+    assert!(off.changed().is_none());
 }
 
 /// How far a program of ours may read from the 16-byte-aligned root view (`at` bytes before the data),

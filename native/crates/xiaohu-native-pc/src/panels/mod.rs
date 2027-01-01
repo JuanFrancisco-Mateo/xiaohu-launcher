@@ -39,7 +39,7 @@ use crate::achievements::page::{self as awards_page, Go};
 use figures::Figures;
 use load::Load;
 use notice::Notices;
-pub(crate) use notice::{brief, lasting as lasting_notice, show as notice};
+pub(crate) use notice::{brief, lasting as lasting_notice, show as notice, strip};
 
 /// A panel as it lies over a picture.
 pub(crate) struct Pane {
@@ -170,6 +170,13 @@ fn more_figures() {
 
 /// Does what the player asked with a pad.
 pub(crate) fn asked(what: Asked) {
+    // (Photo Mode has the pads: nothing opens over it, the view stays, and a picture asked for there is one without our panels.)
+    if crate::scene::photo::active() {
+        if matches!(what, Asked::Screenshot) {
+            screenshot::take_bare();
+        }
+        return;
+    }
     match what {
         // (Without the thread nobody would close it again.)
         Asked::Menu if THREAD.get().is_some() => tell(Event::Menu),
@@ -333,6 +340,21 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
+        // (Photo Mode, `scene/photo.rs`: its key opens and closes it; while it is open every other key is its own, and none the game's.)
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && !open() && !is_menu(wparam) && crate::scene::photo::is_key(wparam, lparam & (1 << 24) != 0) => {
+            if !again {
+                crate::scene::photo::asked(false);
+            }
+            true
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if crate::scene::photo::active() => {
+            if !again {
+                crate::scene::photo::key_down(which(wparam, lparam));
+            }
+            true
+        }
+        WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR if crate::scene::photo::active() => true,
+        WM_KEYUP | WM_SYSKEYUP if !open() && !is_menu(wparam) && crate::scene::photo::is_key(wparam, lparam & (1 << 24) != 0) => true,
         WM_KEYDOWN | WM_SYSKEYDOWN if ours && screenshot::is_key(wparam) => {
             if !again {
                 screenshot::take();
@@ -361,6 +383,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             true
         }
         WM_KILLFOCUS => {
+            crate::scene::photo::lost_focus();
             tell(Event::Away);
             false
         }

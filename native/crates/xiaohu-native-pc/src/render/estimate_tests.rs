@@ -497,6 +497,20 @@ fn what_rays_would_find_is_estimated() {
         room.d.quiet();
     }
 
+    // With the guard for what is under a roof: this wall faces the eye and nothing stands above it in the picture, so it counts as open, where the guard
+    // keeps four fifths of the sky's light: 0.99 of it in each frame, for the engine blends into what we wrote, and here that is held at four times the light
+    // around each time. (The two programs that look for a cover are made by this card and run in front of the one that keeps the light.)
+    let Some(mut room) = Room::with(RESOLVES_OPEN, false, false) else { return };
+    room.d.r.estimate.sky.store(true, Relaxed);
+    room.d.r.estimate.guard.store(true, Relaxed);
+    for _ in 0..40 {
+        (0..2).for_each(|p| room.run(p, 0));
+        room.d.r.frame();
+    }
+    let seen = unpacked(room.shows(KEPT).0);
+    assert!(seen.iter().all(|a| (a - 0.99 * 3.777).abs() < 0.05), "{seen:?} with the guard: {}", room.d.r.line());
+    room.d.quiet();
+
     // With what is behind the eye made up for: this wall faces it, so it has no less light than before, and never more than what is around.
     let Some(mut room) = Room::new(false) else { return };
     room.d.r.estimate.behind.store(true, Relaxed);

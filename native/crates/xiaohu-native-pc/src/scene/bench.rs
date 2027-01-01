@@ -7,6 +7,8 @@
 //! started. The settings are tried out, none is written. What came of it is in `benchmark.txt` there, as lines for `settings.ini` ([`results`]).
 //!
 //! `mods 0` to `mods 3` in the place of a goal is one start of the comparison with and without mods ([`ROUNDS`]).
+//!
+//! `tune <frames a second> <0 or 1>` in the place of a goal is F1's "Tune my PC" ([`tune`]): a short search from what the player has.
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use super::go::{Height, Stop};
 use super::Step;
+
+pub(crate) mod tune;
 
 /// By their place in the menu's list.
 pub(crate) const GOALS: [&str; 7] = ["Stable 30", "Best FPS", "Balanced", "Max quality", "Native", "Low latency", "Stable 60"];
@@ -56,6 +60,13 @@ fn has_mods(round: usize) -> bool {
 /// Which start of the comparison is asked for, if it is one.
 fn round(asked: &str) -> Option<usize> {
     asked.trim().strip_prefix("mods ")?.parse().ok().filter(|&round| round < ROUNDS)
+}
+
+/// What "Tune my PC" is asked for, if it is that: the frames a second, and whether the player's own choices may be lowered too.
+fn tuned(asked: &str) -> Option<(u32, bool)> {
+    let mut words = asked.trim().strip_prefix("tune ")?.split_whitespace();
+    let fps = words.next()?.parse::<u32>().ok().filter(|fps| (20..=500).contains(fps))?;
+    Some((fps, words.next() == Some("1")))
 }
 
 type Value = &'static [(&'static str, &'static str)];
@@ -150,6 +161,8 @@ pub(super) struct Bench {
     file: PathBuf,
     /// One start of the comparison with and without mods, and nothing is tuned.
     round: Option<usize>,
+    /// "Tune my PC": it says what is measured, and none of the above is.
+    tune: Option<tune::Tune>,
 }
 
 impl Bench {
@@ -170,7 +183,12 @@ impl Bench {
         fixed.retain(|(key, _)| can(key));
         let others = tuned.iter().enumerate().flat_map(|(i, t)| (1..t.values.len()).map(move |v| (i, v)));
         let times = std::iter::once((0, 0)).chain(others).map(|which| (which, Vec::new())).collect();
-        Bench { goal, tuned, fixed, times, checks: Vec::new(), picks: None, file, round: None }
+        Bench { goal, tuned, fixed, times, checks: Vec::new(), picks: None, file, round: None, tune: None }
+    }
+
+    /// "Tune my PC": with the frames as fast as they come too, and none of them generated.
+    fn of_tune(tune: tune::Tune, file: PathBuf, can: impl Fn(&str) -> bool) -> Bench {
+        Bench { tuned: Vec::new(), times: Vec::new(), tune: Some(tune), ..Bench::new(MOST_FPS, file, can) }
     }
 
     /// With the frames as fast as they come, and none of them generated.
@@ -214,6 +232,10 @@ impl Bench {
     pub(super) fn steps(&self) -> Vec<Step> {
         let mut steps = vec![Step::Clock(12, 0), Step::Weather("am_sunny".into())];
         steps.extend(self.fixed.iter().map(|&(key, value)| Step::Set(key.into(), value.into())));
+        if let Some(tune) = &self.tune {
+            steps.extend(tune.steps());
+            return steps;
+        }
         if let Some(round) = self.round {
             let told = Told { nth: round + 1, of: ROUNDS, tries: Vec::new(), checks: false, mods: Some(has_mods(round)), left_ms: SETTLES + ROUND };
             steps.extend([Self::go(0), Step::Tell(told), Step::Ready(120_000), Step::Wait(SETTLES), Step::Measure("0".into(), ROUND), Step::Decide]);
@@ -233,6 +255,9 @@ impl Bench {
 
     /// The frames of one measure.
     pub(super) fn takes(&mut self, name: &str, times: Vec<f32>) {
+        if let Some(tune) = &mut self.tune {
+            return tune.takes(name, &times, crate::render::card_memory_used());
+        }
         match name.parse::<usize>().ok().and_then(|i| self.times.get_mut(i)) {
             Some((_, all)) => all.extend(times),
             None => self.checks.extend(times),
@@ -304,6 +329,9 @@ impl Bench {
 
     /// Everything was measured: what is to be checked, or, once it was, what came of it. An error: too little was measured.
     pub(super) fn decide(&mut self) -> Result<Vec<Step>, String> {
+        if let Some(tune) = &mut self.tune {
+            return tune.decide(&self.file);
+        }
         if let Some(round) = self.round {
             return self.write_round(round, xiaohu_native_loader::loaded_mods()).map(|()| Vec::new());
         }
@@ -373,8 +401,10 @@ pub(super) fn asked(data: &Path) -> Option<Result<Bench, String>> {
     let goal = std::env::var("XIAOHU_NATIVE_BENCHMARK").ok().filter(|text| !text.trim().is_empty())?;
     Some((|| {
         let round = round(&goal);
+        let tune = tuned(&goal);
         let goal = match round {
             Some(_) => MOST_FPS,
+            None if tune.is_some() => MOST_FPS,
             None => goal.trim().parse::<usize>().ok().filter(|&goal| goal < GOALS.len()).ok_or_else(|| format!("XIAOHU_NATIVE_BENCHMARK={goal}: want 0 to {}", GOALS.len() - 1))?,
         };
         // (The player is put elsewhere, and the title may save.)
@@ -383,9 +413,10 @@ pub(super) fn asked(data: &Path) -> Option<Result<Bench, String>> {
         }
         let there = crate::settings::shown();
         let can = |key: &str| there.iter().any(|o| o.def.key == key && o.fixed.is_none());
-        Ok(match round {
-            Some(round) => Bench::of_mods(round, data.join(RESULTS), can),
-            None => Bench::new(goal, data.join(RESULTS), can),
+        Ok(match (round, tune) {
+            (Some(round), _) => Bench::of_mods(round, data.join(RESULTS), can),
+            (None, Some((fps, hand))) => Bench::of_tune(tune::Tune::new(fps, hand, tune::own), data.join(RESULTS), can),
+            (None, None) => Bench::new(goal, data.join(RESULTS), can),
         })
     })())
 }
@@ -443,6 +474,14 @@ pub fn ready(goal: usize) -> Result<Vec<(&'static str, String)>, String> {
 /// The same for the comparison with and without mods: its first start.
 pub(crate) fn ready_for_mods() -> Result<Vec<(&'static str, String)>, String> {
     ready_to("mods 0".into())
+}
+
+/// The same for "Tune my PC": `fps` frames a second are looked for; `hand`: what the player chose may be lowered too.
+pub(crate) fn ready_for_tune(fps: u32, hand: bool) -> Result<Vec<(&'static str, String)>, String> {
+    if tuned(&format!("tune {fps} 0")).is_none() {
+        return Err("there is no such goal".into());
+    }
+    ready_to(format!("tune {fps} {}", u8::from(hand)))
 }
 
 fn ready_to(run: String) -> Result<Vec<(&'static str, String)>, String> {
@@ -627,6 +666,26 @@ mod tests {
         }
         assert_eq!(next_round(Some(ROUNDS - 1)), None);
         assert_eq!(next_round(None), None, "the benchmark has one start");
+    }
+
+    #[test]
+    fn tune_my_pc_is_a_run_of_its_own() {
+        assert_eq!(["tune 60 0", " tune 144 1 ", "tune 60", "tune 10 0", "tune", "mods 1", "6", "tune x 1"].map(tuned), [Some((60, false)), Some((144, true)), Some((60, false)), None, None, None, None, None]);
+        assert_eq!(round("tune 60 0"), None);
+        let fresh = |_: &str| Some(tune::Own { value: Some(1.0), back: "default".into(), by_hand: false, held: false });
+        let mut bench = Bench::of_tune(tune::Tune::new(60, false, fresh), PathBuf::new(), |_| true);
+        let steps = bench.steps();
+        // As every run: noon, fair weather, no limit and no generated frames; then one place, and it decides itself how it goes on.
+        assert!(steps.contains(&Step::Set("frame_rate".into(), "unlimited".into())) && steps.contains(&Step::Set("frame_generation".into(), "off".into())));
+        assert_eq!(steps.iter().filter(|step| matches!(step, Step::Go(_))).count(), 1);
+        assert_eq!(steps.last(), Some(&Step::Decide));
+        assert!(bench.decide().is_err(), "nothing was measured");
+        // No step of it is longer than the watch waits.
+        for step in steps {
+            if let Step::Ready(ms) | Step::Wait(ms) | Step::Measure(_, ms) = step {
+                assert!(ms * 2 < STUCK.as_millis());
+            }
+        }
     }
 
     #[test]

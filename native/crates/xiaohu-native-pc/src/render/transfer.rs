@@ -8,6 +8,7 @@ use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 
+use super::super::clear_census;
 use super::super::decode::{compressed, family, pc_format, unit};
 use super::super::files::FileTexture;
 use super::super::files;
@@ -301,26 +302,50 @@ impl Recorder {
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
                 tracker + 0x84 + crate::engine::threads_async::row_bytes() * usize::from(get::<u16>(tracker + 0x80))
             };
+            // (With the census each kind of clear has a name and a time of its own: `clear_census.rs`.)
+            let census = clear_census::on();
             for view in targets {
-                match self.targets.get(&r.textures, view, false) {
-                    Ok((_, t)) => list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None),
+                // (The value is read where the view has a texture, and not before.)
+                let found = self.targets.get(&r.textures, view, false).map(|(tex, t)| {
+                    let to = get::<[f32; 4]>(value(view));
+                    (t.at, to, census.then(|| clear_census::colour(&tex, t, to)))
+                });
+                match found {
+                    Ok((at, to, seen)) => {
+                        if let Some(seen) = seen {
+                            self.mark(seen.kind, || seen.name());
+                        }
+                        list.ClearRenderTargetView(at, &to, None);
+                    }
                     Err(why) => r.why(&format!("a clear: {why}")),
                 }
             }
             if depth || stencil {
-                match self.targets.get(&r.textures, of_depth, true) {
-                    Ok((_, t)) => {
-                        // What a view only tests against is not cleared through it.
-                        let writes = |plane: usize| t.bound.get(plane).is_some_and(|b| b.1 == Layout::Depth);
-                        let mut what = D3D12_CLEAR_FLAGS(0);
-                        what.0 |= if depth && writes(0) { D3D12_CLEAR_FLAG_DEPTH.0 } else { 0 };
-                        what.0 |= if stencil && writes(1) { D3D12_CLEAR_FLAG_STENCIL.0 } else { 0 };
-                        if depth && !writes(0) || stencil && t.bound.len() > 1 && !writes(1) {
-                            r.counts.kept.fetch_add(1, Relaxed);
-                        }
+                let found = self.targets.get(&r.textures, of_depth, true).map(|(tex, t)| {
+                    // What a view only tests against is not cleared through it.
+                    let writes = |plane: usize| t.bound.get(plane).is_some_and(|b| b.1 == Layout::Depth);
+                    let mut what = D3D12_CLEAR_FLAGS(0);
+                    what.0 |= if depth && writes(0) { D3D12_CLEAR_FLAG_DEPTH.0 } else { 0 };
+                    what.0 |= if stencil && writes(1) { D3D12_CLEAR_FLAG_STENCIL.0 } else { 0 };
+                    if depth && !writes(0) || stencil && t.bound.len() > 1 && !writes(1) {
+                        r.counts.kept.fetch_add(1, Relaxed);
+                    }
+                    let to = if what.0 != 0 {
+                        let at = value(of_depth);
+                        (get::<f32>(at), get::<u8>(at + 4))
+                    } else {
+                        (0.0, 0)
+                    };
+                    let seen = (census && what.0 != 0).then(|| clear_census::depth(&tex, t, what.0 as u32, to.0, to.1));
+                    (t.at, what, to, seen)
+                });
+                match found {
+                    Ok((at, what, to, seen)) => {
                         if what.0 != 0 {
-                            let at = value(of_depth);
-                            list.ClearDepthStencilView(t.at, what, get::<f32>(at), get::<u8>(at + 4), None::<&[RECT]>);
+                            if let Some(seen) = seen {
+                                self.mark(seen.kind, || seen.name());
+                            }
+                            list.ClearDepthStencilView(at, what, to.0, to.1, None::<&[RECT]>);
                         }
                     }
                     Err(why) => r.why(&format!("a clear: {why}")),
@@ -397,6 +422,7 @@ impl Recorder {
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
         crate::render::changed::by_card(to, len);
+        r.space.card_writes(to, len);
         let list = self.list();
         self.tracker.emit_said(&list);
         while len != 0 {
@@ -650,6 +676,7 @@ impl Recorder {
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
             crate::render::changed::by_card(r.space.title_address(address), len);
+            r.space.card_writes(r.space.title_address(address), len);
             let list = self.list();
             self.tracker.emit_said(&list);
             while len != 0 {
@@ -870,6 +897,7 @@ impl Recorder {
         self.reach("rows of a texture", at, bytes);
         if written {
             crate::render::changed::by_card(self.r.space.title_address(at), bytes);
+            self.r.space.card_writes(self.r.space.title_address(at), bytes);
         }
         let (buffer, offset) = self.r.space.place_of_any(at).ok_or("rows outside the title's space")?;
         Ok(Spot {
@@ -1036,6 +1064,7 @@ impl Recorder {
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
                 crate::render::changed::by_card(r.space.title_address(to), 8);
+                r.space.card_writes(r.space.title_address(to), 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
@@ -1106,6 +1135,7 @@ impl Recorder {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
                 crate::render::changed::by_card(r.space.title_address(to), 8 * u64::from(count));
+                r.space.card_writes(r.space.title_address(to), 8 * u64::from(count));
                 match r.space.place_of_any(to) {
                     Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
                     None => r.why("answers to queries outside the space"),

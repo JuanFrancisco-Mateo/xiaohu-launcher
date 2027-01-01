@@ -639,6 +639,22 @@ impl Tex {
         self.flags & DEPTH != 0
     }
 
+    /// The value it was made for being cleared to, by what the engine said of `object` when it made that: a colour's four numbers as bits, or of a
+    /// depth texture the depth's bits and the stencil. `None`: for none. For [`super::clear_census`] alone. (It asks again what was asked when the
+    /// texture was made. One that came back from beside the card was made for no value and is not told apart here; no player's log has one.)
+    pub(crate) fn made_for(&self, object: usize) -> Option<[u32; 4]> {
+        let said = resources::cleared_to(object).filter(|_| CLEAR_VALUES.on())?;
+        let value = cleared(self.format, &self.casts, self.flags, said)?;
+        if self.depth() {
+            // SAFETY: `cleared` wrote depth and stencil for a depth texture.
+            let value = unsafe { value.Anonymous.DepthStencil };
+            return Some([value.Depth.to_bits(), value.Stencil.into(), 0, 0]);
+        }
+        // SAFETY: and a colour for any other.
+        let colour = unsafe { value.Anonymous.Color };
+        Some(colour.map(f32::to_bits))
+    }
+
     /// Shaders may write it.
     pub(crate) fn written(&self) -> bool {
         self.flags & UNORDERED != 0 || self.twins()[0].is_some()

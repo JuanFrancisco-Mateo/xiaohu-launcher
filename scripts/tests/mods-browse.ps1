@@ -1,4 +1,4 @@
-# Tests for Browse mods, catalogue validation/refresh, verified GitHub downloads via local HTTP server,
+# Tests for Browse mods, catalogue validation/refresh, verified GitHub and forge (Forgejo/Gitea) downloads via local HTTP server,
 # safe zip extraction, VISE bundle & switch offers, INI edits with backup, save backup before first install,
 # update/remove/"changed by you", wrong-place mods migration, built-in replay-editor, 500-entry UI speed,
 # and all 11 locales.
@@ -163,6 +163,60 @@ try {
     }
     Test-That (-not (Test-SafeHttpsUrl 'https://evil.example.org/mod.zip' $BrowseModsGithubHosts) -and -not (Test-SafeHttpsUrl 'http://github.com/a/b' $BrowseModsGithubHosts) -and -not (Test-SafeHttpsUrl 'https://github.com:8443/a/b' $BrowseModsGithubHosts) -and (Test-SafeHttpsUrl 'https://objects.githubusercontent.com/file.zip' $BrowseModsGithubHosts)) 'strict GitHub host & HTTPS enforcement'
 
+    # ---- 2b. Source "forge" (Forgejo/Gitea), and the link that carries a one-click release for newer launchers ----
+    $fgRel = { param([string]$Type, [string]$Site, [hashtable]$More = @{}) $h = @{ type = $Type; repo = 'WorldSmith/WorldSmithTrainerVI'; tag = 'v2026.12.30'; asset = '^worldsmith\.dll$'; sha256 = ('7f' * 32); size = 13093376 }; if ($Site) { $h.host = $Site }; foreach ($k in $More.Keys) { $h[$k] = $More[$k] }; $h }
+    $fgEntry = { param([string]$Id, $Source, [bool]$Rules = $true) $e = @{ id = $Id; name = "Mod $Id"; author = 'tester'; summary = "$Id does it."; category = 'tools'; source = $Source; works = 'unsure' }; if ($Rules) { $e.install = @(@{ from = 'worldsmith.dll'; to = 'mods' }) }; $e }
+    $fgPage = 'https://git.gtahub.st/WorldSmith/WorldSmithTrainerVI/releases/tag/v2026.12.30'
+    $fgLink = { param($One) @{ type = 'link'; url = $fgPage; oneclick = $One } }
+    $fgList = { param([object[]]$Entries) @{ version = 1; updated = '2026-12-31'; mods = @($Entries) } | ConvertTo-Json -Depth 8 }
+    $fgOld = { param([string]$Json) . (Join-Path $scripts 'tests\mods-catalog-reader-424.ps1'); ConvertFrom-ModsCatalog $Json }
+    $fgCompat = @(
+        (& $fgEntry 'fg-link' (& $fgLink (& $fgRel 'forge' 'GIT.GTAHUB.ST'))),
+        (& $fgEntry 'fg-link-elsewhere' (& $fgLink (& $fgRel 'forge' 'codeberg.org'))),
+        (& $fgEntry 'fg-link-later-kind' (& $fgLink @{ type = 'torrent'; magnet = 'x' })),
+        (& $fgEntry 'fg-link-github' (& $fgLink (& $fgRel 'github' ''))),
+        (& $fgEntry 'fg-link-large' (& $fgLink (& $fgRel 'github' '' @{ size = 600MB }))),
+        (& $fgEntry 'fg-plain-link' @{ type = 'link'; url = 'https://example.org/page' } $false)
+    )
+    $fgBare = @(
+        (& $fgEntry 'fg-bare' (& $fgRel 'forge' 'git.gtahub.st')),
+        (& $fgEntry 'fg-bare-elsewhere' (& $fgRel 'forge' 'codeberg.org')),
+        (& $fgEntry 'fg-later-kind' @{ type = 'torrent'; magnet = 'x' })
+    )
+    $fg = ConvertFrom-ModsCatalog (& $fgList ($fgBare + $fgCompat))
+    $fgBy = @{}; foreach ($m in @($fg.Catalog.Mods)) { $fgBy[$m.Id] = $m }
+    Test-That ($fg.Ok -and $fg.SkippedUnknown -eq 2 -and $fg.Catalog.Mods.Count -eq 7 -and -not $fgBy['fg-bare-elsewhere'] -and -not $fgBy['fg-later-kind']) "a list with a forge site or a kind of source this launcher does not know is kept, and those entries are left out ($($fg.Error); $($fg.SkippedUnknown) left out)"
+    Test-That ($fgBy['fg-bare'].OneClick -and $fgBy['fg-bare'].Source.Type -ceq 'forge' -and $fgBy['fg-bare'].Source.Host -ceq 'git.gtahub.st' -and $fgBy['fg-bare'].Tag -ceq 'v2026.12.30' -and $fgBy['fg-bare'].Size -eq 13093376) 'source "forge" with a host of our list is a one-click mod with tag and size'
+    Test-That ($fgBy['fg-link'].OneClick -and $fgBy['fg-link'].Source.Type -ceq 'forge' -and $fgBy['fg-link'].Source.Host -ceq 'git.gtahub.st' -and $fgBy['fg-link'].Source.Url -ceq $fgPage -and $fgBy['fg-link-github'].OneClick -and $fgBy['fg-link-github'].Source.Type -ceq 'github') 'a link that carries a one-click release is fetched from there (forge and GitHub), and keeps its page'
+    $fgStay = @('fg-link-elsewhere', 'fg-link-later-kind', 'fg-link-large', 'fg-plain-link' | Where-Object { $fgBy[$_].Source.Type -cne 'link' -or $fgBy[$_].OneClick -or -not $fgBy[$_].Source.Url })
+    Test-That (-not $fgStay.Count) "a link whose release this launcher cannot fetch (another site, a later kind, above 512 MB) stays a link ($($fgStay -join ', '))"
+    Test-That (($BrowseModsForgeHosts -join ',') -ceq 'git.gtahub.st' -and (@($BrowseModsForgeFileHosts.Keys) -join ',') -ceq 'git.gtahub.st' -and (@($BrowseModsForgeFileHosts['git.gtahub.st']) -join ',') -ceq 'lucia.st') "the forge sites are the launcher's own short list, and so is where one of them keeps its files ($($BrowseModsForgeHosts -join ','); $(@($BrowseModsForgeFileHosts.Values | ForEach-Object { $_ }) -join ','))"
+    $fgFileHost = ConvertFrom-ModsCatalog (& $fgList @((& $fgEntry 'fg-file-host' (& $fgLink (& $fgRel 'forge' 'lucia.st')))))
+    Test-That ($fgFileHost.Ok -and $fgFileHost.Catalog.Mods[0].Source.Type -ceq 'link' -and -not $fgFileHost.Catalog.Mods[0].OneClick) 'a host that only keeps files is no site a list can name'
+    $fgWrong = [ordered]@{
+        'a path in the host'       = (& $fgEntry 'x' (& $fgLink (& $fgRel 'forge' 'git.gtahub.st/evil')))
+        'a sign-in in the host'    = (& $fgEntry 'x' (& $fgLink (& $fgRel 'forge' 'git.gtahub.st@evil.example.org')))
+        'a port in the host'       = (& $fgEntry 'x' (& $fgRel 'forge' 'git.gtahub.st:8443'))
+        'no host'                  = (& $fgEntry 'x' (& $fgRel 'forge' ''))
+        'a wrong SHA-256'          = (& $fgEntry 'x' (& $fgLink (& $fgRel 'forge' 'git.gtahub.st' @{ sha256 = 'nothex' })))
+        'a project with a path'    = (& $fgEntry 'x' (& $fgLink (& $fgRel 'forge' 'git.gtahub.st' @{ repo = 'a/b/c' })))
+        'a tag that climbs'        = (& $fgEntry 'x' (& $fgRel 'forge' 'git.gtahub.st' @{ tag = '../v1' }))
+        'no size'                  = (& $fgEntry 'x' (& $fgLink (& $fgRel 'forge' 'git.gtahub.st' @{ size = 0 })))
+        'no install rules'         = (& $fgEntry 'x' (& $fgLink (& $fgRel 'forge' 'git.gtahub.st')) $false)
+        'a source without a type'  = (& $fgEntry 'x' @{ url = 'https://example.org/page' } $false)
+    }
+    foreach ($fk in $fgWrong.Keys) {
+        $fr = ConvertFrom-ModsCatalog (& $fgList @($fgWrong[$fk]))
+        Test-That (-not $fr.Ok) "schema rejects a forge release with $fk ($($fr.Error))"
+    }
+    Test-That ((Test-SafeHttpsUrl 'https://git.gtahub.st/a/b' $BrowseModsForgeHosts) -and -not (Test-SafeHttpsUrl 'http://git.gtahub.st/a/b' $BrowseModsForgeHosts) -and -not (Test-SafeHttpsUrl 'https://git.gtahub.st:8443/a/b' $BrowseModsForgeHosts) -and -not (Test-SafeHttpsUrl 'https://git.gtahub.st.evil.example.org/a/b' $BrowseModsForgeHosts) -and -not (Test-SafeHttpsUrl 'https://user@git.gtahub.st/a/b' $BrowseModsForgeHosts) -and -not (Test-SafeHttpsUrl 'https://github.com/a/b' $BrowseModsForgeHosts)) 'a forge address is https, on the site itself, with no port and no sign-in'
+    # Launcher 4.2.4, word for word: the links it reads as links, and why a bare "forge" may not stand in a list it still reads.
+    $fgOldCompat = & $fgOld (& $fgList $fgCompat)
+    $fgOldNot = @($fgOldCompat.Catalog.Mods | Where-Object { $_.Source.Type -cne 'link' -or $_.OneClick })
+    Test-That ($fgOldCompat.Ok -and $fgOldCompat.Catalog.Mods.Count -eq 6 -and -not $fgOldNot.Count) "launcher 4.2.4 reads the same list whole, every such entry as a link ($($fgOldCompat.Error); $($fgOldCompat.Catalog.Mods.Count) of 6)"
+    $fgOldBare = & $fgOld (& $fgList @($fgBare[0], $fgCompat[5]))
+    Test-That (-not $fgOldBare.Ok -and $fgOldBare.Error -like '*Unsupported source type*') "launcher 4.2.4 gives up a whole list for a bare source forge, which is why the shipped list never says it that way ($($fgOldBare.Error))"
+
     # ---- 3. Local HTTP test server for downloads, redirects, refresh, wrong hash, images ----
     $srvDir = Join-Path $root 'server'
     [void][IO.Directory]::CreateDirectory($srvDir)
@@ -250,12 +304,18 @@ try {
             try {
                 $p = $ctx.Request.Url.AbsolutePath
                 $r = $ctx.Response
-                if ($map.ContainsKey($p)) {
+                if ($map.ContainsKey('#log')) { [void]$map['#log'].Add($p) }
+                if ($map.ContainsKey($p) -and $map[$p].Redirect) {
+                    $r.StatusCode = 302
+                    $r.RedirectLocation = [string]$map[$p].Redirect
+                } elseif ($map.ContainsKey($p)) {
                     $it = $map[$p]
                     $r.StatusCode = 200
                     $r.ContentType = $it.Type
                     $r.ContentLength64 = $it.Bytes.Length
-                    $r.OutputStream.Write($it.Bytes, 0, $it.Bytes.Length)
+                    if ($it.SlowMs) {
+                        for ($o = 0; $o -lt $it.Bytes.Length; $o += 16384) { $r.OutputStream.Write($it.Bytes, $o, [Math]::Min(16384, $it.Bytes.Length - $o)); $r.OutputStream.Flush(); Start-Sleep -Milliseconds $it.SlowMs }
+                    } else { $r.OutputStream.Write($it.Bytes, 0, $it.Bytes.Length) }
                 } else {
                     $r.StatusCode = 404
                 }
@@ -318,6 +378,70 @@ try {
     $symMod = & $mkMod 'evil-sym' 'evil/sym' 'evil-symlink\.zip' 'v1.0.0' $symSha $symSize @(@{ From = '**'; To = 'vise/scripts' })
     $rSym = Install-BrowseMod -Mod $symMod -State $st0 -StagingBaseDir $stageBase -ApiBaseUrl $baseUrl -WebBaseUrl $baseUrl -TestHosts @('127.0.0.1')
     Test-That (-not $rSym.Ok -and $rSym.Error -like '*symbolic link*') 'zip with symlink entry is refused'
+
+    # ---- 6b. A forge site: the address is made from our own list, redirects stay on the site, the same checks before anything is copied ----
+    $fgLib = New-TestLibrary @('Init') 'worldsmith stand-in'
+    $fgAt = Join-Path $srvDir 'worldsmith.dll'; Put $fgAt $fgLib
+    $fgSha = Get-FileSha256Hex $fgAt; $fgSize = [int64]$fgLib.Length
+    $fgProject = 'WorldSmith/WorldSmithTrainerVI'; $fgTag = 'v2026.12.30'
+    $fgApi = "/api/v1/repos/$fgProject/releases/tags/$fgTag"
+    $fgFile = "/$fgProject/releases/download/$fgTag/worldsmith.dll"
+    # (Each file's own address in the site's answer points somewhere else: it is never used.)
+    $fgAnswer = { param([string[]]$Names) @{ Type = 'application/json'; Bytes = $utf8.GetBytes((@{ tag_name = $fgTag; assets = @($Names | ForEach-Object { @{ name = $_; size = $fgSize; browser_download_url = "https://evil.example.org/$_" } }) } | ConvertTo-Json -Depth 4)) } }
+    $fgServe = { $routes[$fgApi] = & $fgAnswer @('readme.txt', 'worldsmith.dll'); $routes[$fgFile] = @{ Type = 'application/octet-stream'; Bytes = $fgLib } }
+    $fgLog = [Collections.ArrayList]::Synchronized((New-Object Collections.ArrayList)); $routes['#log'] = $fgLog
+    $mkForge = {
+        param([string]$Id, [string]$Site, [string]$Asset, [string]$Sha, [int64]$Sz, [string]$Project = $fgProject, [string]$Tag = $fgTag, $Install = @(@{ From = 'worldsmith.dll'; To = 'mods' }))
+        return [pscustomobject]@{
+            Id = $Id; Name = $Id; Author = 'tester'; Summary = 'Test mod.'; Description = 'Test mod description.'; Category = 'tools'; Homepage = ''; Licence = 'MIT'
+            Source = @{ Type = 'forge'; Host = $Site; Repo = $Project; Asset = $Asset; Tag = $Tag; Sha256 = $Sha; Size = $Sz; Url = "https://$Site/$Project" }
+            Tag = $Tag; Size = $Sz; Needs = @(); Install = $Install; Ini = @(); Works = 'unsure'; Why = ''; Notes = ''; Popularity = 1; Pinned = $false; Approved = $false; Image = ''; Date = '2026-12-31'; OneClick = $true
+        }
+    }
+    $fgInstall = { param($Mod) Install-BrowseMod -Mod $Mod -State $st0 -StagingBaseDir $stageBase -TestHosts @('127.0.0.1') -ForgeBaseUrl $baseUrl }
+    $fgGone = { param([string]$Id) if ((Read-InstalledBrowseMods $st0).Installed.ContainsKey($Id)) { $null = Remove-BrowseMod -ModId $Id -State $st0 }; -not [IO.File]::Exists("$nMods\worldsmith.dll") }
+    $fgExact = '^worldsmith\.dll$'
+
+    & $fgServe; $fgLog.Clear()
+    $rFg = & $fgInstall (& $mkForge 'fg-ok' 'git.gtahub.st' $fgExact $fgSha $fgSize)
+    Test-That ($rFg.Ok -and [IO.File]::Exists("$nMods\worldsmith.dll") -and (Get-FileSha256Hex "$nMods\worldsmith.dll") -ceq $fgSha -and ($fgLog -join ' ') -ceq "$fgApi $fgFile") "a release of a forge site is installed from the address made here, not from the one in the site's answer ($($rFg.Error); asked: $($fgLog -join ' '))"
+    Test-That (& $fgGone 'fg-ok') 'and removed again'
+
+    $rFgHash = & $fgInstall (& $mkForge 'fg-hash' 'git.gtahub.st' $fgExact ('f' * 64) $fgSize)
+    $rFgSize = & $fgInstall (& $mkForge 'fg-size' 'git.gtahub.st' $fgExact $fgSha ($fgSize + 1))
+    $rFgShort = & $fgInstall (& $mkForge 'fg-short' 'git.gtahub.st' $fgExact $fgSha ($fgSize - 1))
+    Test-That (-not $rFgHash.Ok -and $rFgHash.HashMismatch -and -not $rFgSize.Ok -and $rFgSize.HashMismatch -and -not $rFgShort.Ok -and $rFgShort.HashMismatch -and -not [IO.File]::Exists("$nMods\worldsmith.dll")) 'forge: a wrong SHA-256 or a size that is one byte off installs nothing'
+
+    $fgLog.Clear()
+    $rFgElse = & $fgInstall (& $mkForge 'fg-else' 'codeberg.org' $fgExact $fgSha $fgSize)
+    $rFgNone = & $fgInstall (& $mkForge 'fg-none' '' $fgExact $fgSha $fgSize)
+    Test-That (-not $rFgElse.Ok -and -not $rFgNone.Ok -and $rFgElse.Error -like '*not in the launcher*' -and $fgLog.Count -eq 0 -and -not [IO.File]::Exists("$nMods\worldsmith.dll")) "forge: a site that is not in the launcher's list is not even asked ($($rFgElse.Error))"
+
+    $routes[$fgFile] = @{ Redirect = "$baseUrl/attachments/7f0f7605" }; $routes['/attachments/7f0f7605'] = @{ Type = 'application/octet-stream'; Bytes = $fgLib }
+    $rFgIn = & $fgInstall (& $mkForge 'fg-in' 'git.gtahub.st' $fgExact $fgSha $fgSize)
+    Test-That ($rFgIn.Ok -and (Get-FileSha256Hex "$nMods\worldsmith.dll") -ceq $fgSha -and (& $fgGone 'fg-in')) "forge: a download the site sends on to another of its own addresses is followed ($($rFgIn.Error))"
+    $fgOut = @('https://evil.example.org/worldsmith.dll', 'http://git.gtahub.st/worldsmith.dll', 'https://git.gtahub.st:8443/worldsmith.dll', 'https://github.com/a/b/releases/download/v1/worldsmith.dll', 'https://objects.githubusercontent.com/worldsmith.dll', 'file:///C:/Windows/System32/version.dll' | Where-Object {
+            $routes[$fgFile] = @{ Redirect = $_ }
+            $r = & $fgInstall (& $mkForge 'fg-out' 'git.gtahub.st' $fgExact $fgSha $fgSize)
+            $r.Ok -or $r.Error -notlike '*Blocked URL*' -or [IO.File]::Exists("$nMods\worldsmith.dll")
+        })
+    Test-That (-not $fgOut.Count) "forge: a download sent on to another host, to http, to a port or to GitHub's hosts is refused ($($fgOut -join ', '))"
+
+    & $fgServe; $routes.Remove($fgApi); $fgLog.Clear()
+    $rFgClosed = & $fgInstall (& $mkForge 'fg-closed' 'git.gtahub.st' $fgExact $fgSha $fgSize)
+    $fgAsked = $fgLog -join ' '
+    $rFgGuess = & $fgInstall (& $mkForge 'fg-guess' 'git.gtahub.st' 'worldsmith.*\.dll' $fgSha $fgSize)
+    Test-That ($rFgClosed.Ok -and $fgAsked -ceq "$fgApi $fgFile" -and (& $fgGone 'fg-closed') -and -not $rFgGuess.Ok -and -not [IO.File]::Exists("$nMods\worldsmith.dll")) "forge: a site that does not answer the question still gives a file with a plain name, and none whose name would have to be guessed ($($rFgClosed.Error))"
+
+    $routes[$fgApi] = & $fgAnswer @('..\worldsmith.dll', 'sub/worldsmith.dll', '../worldsmith.dll', 'worldsmith.dll.', 'C:worldsmith.dll')
+    $rFgNames = & $fgInstall (& $mkForge 'fg-names' 'git.gtahub.st' 'worldsmith' $fgSha $fgSize)
+    Test-That (-not $rFgNames.Ok -and $rFgNames.Error -like '*no file matching*' -and -not [IO.File]::Exists("$nMods\worldsmith.dll") -and -not [IO.File]::Exists("$native\worldsmith.dll")) "forge: a file name in the site's answer that is a path is not a file of the release ($($rFgNames.Error))"
+
+    $routes['/api/v1/repos/evil/trav/releases/tags/v1.0.0'] = @{ Type = 'application/json'; Bytes = $utf8.GetBytes((@{ assets = @(@{ name = 'evil-traversal.zip' }) } | ConvertTo-Json -Depth 4)) }
+    $routes['/evil/trav/releases/download/v1.0.0/evil-traversal.zip'] = @{ Type = 'application/octet-stream'; Bytes = [IO.File]::ReadAllBytes($evilZip) }
+    $rFgTrav = & $fgInstall (& $mkForge 'fg-trav' 'git.gtahub.st' 'evil-traversal\.zip' $evilSha $evilSize 'evil/trav' 'v1.0.0' @(@{ From = '**'; To = 'vise/scripts' }))
+    Test-That (-not $rFgTrav.Ok -and $rFgTrav.Error -like '*unsafe entry path*' -and -not [IO.File]::Exists("$nVise\escaped.dll")) 'forge: a zip is unpacked under the same checks (..\ refused)'
+    & $fgServe
 
     # ---- 7. End-to-end UI flow: first risk notice + save backup + VISE missing -> VISE install + mod install + INI + switch on ----
     # Create fake Native save so real Backup-GameSaves backs it up!
@@ -781,6 +905,57 @@ try {
     Test-That ($asPlan.Ok -and $asWent -ceq 'vise:packages\super\vise.mod.json|vise:packages\super\scripts\lib\a.luau|vise:scripts\main.luau|vise:scripts\lib\part.luau|vise:profiles\1.0.2.1.json|mods:Data Set\x.txt') "folders of a mod's own keep their names ($asWent)"
     $asNot = @('mods/..', 'mods/../x', 'vise/packages/', 'vise//x', 'data', 'mods/a/b/c/d/e', 'mods/.packs', 'vise/a:b', 'vise/a\b', 'mods/x.', 'mods/removed-1', "mods/a`nb" | Where-Object { Test-BrowseInstallTo $_ })
     Test-That (-not $asNot.Count -and (Test-BrowseInstallTo 'vise/packages/super') -and (Test-BrowseInstallTo 'mods')) "a rule cannot name a place outside of them ($($asNot -join ', '))"
+
+    # ---- 12i. A mod of a forge site in the background: the list says it as a link that carries the release ----
+    & $fgServe
+    $asForgeOne = { param([string]$Site) @{ type = 'link'; url = "https://$Site/$fgProject"; oneclick = @{ type = 'forge'; host = $Site; repo = $fgProject; tag = $fgTag; asset = $fgExact; sha256 = $fgSha; size = $fgSize } } }
+    $asForgeJson = @{ version = 1; updated = '2099-01-03'; mods = @(
+            (& $asEntry 'as-forge' 'As Forge' (& $asForgeOne 'git.gtahub.st') @{ from = 'worldsmith.dll'; to = 'mods' }), (& $asEntry 'as-elsewhere' 'As Elsewhere' (& $asForgeOne 'codeberg.org') @{ from = 'worldsmith.dll'; to = 'mods' })
+        ) } | ConvertTo-Json -Depth 8
+    $routes['/catalog-async.json'] = @{ Type = 'application/json'; Bytes = $utf8.GetBytes($asForgeJson) }
+    $script:BrowseTestOverrides.ForgeBaseUrl = $baseUrl
+    Start-BrowseCatalogRefresh -Manual; $asOk = & $asWait
+    $asForge = & $asMod 'as-forge'; $asElse = & $asMod 'as-elsewhere'
+    $asTexts = @($ui.ModsBrowseCardsHost.Children | ForEach-Object { $_.Child.Children } | ForEach-Object { if ($_ -is [Windows.Controls.StackPanel]) { $_.Children } } | ForEach-Object { if ($_ -is [Windows.Controls.WrapPanel]) { $_.Children } } | Where-Object { $_ -is [Windows.Controls.Button] } | ForEach-Object { [string]$_.Content })
+    Test-That ($asOk -and $asForge.OneClick -and $asForge.Source.Type -ceq 'forge' -and -not $asElse.OneClick -and $asElse.Source.Type -ceq 'link' -and (($asTexts | Sort-Object) -join ',') -ceq 'Install,Open page') "in the background: a forge mod of our list has Install, one of another site has Open page ($($asTexts -join ','))"
+    Start-BrowseModInstall $asForge; $asOk = & $asWait
+    Test-That ($asOk -and -not $script:BrowseBusy -and [IO.File]::Exists("$nMods\worldsmith.dll") -and (Get-FileSha256Hex "$nMods\worldsmith.dll") -ceq $fgSha -and (& $asSays 'installed_ok' @('As Forge', $fgTag))) "in the background: a forge mod is installed with one click ($($ui.ModsBrowseStatusText.Text))"
+    Show-BrowseModDetail $asForge
+    $asPage = @($ui.ModsBrowseDetailActions.Children | Where-Object { $_ -is [Windows.Controls.Button] -and [string]$_.Tag -ceq "https://git.gtahub.st/$fgProject" })
+    Test-That ($asPage.Count -eq 1 -and [string]$asPage[0].Content -ceq (Get-BrowseModsText 'btn_creator_page' @() 'en')) 'the page of a forge mod still opens the page its link names'
+    Click $ui.ModsBrowseDetailBack
+    Invoke-BrowseModRemove $asForge
+    $asOldSays = & $fgOld $asForgeJson
+    Test-That (-not [IO.File]::Exists("$nMods\worldsmith.dll") -and $asOldSays.Ok -and $asOldSays.Catalog.Mods.Count -eq 2 -and -not @($asOldSays.Catalog.Mods | Where-Object { $_.Source.Type -cne 'link' -or $_.OneClick }).Count) "launcher 4.2.4 shows both entries of that list as links ($($asOldSays.Error))"
+
+    # ---- 12j. Megabytes on the page while a file comes, and Cancel (the button under the bar) ----
+    $asBig = New-Object byte[] 700KB; (New-Object Random 7).NextBytes($asBig)
+    $asSlow = & $asZip 'as/slow' 'v1' 'AsSlow.dgtex' @{ 'AsSlow.dgtex' = $asBig }
+    $routes['/catalog-async.json'] = @{ Type = 'application/json'; Bytes = $utf8.GetBytes((@{ version = 1; updated = '2099-01-04'; mods = @((& $asEntry 'as-slow' 'As Slow' $asSlow @{ from = 'AsSlow.dgtex'; to = 'mods/textures' })) } | ConvertTo-Json -Depth 8)) }
+    Start-BrowseCatalogRefresh -Manual; $null = & $asWait
+    $asSlowMod = & $asMod 'as-slow'
+    $asHidden = $ui.ModsBrowseCancelBtn.Visibility -eq 'Collapsed'
+    $routes['/dl/as/slow/v1/AsSlow.dgtex'].SlowMs = 40
+    Start-BrowseModInstall $asSlowMod
+    $asShown = $ui.ModsBrowseCancelBtn.Visibility -eq 'Visible' -and $ui.ModsBrowseCancelBtn.IsEnabled -and [string]$ui.ModsBrowseCancelBtn.Content -ceq 'Cancel'
+    # (No pump here: the job goes on in its own runspace, and says on the shared table how far it is.)
+    $asUntil = (Get-Date).AddSeconds(30); $asMb = ''
+    while ((Get-Date) -lt $asUntil -and $asMb -notmatch ' of \d+ MB$') { Start-Sleep -Milliseconds 20; $asMb = [string]$script:BrowseSyncProgress['Text'] }
+    $asStage = [string]$script:BrowseSyncProgress['Stage']
+    $asNum = $script:BrowseSyncProgress['Num']
+    $asLine = Get-BrowseProgressText @{ Stage = 'download'; Text = 'English words of the job'; Num = @{ Name = 'KZIOX Real'; GotMb = 5; OfMb = 862 } } 'en'
+    $asLines = @('resolve', 'verify', 'unpack', 'place', 'done' | ForEach-Object { Get-BrowseProgressText @{ Stage = $_; Text = 'as the job said it'; Num = @{ Name = 'KZIOX Real'; GotMb = 5; OfMb = 862 } } 'en' }) -join ' | '
+    Click $ui.ModsBrowseCancelBtn
+    $asOk = & $asWait
+    $asParts = @(Get-ChildItem -LiteralPath (Join-Path $place.Data 'mods-staging') -Force -ErrorAction SilentlyContinue)
+    Test-That ($asHidden -and $asShown -and $asStage -ceq 'download' -and $asMb -ceq (Get-BrowseModsText 'downloading_mb' @('As Slow', 0, 1) 'en') -and $asNum.Name -ceq 'As Slow' -and $asNum.OfMb -eq 1) "in the background: Cancel stands under the bar while a mod is installed, and the page says megabytes while the file comes ($asMb; $asStage)"
+    Test-That ($asOk -and -not $script:BrowseBusy -and (& $asSays 'cancelled' @()) -and $ui.ModsBrowseCancelBtn.Visibility -eq 'Collapsed' -and -not [IO.File]::Exists("$nMods\textures\AsSlow.dgtex") -and -not $asParts.Count) "in the background: a click on Cancel ends the install, nothing is installed or kept ($($ui.ModsBrowseStatusText.Text); left: $($asParts.Count))"
+    Test-That ($asLine -ceq 'Downloading KZIOX Real: 5 of 862 MB' -and $asLines -ceq 'Downloading KZIOX Real... | Checking file size and SHA-256... | Installing KZIOX Real... | Installing KZIOX Real... | as the job said it') "the line under the bar is made on the page, from the numbers the job hands over ($asLine | $asLines)"
+    $routes['/dl/as/slow/v1/AsSlow.dgtex'].SlowMs = 0
+    Start-BrowseModInstall $asSlowMod; $asOk = & $asWait
+    Test-That ($asOk -and [IO.File]::Exists("$nMods\textures\AsSlow.dgtex") -and (& $asSays 'installed_ok' @('As Slow', 'v1')) -and $ui.ModsBrowseCancelBtn.Visibility -eq 'Collapsed') "in the background: after a cancelled try the same mod is installed by the next click ($($ui.ModsBrowseStatusText.Text))"
+    Invoke-BrowseModRemove $asSlowMod
+
     ${function:Confirm-NativeMods} = $asConfirm
     $SelfTest, $window, $script:BrowseTestOverrides, $script:BrowseCatalog = $asWas
 

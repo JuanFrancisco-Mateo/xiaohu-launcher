@@ -32,6 +32,9 @@ pub(super) struct Start {
 }
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
+/// Photo Mode: off, on from the next start, and a choice that opens it now.
+const PHOTO_MODE: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on"), (PHOTO_OPEN, "photo.choice.open")];
+const PHOTO_OPEN: &str = "open";
 /// Contrast, saturation, highlights and shadows of the picture: 100% changes nothing and stands first, and a step from it goes to a neighbour. (Below half and
 /// above half as much again no picture is one to play with: no contrast at all is a grey screen.)
 const GRADE_PCT: &[(&str, &str)] = &[
@@ -159,6 +162,7 @@ pub(super) fn words(row: &str, what: &str) -> &'static str {
         ("faster_rays", "about") if super::base::begin::by_itself(row) => "faster_rays_here",
         ("shorter_waits", "about") if super::base::begin::by_itself(row) => "shorter_waits_here",
         ("light_halves", "about") if super::base::begin::by_itself(row) => "light_halves_here",
+        ("rayless_light", "about") if super::base::begin::by_itself(row) => "rayless_light_here",
         ("optimised", "about") if super::base::begin::by_itself(row) => "optimised_here",
         // (The last run with it did not end well.)
         ("far_detail", "about") if crate::engine::threads_async::is_left_out(row) => "far_detail_left_out",
@@ -269,6 +273,8 @@ const MIP_BIASES: &[(&str, &str)] = &[
 /// as Xiaohu Native's play defaults have each); `xiaohu-native run` sets the effect's
 /// `XIAOHU_NATIVE_NO_...` switch from it.
 const EFFECT: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
+/// The switch of the row "Film grain": `1` leaves the engine's noise out (`crate::engine::effects`).
+pub(super) const FILM_GRAIN: &str = "XIAOHU_NATIVE_NO_FILM_GRAIN";
 /// Depth of field: off, cutscenes only, or on.
 const DEPTH_OF_FIELD: &[(&str, &str)] = &[("0", "menu.choice.off"), ("cutscenes", "look.start.depth_of_field.cutscenes"), ("1", "menu.choice.on")];
 
@@ -731,6 +737,8 @@ pub(super) const STARTS: &[Start] = &[
     },
     // The phone's photos as picture files too, in Pictures (`crate::phone_photos`), from the next start.
     Start { key: "phone_photos", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_PHONE_PHOTOS") },
+    // Photo Mode (`crate::scene::photo`), from the next start; its third choice opens it now and is not kept.
+    Start { key: "photo_mode", store: Store::Menu, values: PHOTO_MODE, first: Some(crate::scene::photo::SWITCH) },
     Start {
         key: "pause_idle",
         store: Store::Menu,
@@ -874,6 +882,9 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "screen_gradient", store: Store::Menu, values: EFFECT, first: Some("XIAOHU_NATIVE_NO_SCREEN_GRADIENT") },
     Start { key: "screen_overlay", store: Store::Menu, values: EFFECT, first: Some("XIAOHU_NATIVE_NO_SCREEN_OVERLAY") },
     Start { key: "lens_flare", store: Store::Menu, values: EFFECT, first: Some("XIAOHU_NATIVE_NO_LENS_FLARE") },
+    // The noise the engine lays over the picture (`crate::engine::effects`, `grain`): there by itself, as the game has it; off
+    // (`XIAOHU_NATIVE_NO_FILM_GRAIN=1`, which `base::begin` gives it) leaves it out from the next start.
+    Start { key: "film_grain", store: Store::Menu, values: ON_OFF, first: Some(FILM_GRAIN) },
     Start { key: "depth_of_field", store: Store::Menu, values: DEPTH_OF_FIELD, first: Some("XIAOHU_NATIVE_NO_DOF") },
     // Shown by default, unlike the rows above: off (`XIAOHU_NATIVE_NO_HEAT_HAZE=1`) leaves out the
     // shimmer alone, where the Lighting tab's `leave_out` also skips the heap defrag.
@@ -886,6 +897,9 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "rt_faster", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_RT_FASTER") },
     // Five things that make rays cheaper, together (`crate::render`'s `faster_rays.rs`). NVIDIA's cards alone.
     Start { key: "faster_rays", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FASTER_RAYS") },
+    // Windows that reflect, the sky's light in shade, and none of it under a roof, where ray tracing is off (`crate::engine::parts`, `RAYLESS_LIGHT`): four parts
+    // of the light estimate together.
+    Start { key: "rayless_light", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_RAYLESS_LIGHT") },
     // For cards whose memory runs full (`crate::render::limit`, `MODE`): two switches together, for players to try.
     Start { key: "eight_gb", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_EIGHT_GB_MODE") },
     // Sharper roads/roadside textures above 100 km/h and smooth near/tree fade-in (`crate::engine::at_speed`, `BUNDLE`).
@@ -1155,6 +1169,7 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
         "XIAOHU_NATIVE_NO_LENS_FLARE",
         "XIAOHU_NATIVE_NO_DOF",
         "XIAOHU_NATIVE_NO_HEAT_HAZE",
+        FILM_GRAIN,
     ];
     let var = o.first?;
     if NO_SWITCHES.contains(&var) {
@@ -1456,6 +1471,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         crate::panels::f1::base::gpu::overlay::perf::set_size(crate::panels::f1::base::gpu::overlay::perf::Size::of(to as u32));
         tracing::info!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "photo_mode" && value == PHOTO_OPEN {
+        // At once and not kept: it opens when the menu is closed, or says why not. The row stays as it was.
+        crate::scene::photo::asked(true);
+        tracing::info!("settings       menu: photo_mode -> open now");
         return;
     }
     if let Some(went) = ours::set(o.key, value) {

@@ -126,7 +126,7 @@ pub(super) fn of_work(name: &str) -> (&'static str, &str) {
     if name.starts_with("structures for rays: ") {
         return (BUILDS, name);
     }
-    if name.starts_with("copies: ") {
+    if name.starts_with("copies: ") || name.starts_with("clears: ") {
         return (COPIES, name);
     }
     let what = match name {
@@ -385,6 +385,9 @@ mod tests {
             ("copies", (COPIES, "copies")),
             ("structures for rays: of instances", (BUILDS, "structures for rays: of instances")),
             ("copies: 1704x960 f41 <- 1704x960 f41", (COPIES, "copies: 1704x960 f41 <- 1704x960 f41")),
+            // (With the census of clears: `clear_census.rs`.)
+            ("clears", (COPIES, "clears")),
+            ("clears: 2560x1440 f10 to 0,0,0,0, fast", (COPIES, "clears: 2560x1440 f10 to 0,0,0,0, fast")),
             ("cs=0123456789abcdef", (OTHER, "cs=0123456789abcdef")),
         ] {
             assert_eq!(of_work(name), what);

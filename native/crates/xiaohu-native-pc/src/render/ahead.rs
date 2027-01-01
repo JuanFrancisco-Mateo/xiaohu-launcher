@@ -433,10 +433,16 @@ fn single_target(p: &Pipeline) -> Option<Pipeline> {
 /// `XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET=0`: do not compile the G-buffer's single-target form before play.
 const SINGLE_TARGET_SWITCH: &str = "XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET";
 
+/// `XIAOHU_NATIVE_RADEON_SINGLE_TARGET=1` (off by itself: no Radeon has run it): a Radeon under Windows has the single-target form compiled before play
+/// too, for the pairs of `drawn` alone, however many threads and however much memory the PC has. AMD's compiler takes 400 to 600 MB a thread and the
+/// first start of an RX 9060 XT took 19.8 minutes as it was (`docs/RADEON.md`), so never all of them. Without it each pair the meshlet flush meets in
+/// play is compiled while the frame waits, as on every card before 4.2.3. `XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET=0` goes before it.
+const RADEON_SINGLE_TARGET_SWITCH: &str = "XIAOHU_NATIVE_RADEON_SINGLE_TARGET";
+
 /// Which G-buffer pipelines get their single-target form compiled before play ([`single_target`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SingleTarget {
-    /// None: nothing changes against 4.2.2 (non-NVIDIA cards, Wine, or the switch is off).
+    /// None: nothing changes against 4.2.2 (non-NVIDIA cards but a Radeon that asks, Wine, or the switch is off).
     None,
     /// Only those whose mesh and pixel pair stands in `drawn` (which includes [`super::usual`]).
     Drawn,
@@ -461,15 +467,34 @@ impl SingleTarget {
         }
     }
 
+    /// The same for a Radeon. `asked`: [`RADEON_SINGLE_TARGET_SWITCH`]; `on`: the switch for every card, which goes first. Only what was drawn with,
+    /// never all.
+    fn of_a_radeon(asked: bool, wine: bool, on: bool) -> SingleTarget {
+        if asked && on && !wine { SingleTarget::Drawn } else { SingleTarget::None }
+    }
+
     /// For this PC, once the card is known ([`super::card`]).
     pub(super) fn for_this_pc() -> SingleTarget {
-        Self::of(
-            super::card::is_nvidias(),
-            crate::panels::on_wine(),
-            xiaohu_native_core::processors::fast(),
-            crate::system::ram::all(),
-            crate::system::ram::on(SINGLE_TARGET_SWITCH),
-        )
+        let (wine, on) = (crate::panels::on_wine(), crate::system::ram::on(SINGLE_TARGET_SWITCH));
+        if super::card::is_amds() {
+            // (Read for a Radeon alone: with any other card the word is never looked at.)
+            let asked = xiaohu_native_core::switch::on(RADEON_SINGLE_TARGET_SWITCH);
+            let single = Self::of_a_radeon(asked, wine, on);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            if asked {
+                SAID.call_once(|| match single {
+                    SingleTarget::None => tracing::info!(
+                        "PC renderer: the G-buffer's single-target form is not compiled before play on this Radeon: {} ({RADEON_SINGLE_TARGET_SWITCH}=1)",
+                        if wine { "not under Wine" } else { "XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET=0 goes first" }
+                    ),
+                    _ => tracing::info!(
+                        "PC renderer: the G-buffer's single-target form is compiled before play for what was drawn with (a Radeon, {RADEON_SINGLE_TARGET_SWITCH}=1): a pair the meshlet flush draws with does not wait for the driver in play"
+                    ),
+                });
+            }
+            return single;
+        }
+        Self::of(super::card::is_nvidias(), wine, xiaohu_native_core::processors::fast(), crate::system::ram::all(), on)
     }
 }
 
@@ -1055,5 +1080,17 @@ pub(super) mod tests {
             assert_eq!(SingleTarget::of(true, false, 8, memory, true), SingleTarget::All, "{memory} bytes");
         }
         assert_eq!(SingleTarget::of(true, false, 4, 8 * GIB, true), SingleTarget::Drawn);
+    }
+
+    #[test]
+    fn a_radeon_gets_the_single_target_forms_of_what_was_drawn_only_when_asked() {
+        // Asked for, under Windows, and the switch for every card not off: what was drawn with, never all.
+        assert_eq!(SingleTarget::of_a_radeon(true, false, true), SingleTarget::Drawn);
+        // Not asked for: nothing, as before. Under Wine, or with the switch for every card off: nothing either.
+        for (asked, wine, on) in [(false, false, true), (false, true, true), (false, false, false), (true, true, true), (true, false, false), (true, true, false)] {
+            assert_eq!(SingleTarget::of_a_radeon(asked, wine, on), SingleTarget::None, "{asked} {wine} {on}");
+        }
+        // (The rule for the other cards is as it was: another maker's card gets none, whatever the PC has.)
+        assert_eq!(SingleTarget::of(false, false, 16, 64 << 30, true), SingleTarget::None);
     }
 }

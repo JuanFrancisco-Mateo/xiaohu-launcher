@@ -18,7 +18,8 @@
 //! Looking is the processor's time too: 7 to 14 ms of all threads together in a frame. With thirteen fast processors and more that is time nobody else wants.
 //! With twelve or fewer the threads that record, the driver's and the world's loader do: there the workers sleep at once by themselves ([`SLEEP_AT_ONCE`],
 //! `XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL=0` keeps them looking on for 30 us). `XIAOHU_NATIVE_PC_FEW_LOOK=1` ([`super::parts`]) has fewer of them look on, and not
-//! as long, by how many fast processors the game has ([`fewer`]), for measuring against sleeping at once.
+//! as long, by how many fast processors the game has ([`fewer`]), for measuring against sleeping at once. And with more than twelve the processors can be
+//! full as well: `XIAOHU_NATIVE_PC_LOOK_FREE=1` (off until it is measured) has the workers sleep at once for as long as they are ([`look_free`]).
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -26,7 +27,10 @@ use std::time::{Duration, Instant};
 
 use super::bedside;
 use super::own_core::Rest;
-use super::parts::{FEW_LOOK, LOOK_RESTS, WAKES};
+use super::parts::{FEW_AWAKE, FEW_LOOK, LOOK_FREE, LOOK_RESTS, WAKES};
+
+mod few_awake;
+mod look_free;
 
 /// A call in the engine's code, and the function it is to.
 struct Call {
@@ -55,7 +59,8 @@ type Take = unsafe extern "system" fn(*const Pool) -> usize;
 /// A pool of the engine's workers.
 #[repr(C)]
 struct Pool {
-    _workers: usize,
+    /// Its workers' records.
+    workers: usize,
     queues: *const Queue,
     _number: u32,
     count: u32,
@@ -198,8 +203,10 @@ enum What {
     /// Workers woken, and how long that held the caller up.
     Woke,
     Waking,
+    /// Calls for workers that [`few_awake`] held to fewer.
+    Held,
 }
-const WHATS: usize = What::Waking as usize + 1;
+const WHATS: usize = What::Held as usize + 1;
 
 /// Every thread has one of these, by turn: a count they shared would cost them more than what it counts.
 #[repr(align(128))]
@@ -403,12 +410,30 @@ pub(crate) fn frame(took: Duration) {
     }
 }
 
+/// A frame was shown, of the world's or not: the workers ask whether the processors are full ([`look_free`]).
+pub(crate) fn any_frame() {
+    look_free::frame();
+}
+
 /// What the workers did, for the log.
 pub(crate) fn lines() -> Vec<String> {
     let Some(state) = STATE.get() else { return Vec::new() };
     state.settle(&mut state.since.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut lines: Vec<String> = {
+        let counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+        (0..state.looks.len()).chain([LOADING]).filter_map(|turn| state.line(turn, &counts)).collect()
+    };
+    lines.extend(few_awake::line());
+    lines.extend(look_free::line());
+    // (Where the threads are: a processor of several pieces, and which of them Windows rests.)
+    lines.extend(crate::system::cores::line());
+    lines
+}
+
+/// What all threads counted of one kind so far, whoever's turn it was.
+fn all_of(what: What) -> u64 {
     let counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
-    (0..state.looks.len()).chain([LOADING]).filter_map(|turn| state.line(turn, &counts)).collect()
+    counts.iter().flat_map(|c| &c.0).map(|turn| turn[what as usize].load(Relaxed)).sum()
 }
 
 /// In place of the engine's function where a worker asks its own pool.
@@ -418,8 +443,8 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
     // SAFETY: as above.
     let job = unsafe { take(pool) };
     match STATE.get() {
-        // (A pool with one worker has work now and then: that one sleeps.)
-        Some(state) if job == 0 && pool.count > 1 => {
+        // (A pool with one worker has work now and then: that one sleeps. So do all while the processors are full, where [`look_free`] is there.)
+        Some(state) if job == 0 && pool.count > 1 && !look_free::full() => {
             let turn = state.now.load(Relaxed);
             // SAFETY: as above.
             MINE.with(|mine| unsafe { look_on(state, state.look(turn), pool, take, |what, n| mine.add(turn, what, n)) })
@@ -591,6 +616,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if LOOK_RESTS.wanted() {
             LOOK_RESTS.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
         }
+        if FEW_AWAKE.wanted() {
+            FEW_AWAKE.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
+        }
+        if LOOK_FREE.wanted() {
+            LOOK_FREE.is_not("XIAOHU_NATIVE_PC_JOB_WAKE_GRADED is active");
+        }
         let others = ["XIAOHU_NATIVE_PC_WARM_WAKES", "XIAOHU_NATIVE_PC_JOB_LOOK", "XIAOHU_NATIVE_PC_JOB_TAIL", SLEEP_SMALL];
         for other in others.into_iter().filter(|name| std::env::var_os(name).is_some()) {
             tracing::warn!("the engine: {other} does nothing beside XIAOHU_NATIVE_PC_JOB_WAKE_GRADED=1");
@@ -605,6 +636,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         FEW_LOOK.is_not("XIAOHU_NATIVE_PC_JOB_LOOK says how they look on");
     }
     let by_part = by_part && looks.is_none();
+    let said = looks.is_some();
     let mut looks = looks.unwrap_or_else(|| {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: XIAOHU_NATIVE_PC_JOB_LOOK={asked} says nothing: microseconds[xworkers], up to {MOST} of them");
@@ -636,6 +668,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         }
     }
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
+    look_free::install(said, looks.iter().any(|look| look.micros > 0));
     let _ = STATE.set(State { by_part, tail_only, ..State::new(base, looks) });
     TAKE.store(base + ASKS.to, Release);
     // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
@@ -645,7 +678,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if WAKES.wanted() {
             WAKES.is_not("XIAOHU_NATIVE_PC_WARM_WAKES is active");
         }
+        if FEW_AWAKE.wanted() {
+            FEW_AWAKE.is_not("XIAOHU_NATIVE_PC_WARM_WAKES is active");
+        }
     } else {
+        // SAFETY: by contract; the function's first bytes are the engine's own here, and the call in it that is replaced below lies behind them.
+        unsafe { few_awake::install(base) };
         for (call, ours, engines) in [(&SLEEPS, sleep as *const () as usize, &SLEEP), (&WOKEN_AT, wake as *const () as usize, &WAKE)] {
             engines.store(base + call.to, Release);
             // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
@@ -734,7 +772,7 @@ mod tests {
     fn pools(counts: [u32; 2]) -> &'static [Pool; 2] {
         let queues = || -> &'static [Queue] { Vec::leak((0..7).map(|_| Queue { put: AtomicU32::new(0), taken: AtomicU32::new(0), _places: [const { AtomicU32::new(0) }; 0x1800] }).collect()) };
         let all: &'static mut [Pool; 2] = Box::leak(Box::new(counts.map(|count| Pool {
-            _workers: 0,
+            workers: 0,
             queues: queues().as_ptr(),
             _number: 0,
             count,

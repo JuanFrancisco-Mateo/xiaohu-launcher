@@ -5,8 +5,9 @@
 //! sorting, what they hit, the smoothing) has next to nothing to do; and in the place of the mixing with the frames before, a program of ours shows what the last
 //! frame mirrored, where it is now (`render/mirror_rest.rs`). Water and glass have lists of their own and are left alone.
 //!
-//! When nothing rests is what [`super::gather_rest`] says, for the same reasons: a view that turns, cuts, cutscenes, slow frames, Ray Reconstruction; it always
-//! keeps the strict turn rule ([`super::gather_rest::STRICT`]) and does not take `XIAOHU_NATIVE_PC_REST_DRIVE`.
+//! When nothing rests is what [`super::gather_rest`] says, for the same reasons: a view that turns, cuts, cutscenes, slow frames, Ray Reconstruction; it
+//! keeps the strict turn rule ([`super::gather_rest::STRICT`]) and does not take `XIAOHU_NATIVE_PC_REST_DRIVE`. At a walk (`XIAOHU_NATIVE_PC_REST_WALK=1`, off by
+//! itself, and seen) it takes that part's rule for reflections ([`super::gather_rest::walk`]).
 //! The title's count of these frames is kept in the same way.
 //!
 //! The places in the engine and the way are taken over from another project (`native/NOTICE.md`).
@@ -34,8 +35,10 @@ const CODE: (usize, &[u8]) = (0x22_AF8A, &[0x41, 0xB8, 0xFF, 0xFF, 0, 0, 0xBA, 0
 const NAMED_AT: [(usize, usize, usize); 5] =
     [(MIRRORS.rva, 0x22_99F1, 0), (REFUSED, 0x22_AF04, 1), (COUNT, 0x22_AF86, 0), (COUNT, 0x22_AFAC, 0), (TRUSTED, 0x22_B007, 0)];
 
-/// Reflections always keep the strict turn rule (see [`gather_rest::STRICT`]).
+/// Reflections keep the strict turn rule (see [`gather_rest::STRICT`]), but for the walk's where that part works.
 const RULE: Rule = STRICT;
+/// Frames since the last line that rested by the walk's rule alone.
+static WIDER: AtomicU64 = AtomicU64::new(0);
 /// (In the frames in which the light caches rest, so that not all of it falls into the same ones as the gathering's.)
 static STATE: Mutex<State> = Mutex::new(State::new(0));
 static BODY: AtomicUsize = AtomicUsize::new(0);
@@ -52,7 +55,10 @@ unsafe extern "system" fn mirrors() {
             let (refused, ready) = (title.read::<u8>(REFUSED) != 0 || title.read::<f32>(TRUSTED) < 1.0, passes::ready());
             WHY[0].fetch_add(refused.into(), Relaxed);
             WHY[1].fetch_add((!ready).into(), Relaxed);
-            STATE.lock().unwrap_or_else(PoisonError::into_inner).frame(title, MIRROR_REST.works(), refused || !ready, (COUNT, APART), RULE)
+            let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            let step = state.frame(title, MIRROR_REST.works(), refused || !ready, (COUNT, APART), gather_rest::walk(true).unwrap_or(RULE));
+            WIDER.fetch_add(state.rested_wider().into(), Relaxed);
+            step
         };
         passes::frame(step == Step::Rests);
         FRAMES[step as usize].fetch_add(1, Relaxed);
@@ -70,8 +76,9 @@ pub(crate) fn line() -> Option<String> {
         format!(
             "the reflections: traced in {ran} of {} frames ({due} at their turn, {calm} in a slow frame, within two seconds of a load or a cut, or where they \
              cannot rest, {turned} while the view turned, {held} held off or in a cutscene), and shown again in {rests}; the title did not trust the frame before in \
-             {untrusted}, and nothing was there to show it with in {unready}",
-            ran + rests
+             {untrusted}, and nothing was there to show it with in {unready}; {} rested by a wider rule alone",
+            ran + rests,
+            WIDER.swap(0, Relaxed)
         )
     })
 }
@@ -116,7 +123,9 @@ mod tests {
     }
 
     #[test]
-    fn reflections_always_keep_the_strict_turn_rule() {
+    fn reflections_keep_the_strict_turn_rule_and_at_a_walk_a_tighter_one_than_the_light() {
         assert_eq!(RULE, gather_rest::STRICT);
+        let (light, mirrors) = (gather_rest::walk_rule(None, false), gather_rest::walk_rule(None, true));
+        assert!(mirrors != RULE && mirrors != light);
     }
 }

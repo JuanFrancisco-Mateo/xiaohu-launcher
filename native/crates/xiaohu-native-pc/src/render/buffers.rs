@@ -12,7 +12,7 @@ use std::time::Instant;
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
 use super::changed::{self, Turn};
-use super::{files, porter, rings};
+use super::{files, noted, porter, rings};
 use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
 use super::through::{self, Not, Open, Through, Way};
@@ -305,6 +305,7 @@ impl Buffers {
         // SAFETY: the caller's.
         let s = unsafe { self.seen(object) };
         self.let_go(object);
+        noted::gone(s.address, s.len);
         self.left.made(s.address);
         self.through.is_no_longer(s.address);
         self.counts.made.fetch_add(1, Relaxed);
@@ -423,6 +424,16 @@ impl Buffers {
             if let Some(extended) = super::noise_cycle::rewrite(object, words) {
                 // SAFETY: writable lock buffer before copy/porter submission.
                 unsafe { ((from + super::noise_cycle::WORDS_OFFSET) as *mut u32).write_unaligned(extended) };
+            }
+        }
+        // (Of the bones and the vehicles the engine fills some entries, and which ones is noted: the card has the rest since this buffer's unlock before.)
+        if let Some(which) = noted::of(lock).filter(|_| !inside && !part) {
+            let may = from as u64 == address && s.bind & WRITTEN == 0;
+            // SAFETY: the memory of the lock, all of which is copied from there as ever.
+            if let Some(parts) = unsafe { noted::taken(which, address, from as *const u8, len, may) } {
+                // SAFETY: parts of the same.
+                parts.into_iter().for_each(|r| unsafe { self.put(address + r.start as u64, from + r.start, r.len() as u64) });
+                return self.took(began);
             }
         }
         // (Behind it nothing has changed since the unlock before, or since the buffer was made: the card has that.)
@@ -642,6 +653,7 @@ impl Buffers {
         if let Some((address, len)) = held {
             porter::nothing_in(address, len);
             changed::gone(address, len);
+            noted::gone(address, len);
             self.through.is_no_longer(address);
             self.space.let_go(address, len);
         }
@@ -652,6 +664,7 @@ impl Buffers {
     pub(crate) fn streamed_out(&self, address: u64, len: u64) {
         porter::nothing_in(address, len.max(1));
         changed::gone(address, len.max(1));
+        noted::gone(address, len);
         let (objects, gone) = {
             let mut b = self.books();
             let objects: Vec<usize> = b.by_address.range((address, 0)..(address + len.max(1), 0)).map(|((_, object), _)| *object).collect();
@@ -720,6 +733,7 @@ impl Buffers {
             n(&c.microseconds) as f64 / 1000.0,
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
         ) + &changed::line()
+            + &noted::line()
             + &rings::line()
             + &self.left.line()
             + &self.through.line()

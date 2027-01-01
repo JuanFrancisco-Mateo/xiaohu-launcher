@@ -5,8 +5,16 @@
 //! (`OPUS_HAVE_RTCD`, `CPU_INFO_BY_C`): SSE and SSE2 presumed on x86-64 as its CMake does, SSE4.1 and AVX2 asked of
 //! the processor at the decoder's making, the AVX2 files compiled with their own flags (MSVC `/arch:AVX2`, else
 //! `-mavx2 -mfma -mavx`), so one binary suits every x86-64 processor. Other targets: the plain C build.
+//!
+//! `XIAOHU_NATIVE_OPUS_FOR_AVX2=1` when it is built (off; to be tried): the common files too are compiled for AVX2, which the program around it needs
+//! anyway (`x86-64-v3`). The samples must stay the same to the bit, so a multiplication and an addition are not made one: MSVC is told so at the head of
+//! each file (`#pragma fp_contract(off)`, by `/FI`), the others get no FMA at all. The test `the_samples_are_the_same_to_the_bit...` in `src/lib.rs` says
+//! whether they did.
 
 use std::path::{Path, PathBuf};
+
+/// Says that the common files too are to be compiled for AVX2.
+const FOR_AVX2: &str = "XIAOHU_NATIVE_OPUS_FOR_AVX2";
 
 /// A make line's continuation mark.
 const BACKSLASH: char = 92 as char;
@@ -123,5 +131,19 @@ fn main() {
     }
     let mut b = cc::Build::new();
     setup(&mut b);
+    println!("cargo:rerun-if-env-changed={FOR_AVX2}");
+    if x86 && std::env::var(FOR_AVX2).is_ok_and(|said| said.trim() == "1") {
+        if msvc {
+            let head = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("xiaohu_native_opus_exact.h");
+            std::fs::write(&head, "#pragma fp_contract(off)\n").unwrap_or_else(|e| panic!("libopus: {}: {e}", head.display()));
+            b.flag("/arch:AVX2").flag(&format!("/FI{}", head.display()));
+            if b.get_compiler().is_like_clang_cl() {
+                b.flag("/clang:-ffp-contract=off");
+            }
+        } else {
+            b.flag("-mavx2").flag("-mavx").flag("-ffp-contract=off");
+        }
+        println!("cargo:warning=libopus: its common files are compiled for AVX2 ({FOR_AVX2}=1)");
+    }
     b.files(&common).compile("xiaohu_native_opus");
 }

@@ -84,6 +84,11 @@ pub(crate) fn take() {
     begin(false);
 }
 
+/// Photo Mode's picture: without anything of ours on it, among the player's pictures of this game, as the game's own camera for photos has it.
+pub(crate) fn take_bare() {
+    begin(true);
+}
+
 /// The same; the path it will have, or none if there is one under way or it cannot be.
 fn begin(by_the_game: bool) -> Option<PathBuf> {
     if !by_the_game && UNDER_WAY.swap(true, Relaxed) {

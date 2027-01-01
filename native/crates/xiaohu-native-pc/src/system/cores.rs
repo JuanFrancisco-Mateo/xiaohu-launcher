@@ -3,18 +3,26 @@
 //! What threads share goes the long way round when they stand on different pieces (the two chiplets of a Ryzen 9), and Windows spreads the game's many
 //! threads over all of them. On the player's word (the menu's row `cores`, `XIAOHU_NATIVE_CORES=ccd`) the process keeps to one: that with the largest cache,
 //! the first where they are alike. It is a wish: Windows still goes elsewhere when it has to. What works behind the game, making pipelines and
-//! reading files, stays free ([`anywhere`]), so that it takes nothing from the game while the other piece idles.
+//! reading files, stays free ([`anywhere`]), so that it takes nothing from the game while the other piece idles. Free is not elsewhere: Windows may
+//! still put it beside the game. `XIAOHU_NATIVE_PC_BEHIND_ELSEWHERE=1` (off by itself) has it keep to the pieces that are not the game's.
 //!
 //! Never by itself: players of the same processor measured both, fewer long frames and more of them. The rule of which piece is Xiaohu Native's
 //! (`xiaohu-native-hle` `placement.rs`), as is the variable's name.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::SystemInformation::*;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION,
 };
+
+mod parked;
+pub(crate) use parked::line;
+
+/// Whether the process keeps to one piece now ([`keep`]).
+static KEPT: AtomicBool = AtomicBool::new(false);
 
 /// The fewest cores of a piece the game is kept to: the console gives it seven, and six with two threads each have carried it.
 const LEAST: usize = 6;
@@ -37,6 +45,8 @@ struct Pieces {
     /// The names Windows has for the processors of the piece the game is kept to.
     best: Vec<u32>,
     all: Vec<u32>,
+    /// Those of all the others.
+    others: Vec<u32>,
     said: String,
 }
 
@@ -57,7 +67,9 @@ fn best(all: &[One], caches: &[Cache]) -> Option<Pieces> {
     let of = pieces.values().find(|of| bytes(of) == most)?;
     let (first, last) = (of.iter().map(|one| one.number).min()?, of.iter().map(|one| one.number).max()?);
     let said = format!("one of {} pieces, with {} MiB of cache: {} processors, {first} to {last}", pieces.len(), most >> 20, of.len());
-    Some(Pieces { best: of.iter().map(|one| one.id).collect(), all: all.iter().map(|one| one.id).collect(), said })
+    let best: Vec<u32> = of.iter().map(|one| one.id).collect();
+    let others = all.iter().map(|one| one.id).filter(|id| !best.contains(id)).collect();
+    Some(Pieces { best, all: all.iter().map(|one| one.id).collect(), others, said })
 }
 
 /// Reads what Windows writes as entries that begin with, or say behind another word, how long they are. `ask` fills the room and says how much it takes.
@@ -155,13 +167,48 @@ pub(crate) fn keep(on: bool) {
         (true, false) => tracing::info!("threads: Windows chooses among all processors"),
         (false, _) => tracing::warn!("threads: Windows does not take the wish for processors: {}", std::io::Error::last_os_error()),
     }
+    if done {
+        KEPT.store(on, Relaxed);
+        // (In play alone: at the start nothing is chosen yet, and the number is nought.)
+        if let Some(said) = parked::rules(parked::BEGAN_WITH.load(Relaxed), xiaohu_native_core::processors::usable()) {
+            tracing::warn!("{said}");
+        }
+    }
+}
+
+const ELSEWHERE: &str = "XIAOHU_NATIVE_PC_BEHIND_ELSEWHERE";
+
+/// Whether what works behind the game keeps to the pieces that are not the game's (`XIAOHU_NATIVE_PC_BEHIND_ELSEWHERE=1`; off by itself, for nobody has
+/// measured it). Meant beside the row `cores`: without that the game's own threads are on those pieces too.
+fn elsewhere() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(ELSEWHERE);
+        match pieces().filter(|_| on) {
+            Some(pieces) => tracing::info!(
+                "threads: what works behind the game, making pipelines and reading files, keeps to the {} processors that are not of the game's piece ({ELSEWHERE}=1)",
+                pieces.others.len()
+            ),
+            None if on => tracing::info!("threads: {ELSEWHERE}=1 does nothing here: this processor has no two pieces to choose from"),
+            None => {}
+        }
+        on
+    })
+}
+
+/// Where a thread that works behind the game may run: everywhere, or on the other pieces alone.
+fn behind(pieces: &Pieces, elsewhere: bool) -> &[u32] {
+    if elsewhere && !pieces.others.is_empty() { &pieces.others } else { &pieces.all }
 }
 
 /// This thread works behind the game: it goes where there is room, whatever [`keep`] says.
 pub(crate) fn anywhere() {
+    // (Asked on every processor, so that the log says of the switch that it does nothing where it does not.)
+    let elsewhere = elsewhere();
     if let Some(pieces) = pieces() {
+        let there = behind(pieces, elsewhere);
         // SAFETY: a wish for this thread, with names Windows gave.
-        unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), pieces.all.as_ptr(), pieces.all.len() as u32) };
+        unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), there.as_ptr(), there.len() as u32) };
     }
 }
 
@@ -265,6 +312,26 @@ mod tests {
         assert_eq!(numbers(8, 2, &[32, 96]), Some((16, 16)));
         assert_eq!(numbers(6, 2, &[32, 32]), Some((0, 12)));
         assert_eq!(numbers(8, 1, &[32, 32]), Some((0, 8)));
+    }
+
+    #[test]
+    fn what_works_behind_the_game_is_everywhere_or_on_the_other_pieces() {
+        // Eight cores with the large cache behind eight without: the game's is the second piece.
+        let (all, caches) = made(8, 2, &[32, 96]);
+        let pieces = best(&all, &caches).unwrap();
+        let numbers = |ids: &[u32]| ids.iter().map(|id| id - 256).collect::<Vec<_>>();
+        assert_eq!(numbers(behind(&pieces, false)), (0..32).collect::<Vec<_>>());
+        assert_eq!(numbers(behind(&pieces, true)), (0..16).collect::<Vec<_>>());
+        assert_eq!(numbers(&pieces.best), (16..32).collect::<Vec<_>>());
+        // Three pieces: both of the others. And never nowhere.
+        let (all, caches) = made(6, 2, &[32, 32, 32]);
+        let pieces = best(&all, &caches).unwrap();
+        assert_eq!(numbers(behind(&pieces, true)), (12..36).collect::<Vec<_>>());
+        let one = Pieces { others: Vec::new(), ..pieces };
+        assert_eq!(behind(&one, true).len(), 36);
+        if std::env::var_os(ELSEWHERE).is_none() {
+            assert!(!elsewhere(), "nobody asked for it");
+        }
     }
 
     #[test]

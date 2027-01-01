@@ -466,12 +466,17 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         return;
     }
     if let Some(why) = not_now(&asked) {
+        // (With a Radeon: the starter looked, and cannot see what AMD's driver has lost of it since. Then its next start looks again.)
+        super::amds_files::before_play(&folder, &head, false);
         tracing::info!("PC renderer: pipelines that are missing are not made before play: {why}");
         return;
     }
     let Ok(program) = std::env::current_exe() else { return };
     let ready = Ready::new(&folder, &program, &head, &depends(places));
-    if ready.is() && !broken::tries_some(&folder) {
+    let is = ready.is();
+    // (With a Radeon: what counts as made is of no use where AMD's driver has lost its own files of it.)
+    let lost = super::amds_files::before_play(&folder, &head, is);
+    if is && !lost && !broken::tries_some(&folder) {
         return;
     }
     if !roomy(&folder) {
@@ -840,6 +845,10 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     {
         tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
     }
+    // (With a Radeon: what AMD's driver has of it now is what a later start is held against.)
+    if whole && let (Some(folder), Ok(head)) = (folder(places), compiled::card(device)) {
+        super::amds_files::made(&folder, &head);
+    }
     Ok(())
 }
 
@@ -849,6 +858,10 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
     // (It is opened when something is compiled.)
     driver::wake(device).inspect_err(|why| tracing::warn!(why, "PC renderer: the driver's compiler")).ok()?;
     let seen = Place::among(&driver::files());
+    // (With a Radeon: the game found AMD's own files of it gone, so no name promises anything.)
+    if let Ok(head) = compiled::card(device) {
+        super::amds_files::before_names(folder, &head);
+    }
     let opened = compiled::card(device).and_then(|head| super::finished::known(folder, &head, seen).map_err(|e| e.to_string()));
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
 }

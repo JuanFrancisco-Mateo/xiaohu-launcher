@@ -11,8 +11,10 @@ mod aim_range;
 pub(crate) mod at_speed;
 mod bare_vehicle;
 mod bedside;
+mod blocks;
 mod body_detail;
 pub mod budget;
+pub(crate) mod camera_place;
 pub mod car_detail;
 mod console_only;
 mod corner_room;
@@ -26,6 +28,7 @@ mod drawn_steps;
 mod early_flush;
 pub(crate) mod empty_effects;
 mod fast_shared_pages;
+mod far_beat;
 pub(crate) mod far_detail;
 pub mod finer;
 pub(crate) mod gather_rest;
@@ -75,7 +78,7 @@ pub(crate) mod ray_gather;
 mod ray_scene;
 mod record_guard;
 mod record_room;
-mod recording_blocks;
+pub(crate) mod recording_blocks;
 mod reflection_tiles;
 mod requests;
 pub mod shapes;
@@ -87,6 +90,7 @@ mod small;
 mod sound_effects;
 mod stale_job;
 mod street_lamps;
+mod sun_bias;
 pub(crate) mod sun_form;
 mod tables;
 mod textures;
@@ -107,6 +111,7 @@ pub(crate) mod wave_rest;
 mod weather;
 mod weathers;
 pub mod wide_interface;
+mod wide_spare;
 mod world_fade;
 
 pub(crate) use mends::{over_60, scripts_asked};
@@ -185,6 +190,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         in_place::install(base);
         jobs::install(base)?;
         order::install(base, hooks)?;
+        blocks::install(base);
         light_parts::install(base);
         light_halves::install(base);
         effects::install(base)?;
@@ -216,11 +222,13 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         probe_rest::install(base);
         gather_rest::install(base);
         mirror_rest::install(base);
+        camera_place::install(base);
         wave_rest::install(base);
         fog_rest::install(base);
         sun_form::install(base);
         shadow_sharpness::install(base);
         crisp_shadows::install(base);
+        sun_bias::install(base);
         sharp_shadows::install(base);
         aim_range::install(base);
         early_flush::install(base);
@@ -236,6 +244,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         empty_effects::install(base);
         frame_heap::install(base);
         recording_blocks::install(base);
+        wide_spare::install(base);
         instance_batch::install(base);
         mpmc_pause::install(base);
         coronas_batch::install(base);
@@ -278,6 +287,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     }
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
     unsafe { fast_sim::install(base)? };
+    // SAFETY: as above. (Behind that one: its rates may stand at the same call, and then this takes none.)
+    unsafe { far_beat::install(base) };
     // (These two only if they are asked for: `XIAOHU_NATIVE_WEATHER_FIX=1`, `XIAOHU_NATIVE_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());

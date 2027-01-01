@@ -59,7 +59,11 @@ impl Part {
             When::Never => false,
         };
         let said = std::env::var_os(self.switch).is_some().then(|| xiaohu_native_core::switch::on(self.switch));
-        let named = rt_faster(self.switch) || rt_off_look(self.switch) || xiaohu_native_core::switch::less_work(self.switch) || crate::render::faster_rays::asks(self.switch);
+        let named = rt_faster(self.switch)
+            || rt_off_look(self.switch)
+            || rayless_light(self.switch)
+            || xiaohu_native_core::switch::less_work(self.switch)
+            || crate::render::faster_rays::asks(self.switch);
         said.unwrap_or_else(|| takes_turns(self.word) || named || by_itself())
     }
 
@@ -127,6 +131,10 @@ pub(crate) static REFLECT_SKY: Part = Part::new("reflect_sky", "XIAOHU_NATIVE_RE
 /// With it and without ray tracing, shade under the open sky keeps the sky's light, which our own light around does not know, and rooms are lit as with
 /// [`ROOM_CONTRAST`] (`render/estimate.rs`, `keeps_the_sky`). Not by itself until somebody has compared the pictures.
 pub(crate) static SKY_LIGHT: Part = Part::new("sky_light", "XIAOHU_NATIVE_SKY_LIGHT", When::Never);
+/// With it, where [`SKY_LIGHT`] or [`REFLECT_SKY`] runs: under a roof, a bridge or a house on stilts the sky's light and its reflection are held down, by how
+/// much of the sky above a place the picture shows to be covered (`render/estimate.rs`, `guards_the_sky`; `sky_cover` in `shaders/estimate_open.hlsl`). Not by
+/// itself until somebody has compared the pictures.
+pub(crate) static SKY_GUARD: Part = Part::new("sky_guard", "XIAOHU_NATIVE_SKY_GUARD", When::Never);
 /// Without ray tracing, doors and people in rooms do not reflect a sky that is not there (`render/estimate.rs`, `hold_shine`): the engine's probes have its light
 /// at some places in a house, and those glowed. By itself, for it mends a fault; under the open sky it changes nothing.
 pub(crate) static ROOM_SHINE: Part = Part::new("room_shine", "XIAOHU_NATIVE_ROOM_SHINE", When::Always);
@@ -144,17 +152,32 @@ pub(crate) static WAKES: Part = Part::new("wakes", "XIAOHU_NATIVE_PC_WAKES", Whe
 /// alone, where all thirteen that look on keep the engine's own loader of the world waiting: elsewhere workers sleep at once with twelve usable processors or
 /// fewer (`XIAOHU_NATIVE_PC_JOB_SLEEP_SMALL=0` restores looking on).
 pub(crate) static FEW_LOOK: Part = Part::new("few_look", "XIAOHU_NATIVE_PC_FEW_LOOK", When::FourOnWine);
+/// With twelve processors or fewer, no more of the engine's workers are awake at once than have room beside the other threads (`engine/jobs/few_awake.rs`).
+/// Not by itself until a run has shown it.
+pub(crate) static FEW_AWAKE: Part = Part::new("few_awake", "XIAOHU_NATIVE_PC_FEW_AWAKE", When::Never);
+/// Above twelve processors the engine's workers look on for a job only while processors are free, and sleep at once while they are full
+/// (`engine/jobs/look_free.rs`). Not by itself until a run has shown it.
+pub(crate) static LOOK_FREE: Part = Part::new("look_free", "XIAOHU_NATIVE_PC_LOOK_FREE", When::Never);
 /// A worker that looks for a job rests between two looks and leaves its core to the other thread on it ([`super::jobs`]). Not by itself until a run has shown it.
 pub(crate) static LOOK_RESTS: Part = Part::new("look_rests", "XIAOHU_NATIVE_PC_LOOK_RESTS", When::Never);
 /// Beside slow cores, whoever records a long job does so on a fast one ([`super::order`], `system/cores.rs`). Not by itself until a run on such a processor
 /// has shown it.
 pub(crate) static FAST_CORES: Part = Part::new("fast_cores", "XIAOHU_NATIVE_PC_FAST_CORES", When::Never);
+/// While other programs leave no processor free, whoever records a short job goes before them too ([`super::order`], `render/meanwhile.rs`): else its thread stands ready
+/// for as long as Windows lets them go on, and the frame takes twice as long. Only where short jobs do not go first all the time. Not by itself until a run
+/// beside such a program has shown it.
+pub(crate) static FULL_PC: Part = Part::new("full_pc", "XIAOHU_NATIVE_PC_FULL_PC", When::Never);
 /// Whoever records the lighting has a core for itself where that is a frame's last job ([`super::own_core`]). Not by itself until a run on a full processor has
 /// shown it.
 pub(crate) static OWN_CORE: Part = Part::new("own_core", "XIAOHU_NATIVE_PC_OWN_CORE", When::Never);
 /// The world's own jobs (things, people, cars and what is to be loaded for them) come to the same end in fewer steps ([`super::fast_sim`], without what makes
 /// anything move less often). Not by itself until a run with few processors has shown it. How such work is cut into pieces stays ours while it is held off.
 pub(crate) static WORLD_JOBS: Part = Part::new("world_jobs", "XIAOHU_NATIVE_PC_WORLD_JOBS", When::InTheSet);
+/// People and cars that are far away or out of sight move less often than the title would have them ([`super::fast_sim`], its gentle rates;
+/// `XIAOHU_NATIVE_FAR_RATES=2` goes further). A player's choice, never by itself: one can see it. Held off, everything moves at the title's own rate, as in a
+/// mission, and at once at the lower one behind that; people fall asleep only 24 frames later, so its turns should be long
+/// (`XIAOHU_NATIVE_PC_PARTS=far_rates,nothing:300`). Not this part where `XIAOHU_NATIVE_FAST_SIM=1` has brought the rates.
+pub(crate) static FAR_RATES: Part = Part::new("far_rates", "XIAOHU_NATIVE_FAR_RATES", When::Never);
 /// Two threads the frame waits for keep their processor ([`super::one_shot`]). On by itself with twelve usable processors or fewer, not on Wine.
 pub(crate) static KEEP_YIELD: Part = Part::new("keep_yield", "XIAOHU_NATIVE_PC_KEEP_YIELD", When::WithFew);
 /// Who waits for his turn in a queue lets the others run ([`super::queue_turn`]). Not by itself: measured 28 Dec 2026 together with [`LOCK_LOOP`] on 16
@@ -176,6 +199,9 @@ pub(crate) static COMPUTE_WAITS: Part = Part::new("compute_waits", "XIAOHU_NATIV
 /// buffers once per batch sorted by pipeline, cache prebuild sizes, and cache dynamic BLAS refit scratch and unpacked 16-bit index buffers (`render/rays.rs`,
 /// `render/structures.rs`). Not by itself until a run has shown the same pictures and what it saves.
 pub(crate) static RAY_BUILDS_FAST: Part = Part::new("ray_builds_fast", "XIAOHU_NATIVE_PC_RAY_BUILDS_FAST", When::Never);
+/// How long a packed list of triangles is, is looked up at the first update of the ray structure built of it and kept for the next ones
+/// (`render/structures.rs`, `Lengths`). Not by itself until a run has shown the same pictures and what it saves.
+pub(crate) static RAY_LENGTHS_KEPT: Part = Part::new("ray_lengths_kept", "XIAOHU_NATIVE_PC_RAY_LENGTHS_KEPT", When::Never);
 /// Between two lists on the graphics queue there is one wait, at the end of the first (`render/recorder.rs`, `begin`).
 pub(crate) static ONE_WAIT: Part = Part::new("one_wait", "XIAOHU_NATIVE_PC_ONE_WAIT", When::Always);
 /// What changes a texture's layout several times before a command is one barrier for each part (`render/layouts.rs`).
@@ -187,12 +213,28 @@ pub(crate) static DISCARDS: Part = Part::new("discards", "XIAOHU_NATIVE_PC_DISCA
 pub(crate) static ROWS_ASKED: Part = Part::new("rows_asked", "XIAOHU_NATIVE_PC_ROWS_ASKED", When::Always);
 /// The title's own compute runs beside its draws ([`super::threads_async`]).
 pub(crate) static SECOND_QUEUE: Part = Part::new("second_queue", "XIAOHU_NATIVE_SECOND_QUEUE", When::Never);
+/// With [`SECOND_QUEUE`]: one more kind of the title's passes goes to the queues of its own, of those that stay beside the draws by themselves
+/// ([`super::threads_async`], `MORE`; the number is the kind's bit in the title's own word of what may go there). The title lets each of them go there
+/// itself, as on the console, so what they read and write is in order there; whether frames get shorter with any of them nobody has measured here kind by
+/// kind. `400` is the light of the water, in which a Radeon hung in another engine. All of them on NVIDIA's cards alone until somebody says otherwise. Off
+/// by themselves until a run has shown each.
+pub(crate) static QUEUE_MORE_4: Part = Part::new("queue_more_4", "XIAOHU_NATIVE_SECOND_QUEUE_MORE_4", When::Never);
+pub(crate) static QUEUE_MORE_8: Part = Part::new("queue_more_8", "XIAOHU_NATIVE_SECOND_QUEUE_MORE_8", When::Never);
+pub(crate) static QUEUE_MORE_200: Part = Part::new("queue_more_200", "XIAOHU_NATIVE_SECOND_QUEUE_MORE_200", When::Never);
+pub(crate) static QUEUE_MORE_8000: Part = Part::new("queue_more_8000", "XIAOHU_NATIVE_SECOND_QUEUE_MORE_8000", When::Never);
+pub(crate) static QUEUE_MORE_400: Part = Part::new("queue_more_400", "XIAOHU_NATIVE_SECOND_QUEUE_MORE_400", When::Never);
 /// A second thread makes the driver's calls of long recording jobs (`render/scribe.rs`).
 pub(crate) static SCRIBE: Part = Part::new("scribe", "XIAOHU_NATIVE_PC_SCRIBE", When::Never);
 /// Big buffers go to the card beside the engine's threads (`render/porter.rs`).
 pub(crate) static PORTER: Part = Part::new("porter", "XIAOHU_NATIVE_PC_PORTER", When::Never);
 /// Of a buffer that the engine fills again and again only the bytes that changed go to the card (`render/changed.rs`).
 pub(crate) static CHANGED_BYTES: Part = Part::new("changed_bytes", "XIAOHU_NATIVE_PC_CHANGED_BYTES", When::Never);
+/// Of the bones' and the vehicles' buffers, of which the engine fills a few entries each frame, only these go to the card (`render/noted.rs`). Not by itself
+/// until a run has shown what it is worth.
+pub(crate) static NOTED_SLOTS: Part = Part::new("noted_slots", "XIAOHU_NATIVE_PC_NOTED_SLOTS", When::Never);
+/// Of the lasting data only the pages somebody wrote to since the frame before go to the card, as Windows names them (`render/cached.rs`). Each of them costs
+/// the thread that writes it first a fault. Not by itself until a run has shown what it is worth.
+pub(crate) static LASTING_WATCH: Part = Part::new("lasting_watch", "XIAOHU_NATIVE_CACHED_LASTING_WATCH", When::Never);
 /// Eight places of the engine's write their buffers straight to the card, without a copy in its own memory (`render/through.rs`).
 pub(crate) static WRITES_THROUGH: Part = Part::new("writes_through", "XIAOHU_NATIVE_PC_WRITES_THROUGH", When::Always);
 /// For measuring alone: held off, the library makes no pictures between and what was in them before is shown (`render/screen_generated.rs`); and pictures are
@@ -211,11 +253,17 @@ pub(crate) static BODY_BY_SCREEN: Part = Part::new("body_by_screen", "XIAOHU_NAT
 pub(crate) static BODY_JOINTS: Part = Part::new("body_joints", "XIAOHU_NATIVE_BODY_JOINTS", When::Never);
 pub(crate) static BODY_LOOKS: Part = Part::new("body_looks", "XIAOHU_NATIVE_BODY_LOOKS", When::Never);
 pub(crate) static BODY_COUNTS: Part = Part::new("body_counts", "XIAOHU_NATIVE_BODY_COUNTS", When::Never);
+/// Who is far away moves as often a second as the title's own numbers say, not more often with shorter frames ([`super::far_beat`]). It changes what the game
+/// works out. Not by itself until a run has shown what it is worth, and somebody has looked.
+pub(crate) static FAR_BEAT: Part = Part::new("far_beat", "XIAOHU_NATIVE_PC_FAR_BEAT", When::Never);
 /// While no water is in the picture the title works it out 30 times a second, not in every frame ([`super::water_rest`]). Not by itself until a run has shown
 /// what it is worth, and that nothing floats otherwise.
 pub(crate) static WATER_REST: Part = Part::new("water_rest", "XIAOHU_NATIVE_PC_WATER_REST", When::Never);
 /// The sun's shadows near the eye have sharper edges ([`super::shadow_sharpness`]). It is seen, so never by itself.
 pub(crate) static SHADOW_SHARPNESS: Part = Part::new("shadow_sharpness", "XIAOHU_NATIVE_SHADOW_SHARPNESS", When::Never);
+/// Sun maps wider than High's 2048 points keep High's depth bias, against rings of shadow in low sun ([`super::sun_bias`]). It is seen, so never by itself.
+/// (Not among those that take turns: the title works the bias out when settings are applied, not in every frame.)
+pub(crate) static SUN_BIAS_HIGH: Part = Part::new("sun_bias_high", "XIAOHU_NATIVE_SUN_BIAS_HIGH", When::Never);
 /// Strands of hair are one drawn pixel wide with DLSS, and not blurred close by (`render/hair.rs`; NVIDIA alone). Not by itself until somebody has compared
 /// the pictures.
 pub(crate) static FINE_HAIR: Part = Part::new("fine_hair", "XIAOHU_NATIVE_FINE_HAIR", When::Never);
@@ -233,12 +281,19 @@ pub(crate) static PROBE_REST: Part = Part::new("probe_rest", "XIAOHU_NATIVE_PC_P
 pub(crate) static GATHER_REST: Part = Part::new("gather_rest", "XIAOHU_NATIVE_PC_GATHER_REST", When::Never);
 /// The same for the reflections on solid things ([`super::mirror_rest`]).
 pub(crate) static MIRROR_REST: Part = Part::new("mirror_rest", "XIAOHU_NATIVE_PC_MIRROR_REST", When::Never);
+/// **Is seen.** With [`GATHER_REST`] or [`MIRROR_REST`]: they go on resting while the camera moves slowly and evenly, a walk or a slow look around, where
+/// by themselves they rest only while the view all but stands ([`super::gather_rest`], `walk`). The light around and the reflections are then one frame old
+/// in every other frame while one moves. Fewer rays, so never by itself: a player's choice once somebody has seen pictures.
+pub(crate) static REST_WALK: Part = Part::new("rest_walk", "XIAOHU_NATIVE_PC_REST_WALK", When::Never);
 /// The waves of the shallow water are worked out once for each of their own steps, not in every frame ([`super::wave_rest`]). Not by itself until a run at the
 /// shore has shown what it is worth, and that nothing in the water jumps.
 pub(crate) static WAVE_REST: Part = Part::new("wave_rest", "XIAOHU_NATIVE_PC_WAVE_REST", When::Never);
 /// With ray tracing the fog is made 30 times a second and carried over in the frames between ([`super::fog_rest`]). Not by itself until a run has shown what
 /// it is worth, and films that smoke and light cones move evenly.
 pub(crate) static FOG_REST: Part = Part::new("fog_rest", "XIAOHU_NATIVE_PC_FOG_REST", When::Never);
+/// The same without ray tracing, where the console makes its fog 60 times a second ([`super::fog_rest`]): for those who play without rays, as nearly everybody
+/// with a Radeon does. Not by itself: no card has run it so, and its three programs of ours have run on no Radeon.
+pub(crate) static FOG_REST_RAYLESS: Part = Part::new("fog_rest_rayless", "XIAOHU_NATIVE_PC_FOG_REST_RAYLESS", When::Never);
 /// What the title draws on the processor to know what is hidden is drawn with wider registers ([`super::hidden_wide`]). Not by itself until a run has shown what
 /// it is worth.
 pub(crate) static HIDDEN_WIDE: Part = Part::new("hidden_wide", "XIAOHU_NATIVE_PC_HIDDEN_WIDE", When::Never);
@@ -300,6 +355,11 @@ pub(crate) fn fast_stage_on() -> bool {
 /// itself; the picture is the same.
 pub(crate) static EMPTY_MESH: Part = Part::new("empty_mesh", "XIAOHU_NATIVE_PC_EMPTY_MESH", When::Always);
 
+/// A dispatch whose numbers the card reads does the same with its groups in x (`render/recorder.rs`, `counts_itself`). With rays the title runs a program over
+/// each kind of surface they may have hit, and two in three of a frame's some 1,300 such dispatches have nothing to do. Not by itself until a run has shown
+/// what it is worth.
+pub(crate) static EMPTY_DISPATCH: Part = Part::new("empty_dispatch", "XIAOHU_NATIVE_PC_EMPTY_DISPATCH", When::Never);
+
 /// In a fight cars keep their full detail less far ([`super::car_detail`]). Not by itself: one can see it.
 pub(crate) static FIGHT_CARS: Part = Part::new("fight_cars", "XIAOHU_NATIVE_FIGHT_CARS", When::Never);
 
@@ -319,6 +379,11 @@ pub(crate) static FAR_LEAVES: Part = Part::new("far_leaves", "XIAOHU_NATIVE_FAR_
 
 /// Leaves, fences and nets throw no sun shadow far away (`render/purpose.rs`, `is_far_cutout`; every card). It is seen, so never by itself.
 pub(crate) static CUTOUT_SHADOWS_NEAR: Part = Part::new("cutout_shadows_near", "XIAOHU_NATIVE_CUTOUT_SHADOWS_NEAR", When::Never);
+
+/// The far pictures of trees throw no sun shadow into the two far maps of the sun's four, or into none (`render/shadow_rests.rs`; every card). Both are
+/// seen, so never by themselves.
+pub(crate) static IMPOSTER_SHADOWS_NEAR: Part = Part::new("imposter_shadows_near", "XIAOHU_NATIVE_IMPOSTER_SHADOWS_NEAR", When::Never);
+pub(crate) static NO_IMPOSTER_SHADOWS: Part = Part::new("no_imposter_shadows", "XIAOHU_NATIVE_NO_IMPOSTER_SHADOWS", When::Never);
 
 /// The sun's shadows go to maps of half the width only when the title has asked for them for five seconds ([`super::sun_form`]). Not by itself until a run
 /// has shown that they jump without it.
@@ -370,6 +435,11 @@ pub(crate) static TEX_SHARDS: Part = Part::new("tex_shards", "XIAOHU_NATIVE_PC_T
 /// itself until measured.
 pub(crate) static SHADER_KIN: Part = Part::new("shader_kin", "XIAOHU_NATIVE_SHADER_KIN", When::Never);
 
+/// What draws came to want at a place of the map is asked for from disk before the camera is there the next time, so that no draw stands for it
+/// (`render/by_place.rs`, [`super::camera_place`]). Held off, it asks for nothing and learns on; what it brought stays, so a drive with it and one
+/// without tell more than its turns. Off by itself until such drives have shown it.
+pub(crate) static PIPELINES_BY_PLACE: Part = Part::new("pipelines_by_place", "XIAOHU_NATIVE_PC_PIPELINES_BY_PLACE", When::Never);
+
 /// Uses AVX-512F (with AVX2 fallback) for shadow-buffer comparison in `render/changed.rs`. Off by itself until measured.
 pub(crate) static CHANGED_AVX512: Part = Part::new("changed_avx512", "XIAOHU_NATIVE_PC_AVX512", When::Never);
 
@@ -389,14 +459,64 @@ pub(crate) static RING_SEEN_ONLY: Part = Part::new("ring_seen_only", "XIAOHU_NAT
 /// (`render/submit.rs`, `render/objects.rs`). Off by itself until measured.
 pub(crate) static SUBMIT_BATCH: Part = Part::new("submit_batch", "XIAOHU_NATIVE_PC_SUBMIT_BATCH", When::Never);
 
+/// Keeps what the archives give most often unpacked in memory (`system/hot_rpf.rs`), and lets what is asked for seldom go first. Held off, nothing is given
+/// out of it, but it is filled all the same. Off by itself until measured.
+pub(crate) static RPF_OFTEN: Part = Part::new("rpf_often", "XIAOHU_NATIVE_PC_RPF_OFTEN", When::Never);
+
+/// A texture the title writes again and again takes over the card's object of one like it that is over with, instead of a new one each time
+/// (`render/files_card.rs`, `Spare`). Off by itself until measured.
+pub(crate) static TEXTURES_AGAIN: Part = Part::new("textures_again", "XIAOHU_NATIVE_PC_TEXTURES_AGAIN", When::Never);
+
+/// The shift and the stride of a view go to the card's two lists only where the slot had others before (`render/views.rs`, `list`). Each such word is a
+/// write into the card's memory, past the processor's cache, that the next locked instruction waits for; and most slots are given what they had. Off by
+/// itself until measured, by the processor's time and not the frame's.
+pub(crate) static LISTS_ONCE: Part = Part::new("lists_once", "XIAOHU_NATIVE_PC_LISTS_ONCE", When::Never);
+
+/// Buffer views that draws describe themselves keep a slot from frame to frame, found again by what they show (`render/kept_views.rs`), in place of a
+/// slot of the ring that is written for each draw. Not by itself until a run has shown the same pictures and what it is worth.
+pub(crate) static KEPT_VIEWS: Part = Part::new("kept_views", "XIAOHU_NATIVE_PC_KEPT_VIEWS", When::Never);
+
+/// While the PC is short of memory, what is streamed for the card and has a copy there leaves the game's working set: each chunk once, and none that came in
+/// the last minute and a half (`system/doubles.rs`). Off by itself until measured.
+pub(crate) static COLD_DOUBLES: Part = Part::new("cold_doubles", "XIAOHU_NATIVE_PC_COLD_DOUBLES", When::Never);
+
+/// Of a frame's last recording jobs, those that would end it behind the lighting go ahead of their turn too, as soon as they need not stand in their middle
+/// ([`super::order`]). Off by itself until measured: one that goes ahead takes spare blocks of the engine's memory, which the lighting may want.
+pub(crate) static TAIL_FIRST: Part = Part::new("tail_first", "XIAOHU_NATIVE_PC_TAIL_FIRST", When::Never);
+
+/// Half of the blocks for commands that the places behind a frame's first job have are spare ones, for whichever recording job asks first
+/// ([`super::wide_spare`]): here the long jobs go ahead of their turn, and those live on spare ones. Off by itself until measured: a job near the front can
+/// find them gone.
+pub(crate) static WIDE_SPARE: Part = Part::new("wide_spare", "XIAOHU_NATIVE_PC_WIDE_SPARE", When::Never);
+
+/// The process stands above the programs of normal priority (`system/priority.rs`, after pull request 30). Its switch takes words of its own (`auto`, `above`,
+/// `high`), so that file reads it, and nobody asks [`Part::wanted`] here; held off, the class is normal. Off by itself until a run beside busy programs has
+/// shown what it is worth in this engine.
+pub(crate) static PROCESS_PRIORITY: Part = Part::new("process_priority", "XIAOHU_NATIVE_PROCESS_PRIORITY", When::Never);
+
 #[cfg(test)]
 thread_local! {
+    /// Per-thread override for [`KEPT_VIEWS`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_KEPT_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`LISTS_ONCE`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_LISTS_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for [`CONTIGUOUS_TILES`] in unit tests (`None`: follow the switch).
     pub(crate) static TEST_CONTIGUOUS_TILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for [`RING_SEEN_ONLY`] in unit tests (`None`: follow the switch).
     pub(crate) static TEST_RING_SEEN_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for [`SUBMIT_BATCH`] in unit tests (`None`: follow the switch).
     pub(crate) static TEST_SUBMIT_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`TEXTURES_AGAIN`] in unit tests (`None`: follow the switch).
+    pub(crate) static TEST_TEXTURES_AGAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub(crate) fn textures_again_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TEXTURES_AGAIN.get() {
+        return on;
+    }
+    TEXTURES_AGAIN.on()
 }
 
 #[inline]
@@ -431,16 +551,59 @@ pub(crate) fn submit_batch_on() -> bool {
     SUBMIT_BATCH.on()
 }
 
+/// Whether [`LISTS_ONCE`] is put in place: asked once, when the views are made (it costs 8 MiB of memory).
+pub(crate) fn lists_once_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LISTS_ONCE.get() {
+        return on;
+    }
+    LISTS_ONCE.wanted()
+}
+
+#[inline]
+pub(crate) fn lists_once_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LISTS_ONCE.get() {
+        return on;
+    }
+    LISTS_ONCE.on()
+}
+
+/// Whether [`KEPT_VIEWS`] is put in place: asked once, when the views are made (its places are taken from the ring's blocks).
+pub(crate) fn kept_views_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_KEPT_VIEWS.get() {
+        return on;
+    }
+    KEPT_VIEWS.wanted()
+}
+
+#[inline]
+pub(crate) fn kept_views_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_KEPT_VIEWS.get() {
+        return on;
+    }
+    KEPT_VIEWS.on()
+}
+
 /// Those that can take turns.
-static PARTS: [&Part; 81] = [
-    &RAY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &ROOM_SHINE, &AIR_LAMPS, &RAY_AHEAD,
-    &RAY_GATHER, &WAKES, &FEW_LOOK, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WORLD_JOBS, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &CHANGED_BYTES,
+static PARTS: [&Part; 109] = [
+    &RAY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &SKY_GUARD, &ROOM_SHINE, &AIR_LAMPS, &RAY_AHEAD,
+    &RAY_GATHER, &WAKES, &FEW_LOOK, &FEW_AWAKE, &LOOK_FREE, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WORLD_JOBS, &KEEP_YIELD, &QUEUE_TURN, &SCRIBE, &PORTER, &CHANGED_BYTES,
     &EXACT_WAITS, &COMPUTE_WAITS, &RAY_BUILDS_FAST, &ONE_WAIT, &FEWER_CHANGES, &DISCARDS, &ROWS_ASKED, &WRITES_THROUGH, &SECOND_QUEUE, &FG_PASS, &FG_SHOW,
     &FG_SLEEPS, &FG_OWN_WAITS, &SAME_VIEWS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &FIGHT_CARS, &WATER_REST, &CLOSER_THINGS,
     &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &CUTOUT_SHADOWS_NEAR,
+    &IMPOSTER_SHADOWS_NEAR, &NO_IMPOSTER_SHADOWS,
     &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &NOTHING, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE,
     &EMPTY_MESH, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &POST_REST, &SKY_REST, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN,
-    &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH,
+    &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH, &RPF_OFTEN, &TEXTURES_AGAIN, &NOTED_SLOTS, &LASTING_WATCH, &LISTS_ONCE, &KEPT_VIEWS, &RAY_LENGTHS_KEPT, &EMPTY_DISPATCH, &COLD_DOUBLES, &TAIL_FIRST, &FULL_PC, &FAR_BEAT, &FAR_RATES,
+    &WIDE_SPARE,
+    &PIPELINES_BY_PLACE,
+    &PROCESS_PRIORITY,
+    &FOG_REST_RAYLESS,
+    &QUEUE_MORE_4, &QUEUE_MORE_8, &QUEUE_MORE_200, &QUEUE_MORE_8000, &QUEUE_MORE_400,
+    &REST_WALK,
 ];
 
 // ---------------------------------------------------------------------------
@@ -538,6 +701,29 @@ fn rt_off_look(switch: &str) -> bool {
         return false;
     }
     tracing::info!("the engine: {switch} is asked for ({RT_OFF_LOOK}=1)");
+    true
+}
+
+/// `XIAOHU_NATIVE_RAYLESS_LIGHT=1`, the row "Better light without ray tracing" of F1: [`GLASS_SEES`], [`REFLECT_SKY`], [`SKY_LIGHT`] and [`SKY_GUARD`] together,
+/// from the next start on: windows reflect what the screen shows and the sky beyond it, shade under the open sky keeps the sky's light, and under a roof that
+/// light is held down. What a switch of their own says goes first, so each can be held off alone; with ray tracing on none of them is asked.
+pub(crate) const RAYLESS_LIGHT: &str = "XIAOHU_NATIVE_RAYLESS_LIGHT";
+
+/// Whether that row is on where nobody chose. Not yet: under a house on stilts the sky's light was too bright and too blue against rays (1 Jan 2027), which is
+/// what [`SKY_GUARD`] is for, and nobody has seen a picture with that one.
+pub(crate) const RAYLESS_LIGHT_BY_ITSELF: bool = false;
+
+/// Whether the part with this switch is one of the four for light without rays.
+fn is_rayless_light(switch: &str) -> bool {
+    [GLASS_SEES.switch, REFLECT_SKY.switch, SKY_LIGHT.switch, SKY_GUARD.switch].contains(&switch)
+}
+
+/// Whether that one word asks for the part with this switch.
+fn rayless_light(switch: &str) -> bool {
+    if !is_rayless_light(switch) || !xiaohu_native_core::switch::on(RAYLESS_LIGHT) {
+        return false;
+    }
+    tracing::info!("the engine: {switch} is asked for ({RAYLESS_LIGHT}=1)");
     true
 }
 
@@ -770,10 +956,28 @@ mod tests {
             assert!(!is_rt_off_look(part.switch) && !rt_off_look(part.switch), "{}", part.word);
         }
         // Without a word nobody has it.
-        let words = [RT_OFF_LOOK, "XIAOHU_NATIVE_PC_PARTS", ROOM_CONTRAST.switch, REFLECT_ROOM.switch, GLASS_SEES.switch, AIR_LAMPS.switch];
+        let words = [RT_OFF_LOOK, RAYLESS_LIGHT, "XIAOHU_NATIVE_PC_PARTS", ROOM_CONTRAST.switch, REFLECT_ROOM.switch, GLASS_SEES.switch, AIR_LAMPS.switch];
         if words.iter().all(|name| std::env::var_os(name).is_none()) {
             assert!(four.iter().all(|part| !part.wanted()));
         }
+    }
+
+    #[test]
+    fn one_word_asks_for_the_four_for_light_without_rays() {
+        let four = [&GLASS_SEES, &REFLECT_SKY, &SKY_LIGHT, &SKY_GUARD];
+        assert!(four.iter().all(|part| is_rayless_light(part.switch)));
+        // It asks for nothing else: not for what changes rooms, and not for what the other word for rooms alone brings.
+        for part in PARTS.iter().filter(|part| four.iter().all(|one| one.switch != part.switch)) {
+            assert!(!is_rayless_light(part.switch) && !rayless_light(part.switch), "{}", part.word);
+        }
+        // Without a word nobody has it, and the row is not on by itself before somebody has seen the guard's pictures.
+        let words = [RAYLESS_LIGHT, RT_OFF_LOOK, "XIAOHU_NATIVE_PC_PARTS", GLASS_SEES.switch, REFLECT_SKY.switch, SKY_LIGHT.switch, SKY_GUARD.switch];
+        if words.iter().all(|name| std::env::var_os(name).is_none()) {
+            assert!(four.iter().all(|part| !part.wanted()));
+        }
+        assert!(!RAYLESS_LIGHT_BY_ITSELF);
+        // The guard can be held off and let go again while the game runs, as the three it goes with.
+        assert!(four.iter().all(|part| PARTS.iter().any(|one| one.word == part.word)));
     }
 
     #[test]
@@ -789,7 +993,7 @@ mod tests {
 
     #[test]
     fn what_no_run_has_shown_is_not_there_by_itself() {
-        for part in [&POST_REST, &SKY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &AIR_LAMPS, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &COMPUTE_WAITS, &RAY_BUILDS_FAST, &DISCARDS, &RINGS, &CHANGED_BYTES, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &CUTOUT_SHADOWS_NEAR, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN, &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH] {
+        for part in [&POST_REST, &SKY_REST, &HITS_REST, &ESTIMATE_SHARED, &REFLECT_ROOM, &REFLECT_SKY, &GLASS_SEES, &ROOM_CONTRAST, &SKY_LIGHT, &SKY_GUARD, &AIR_LAMPS, &LOOK_RESTS, &FAST_CORES, &OWN_CORE, &WAKES, &SAME_VIEWS, &EXACT_WAITS, &COMPUTE_WAITS, &RAY_BUILDS_FAST, &DISCARDS, &RINGS, &CHANGED_BYTES, &FG_SLEEPS, &FG_OWN_WAITS, &FIGHT_CARS, &BODY_DETAIL, &BODY_BY_SCREEN, &BODY_JOINTS, &BODY_LOOKS, &BODY_COUNTS, &WATER_REST, &CLOSER_THINGS, &CLOSER_PLANTS, &GRASS_NEAR, &GROUP_VOTE, &FAR_LEAVES, &PROBE_REST, &GATHER_REST, &MIRROR_REST, &WAVE_REST, &FOG_REST, &CUTOUT_SHADOWS_NEAR, &IMPOSTER_SHADOWS_NEAR, &NO_IMPOSTER_SHADOWS, &STEADY_SUN_SHADOWS, &SHADOW_SHARPNESS, &FINE_HAIR, &CALM_REFLECTIONS, &LIGHT_BEHIND, &TEXTURE_WAITS, &FEWER_LOCKS, &FAST_TABLES, &FAST_STAGE, &CARS_BY_DRAWN, &HIDDEN_WIDE, &EMPTY_EFFECTS, &ANISO_CAP, &CALM_MIP, &SLOT_INDEX, &TEX_SHARDS, &SHADER_KIN, &CHANGED_AVX512, &REPORT_APART, &CONTIGUOUS_TILES, &RING_SEEN_ONLY, &SUBMIT_BATCH, &RPF_OFTEN, &TEXTURES_AGAIN, &NOTED_SLOTS, &LASTING_WATCH, &LISTS_ONCE, &KEPT_VIEWS, &RAY_LENGTHS_KEPT, &EMPTY_DISPATCH, &COLD_DOUBLES, &FEW_AWAKE, &LOOK_FREE, &TAIL_FIRST, &FULL_PC, &FAR_BEAT, &FAR_RATES, &SUN_BIAS_HIGH, &WIDE_SPARE, &PIPELINES_BY_PLACE] {
             assert!(matches!(part.when, When::Never), "{}", part.word);
         }
         // (Five minute drives on an RTX 4070, 31 Dec 2026: 54.4 frames a second without, 55.1 and 56.0 with them.)

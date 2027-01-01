@@ -26,6 +26,14 @@ pub(super) struct Notice {
 
 static WAITING: Mutex<VecDeque<Notice>> = Mutex::new(VecDeque::new());
 static AT_ONCE: Mutex<Option<Notice>> = Mutex::new(None);
+/// A line that stays while nothing else is said, until it is taken away: Photo Mode's keys. (A picture taken there has no panel of ours on it.)
+static STRIP: Mutex<Option<String>> = Mutex::new(None);
+
+/// Shows `line` wherever no other words are seen, from now until `None` takes it away. From any thread.
+pub(crate) fn strip(line: Option<String>) {
+    *lock(&STRIP) = line;
+    tell(Event::Changed);
+}
 
 /// Shows it as soon as those before it have been seen. From any thread; it does not wait.
 pub(crate) fn show(head: impl Into<String>, text: impl Into<String>) {
@@ -63,6 +71,8 @@ pub(crate) fn brief(text: &str) {
 #[derive(Default)]
 pub(super) struct Notices {
     now: Option<(Notice, Instant)>,
+    /// The line that stays, as it was looked at last.
+    strip: Option<String>,
     /// It as it was painted last: what it says, over which picture.
     painted: Option<(String, [u32; 4], Arc<Pane>)>,
 }
@@ -74,13 +84,15 @@ impl Notices {
 
     /// Goes on to the next one when it is time. Whether another is seen now, or none any more.
     pub(super) fn turn(&mut self, now: Instant) -> bool {
+        let strip = lock(&STRIP).clone();
+        let another_strip = std::mem::replace(&mut self.strip, strip) != self.strip;
         let at_once = lock(&AT_ONCE).take();
         let mut waiting = lock(&WAITING);
         if let Some(brief) = at_once {
             self.interrupt(brief, &mut waiting, now);
             return true;
         }
-        self.turn_with(&mut waiting, now)
+        self.turn_with(&mut waiting, now) || another_strip
     }
 
     fn interrupt(&mut self, brief: Notice, waiting: &mut VecDeque<Notice>, now: Instant) {
@@ -106,12 +118,13 @@ impl Notices {
 
     /// Whether one is to be seen now.
     pub(super) fn is_seen(&self) -> bool {
-        self.now.is_some()
+        self.now.is_some() || self.strip.is_some()
     }
 
     /// Its words, as Classic has them in one line: what it is about, a colon, and the rest.
     fn says(&self) -> Option<String> {
-        self.now.as_ref().map(|(notice, _)| if notice.head.is_empty() { notice.text.clone() } else { format!("{}: {}", notice.head, notice.text) })
+        let said = self.now.as_ref().map(|(notice, _)| if notice.head.is_empty() { notice.text.clone() } else { format!("{}: {}", notice.head, notice.text) });
+        said.or_else(|| self.strip.clone())
     }
 
     /// The one that is seen, over a picture of this size: in the middle of its top, below what is `there`.
@@ -162,6 +175,19 @@ mod tests {
         assert!(notices.turn_with(&mut waiting, t + 4 * STAYS));
         assert!(!notices.turn_with(&mut waiting, t + 6 * STAYS) && notices.says().unwrap() == "head: third");
         assert!(notices.turn_with(&mut waiting, t + 4 * STAYS + LASTS) && notices.says().is_none());
+    }
+
+    #[test]
+    fn a_line_that_stays_is_seen_while_nothing_else_is_said() {
+        let (mut notices, t) = (Notices { strip: Some("keys".into()), ..Default::default() }, Instant::now());
+        assert!(notices.is_seen() && notices.says().unwrap() == "keys");
+        let mut waiting = VecDeque::from([Notice { head: "head".into(), text: "first".into(), stays: STAYS }]);
+        assert!(notices.turn_with(&mut waiting, t));
+        assert_eq!(notices.says().unwrap(), "head: first");
+        assert!(notices.turn_with(&mut waiting, t + STAYS));
+        assert_eq!(notices.says().unwrap(), "keys");
+        notices.strip = None;
+        assert!(!notices.is_seen() && notices.says().is_none());
     }
 
     #[test]

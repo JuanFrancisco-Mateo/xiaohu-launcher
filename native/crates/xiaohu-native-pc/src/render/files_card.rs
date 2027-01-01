@@ -32,10 +32,14 @@ use super::promise;
 use super::slow::{self, On};
 use super::space::buffer_desc;
 use crate::d3d::err;
+use crate::engine::parts;
 use crate::system::ram;
 
 /// Steps in which memory is dealt out: to textures whose finest level is small, and to all others.
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
+/// So long, and no more bytes than so, wait for the next texture like them ([`Spare`]).
+const SPARE_STAYS: Duration = Duration::from_millis(500);
+const SPARE_BYTES: u64 = 24 << 20;
 /// Bytes of a heap for either. (A larger texture gets one of its own size.)
 const HEAP: [u64; 2] = [4 << 20, 32 << 20];
 /// A heap with nothing in it stays so long.
@@ -429,12 +433,31 @@ pub(super) struct Made {
     card: Arc<Card>,
     pub(super) resource: ID3D12Resource,
     place: Place,
+    /// Another like it will be wanted soon: the title writes it itself ([`Tex::comes_again`]).
+    like: Option<Like>,
+}
+
+/// All that tells the descriptions of two textures of ours apart: dimension, width, height, depth, levels, format. (The rest is the same for all, and
+/// what else they may be read as goes by the format.)
+type Like = (i32, u64, u32, u16, u16, i32);
+
+/// A texture the title writes itself becomes a new one with every write ([`Tex::comes_again`]), hundreds a second, and each cost the driver an object
+/// made and one destroyed. One that is over with waits here for the next like it, with its place in its heap, and is that one from then on.
+///
+/// It is over with when the last [`Made`] of it was let go: nobody shows it and no list names it, the same moment from which its memory went to the next
+/// texture until now. So the card sees nothing new: bytes it is through with are written by the copying queue, in the layout they stay in. What it shows
+/// until then is what a new object shows too, something older; and the title's textures are laid out whole.
+struct Spare {
+    like: Like,
+    resource: ID3D12Resource,
+    place: Place,
+    since: Instant,
 }
 
 impl Drop for Made {
     fn drop(&mut self) {
         // (Letting go of many takes a while: the worker does, the resource first.)
-        lock(&self.card.graves).push((self.resource.clone(), self.place));
+        lock(&self.card.graves).push((self.resource.clone(), self.place, self.like));
     }
 }
 
@@ -466,6 +489,8 @@ pub(super) struct Tex {
     filled: AtomicBool,
     /// Nobody shows it: it is only kept for the next who wants it.
     kept: AtomicBool,
+    /// The title writes it itself, and may do so again.
+    again: AtomicBool,
     /// Handles that have shown it. (Some do not any more.)
     pub(super) by: Mutex<Vec<u64>>,
 }
@@ -508,8 +533,19 @@ impl Tex {
             failed: AtomicBool::new(false),
             filled: AtomicBool::new(false),
             kept: AtomicBool::new(false),
+            again: AtomicBool::new(false),
             by: Mutex::default(),
         })
+    }
+
+    /// The title writes it itself: another like it is wanted with the next write. (Said before the card is asked for it.)
+    pub(super) fn comes_again(&self) {
+        self.again.store(true, Relaxed);
+    }
+
+    fn like(&self) -> Like {
+        let d = &self.desc;
+        (d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0)
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -600,6 +636,14 @@ impl Tex {
 
     fn placed(&self, moves: Option<Moves>) -> Result<Option<Made>, String> {
         let device = &self.card.device;
+        // (One that only moves has an object, and wants another place.)
+        let like = self.again.load(Relaxed).then(|| self.like());
+        if moves.is_none()
+            && let Some(like) = like
+            && let Some((resource, place)) = self.card.takes_over(like, &self.me)
+        {
+            return Ok(Some(Made { card: self.card.clone(), resource, place, like: Some(like) }));
+        }
         let ask = |alignment: u64| {
             let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
             // SAFETY: a plain query.
@@ -619,7 +663,7 @@ impl Tex {
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
         let created = unsafe { device.CreatePlacedResource2(&heap, place.at, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, casts, &mut made) };
         match (created, made) {
-            (Ok(()), Some(resource)) => Ok(Some(Made { card: self.card.clone(), resource, place })),
+            (Ok(()), Some(resource)) => Ok(Some(Made { card: self.card.clone(), resource, place, like })),
             (created, _) => {
                 self.card.give(place);
                 Err(format!("{:?}: {created:?}", self.desc))
@@ -873,6 +917,8 @@ impl Event {
 #[derive(Default)]
 pub(super) struct Counts {
     made: AtomicU64,
+    /// Of those: took over a [`Spare`].
+    again: AtomicU64,
     /// Microseconds.
     making: AtomicU64,
     failed: AtomicU32,
@@ -912,7 +958,9 @@ pub(super) struct Card {
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
     /// Serializes `CreateHeap` misses when `heap_mend()` releases `heaps` across heap creation.
     grow: Mutex<()>,
-    graves: Mutex<Vec<(ID3D12Resource, Place)>>,
+    graves: Mutex<Vec<(ID3D12Resource, Place, Option<Like>)>>,
+    /// Objects that wait for the next texture like them, the oldest first.
+    spares: Mutex<Vec<Spare>>,
     /// Textures that were only kept and are wanted again: their heaps count as others do from now on ([`Self::promotes`]).
     seen_again: Mutex<Vec<Weak<Tex>>>,
     /// Ordinary memory on its way back to Windows, and how much each is.
@@ -981,6 +1029,7 @@ impl Card {
                 heaps: Mutex::default(),
                 grow: Mutex::default(),
                 graves: Mutex::default(),
+                spares: Mutex::default(),
                 seen_again: Mutex::default(),
                 going: Mutex::default(),
                 moves: Mutex::default(),
@@ -1198,17 +1247,84 @@ impl Card {
     /// The memory of textures nobody has any more goes back into its heaps.
     fn buries(&self) {
         let graves = std::mem::take(&mut *lock(&self.graves));
-        for (resource, place) in graves {
-            drop(resource);
-            self.give(place);
+        // (None stays while somebody waits for memory, or while the part is held off.)
+        let some_stay = parts::textures_again_on() && self.want_free.load(Relaxed) == 0 && !promise::is_in_doubt();
+        for (resource, place, like) in graves {
             self.counts.alive.fetch_sub(1, Relaxed);
             self.counts.alive_bytes.fetch_sub(place.bytes, Relaxed);
+            match like.filter(|_| some_stay && self.stays_open(place, None)) {
+                Some(like) => lock(&self.spares).push(Spare { like, resource, place, since: Instant::now() }),
+                None => {
+                    drop(resource);
+                    self.give(place);
+                }
+            }
         }
+        self.spares_go(if some_stay { SPARE_STAYS } else { Duration::ZERO });
+    }
+
+    /// Spares that have waited for so long go, and the oldest of more than [`SPARE_BYTES`].
+    fn spares_go(&self, since: Duration) {
+        let gone: Vec<Spare> = {
+            let mut spares = lock(&self.spares);
+            let mut bytes: u64 = spares.iter().map(|s| s.place.bytes).sum();
+            let mut n = 0;
+            while let Some(s) = spares.get(n)
+                && (bytes > SPARE_BYTES || s.since.elapsed() >= since)
+            {
+                bytes -= s.place.bytes;
+                n += 1;
+            }
+            spares.drain(..n).collect()
+        };
+        // (Behind the lock: letting go of an object takes a while.)
+        for Spare { resource, place, .. } in gone {
+            drop(resource);
+            self.give(place);
+        }
+    }
+
+    /// The object and the place of a spare like that, which are `of`'s from now on.
+    fn takes_over(&self, like: Like, of: &Weak<Tex>) -> Option<(ID3D12Resource, Place)> {
+        if !parts::textures_again_on() {
+            return None;
+        }
+        // (The newest: the others grow old and go.)
+        let Spare { resource, place, .. } = {
+            let mut spares = lock(&self.spares);
+            let n = spares.iter().rposition(|s| s.like == like)?;
+            spares.remove(n)
+        };
+        if !self.stays_open(place, Some(of)) {
+            drop(resource);
+            self.give(place);
+            return None;
+        }
+        // (Its heap may have had nothing in view meanwhile.)
+        if self.ranked_any.load(Relaxed) {
+            self.promote_if_minimum(place);
+        }
+        self.counts.again.fetch_add(1, Relaxed);
+        Some((resource, place))
+    }
+
+    /// Whether the heap of a place still takes textures; the place is `of`'s then, if that is said.
+    fn stays_open(&self, p: Place, of: Option<&Weak<Tex>>) -> bool {
+        let mut heaps = lock(&self.heaps);
+        let Some(Some(h)) = heaps[p.kind].get_mut(p.heap) else { return false };
+        if !h.open() {
+            return false;
+        }
+        if let Some(of) = of {
+            h.of.insert(p.at, (p.bytes, of.clone()));
+        }
+        true
     }
 
     /// The same at once, by whoever asks, and the empty heaps go back to the card: how many bytes of it.
     pub(super) fn gives_back(&self) -> u64 {
         self.buries();
+        self.spares_go(Duration::ZERO);
         if self.keep_heaps.load(Relaxed) {
             return 0;
         }
@@ -1613,8 +1729,7 @@ impl Card {
         let given = guard::given(room);
         self.given.store(given, Relaxed);
         let room = limit::of(given);
-        let fg_floor = SHORT.saturating_add(guard::fg_room_unallocated()).min(room / 2);
-        let floor = SHORT.max(self.want_free.load(Relaxed)).max(fg_floor);
+        let floor = guard::short_line(SHORT, room).max(self.want_free.load(Relaxed));
         let free = room.saturating_sub(used);
         self.short.store(guard::is_short(free, floor, self.short.load(Relaxed)) || super::unseen::is_in_the_way(), Relaxed);
         self.rank_early.store(
@@ -2064,12 +2179,17 @@ impl Card {
         let [unseen, _] = self.by_rank();
         let room = lock(&self.room).all.len();
         let (snapshot_bytes, snapshot_used) = self.snapshot_stats();
+        // (Only where there were any: without the part the line is as it was.)
+        let again = match n(&c.again) {
+            0 => String::new(),
+            again => format!("; {again} of those made took over the object one like them had left, {} wait for the next", lock(&self.spares).len()),
+        };
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not, {} left as they are for want of room elsewhere; \
              {} heaps made in {:.0} ms, the longest {:.1}; {} MiB of heaps with nothing in them that is shown, which go first when the card is short of memory ({} times one was \
              told); {} MiB of heaps beside the card, {} MiB moved out by Windows; \
-             GPU-visible snapshots {} MiB ({} MiB used)",
+             GPU-visible snapshots {} MiB ({} MiB used){}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -2097,6 +2217,7 @@ impl Card {
             super::strayed::bytes() >> 20,
             snapshot_bytes >> 20,
             snapshot_used >> 20,
+            again,
         )
     }
 }
@@ -2509,6 +2630,7 @@ impl Worker {
 
     /// `since`: rows' buffers nobody has used for so long go.
     fn tidy_since(card: &Card, since: Duration) {
+        card.spares_go(since.min(SPARE_STAYS));
         let mut gone = Vec::new();
         if !card.keep_heaps.load(Relaxed) {
             let refused = promise::is_in_doubt();
@@ -3384,6 +3506,92 @@ mod tests {
             assert!(view(not).is_none(), "{format} as {not}");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A texture the title writes again takes over the card's object of one like it that is over with, where it lies, and is read back as it was painted
+    /// last; any other texture gets an object of its own. Nothing waits while somebody wants memory or the part is held off, nor for long; and the debug
+    /// layer has nothing to say.
+    #[test]
+    fn a_texture_the_title_writes_again_takes_over_what_one_like_it_left() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let mut worker = Worker::default();
+        parts::TEST_TEXTURES_AGAIN.set(Some(true));
+        let (k, other) = (described(3, 128, 128, 1, 8, 28), described(3, 64, 64, 1, 7, 28));
+        let (l, lo) = (tiles::layout(&k).expect("a layout"), tiles::layout(&other).expect("a layout"));
+        let again = |k: &Key, l: &Layout| {
+            let t = Tex::new(&card, k, l, 0);
+            t.comes_again();
+            t
+        };
+        // Which object of the card's a texture is, and where it lies.
+        let lies = |t: &Arc<Tex>| {
+            let made = t.there().expect("a texture");
+            (made.resource.as_raw() as usize, made.place)
+        };
+        let waiting = || lock(&card.spares).len();
+        // Fills one with what `seed` paints, and reads it back.
+        let mut filled = |t: &Arc<Tex>, handle: u64, seed: u32| {
+            let (tiled, painted) = painted(&l, seed);
+            let read = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
+            let (upload, _) = card.lay(t, &read, &read.pieces((0, l.desc.mips)).0).expect("room");
+            card.send(Job { handle, into: t.clone(), uploads: vec![upload], kept: None, since: Instant::now() });
+            assert_eq!(settle(&card, &mut worker), [handle]);
+            for level in 0..l.desc.mips {
+                assert_eq!(card.read(t, &l, level).expect("read"), painted[&(level, 0)], "level {level} of the texture {handle}");
+            }
+        };
+        // One the title wrote is over with: its object waits, and its place is still taken.
+        let first = again(&k, &l);
+        filled(&first, 1, 40);
+        let (was, lay) = lies(&first);
+        let free = card.memory().1;
+        drop(first);
+        card.buries();
+        assert_eq!((waiting(), card.memory().1, card.counts.alive.load(Relaxed)), (1, free, 0));
+        // One of another size and one the title did not write get objects of their own.
+        let (small, plain) = (again(&other, &lo), Tex::new(&card, &k, &l, 0));
+        assert!(lies(&small).0 != was && lies(&plain).0 != was && waiting() == 1);
+        // The next like it is that object from now on, where it lay, and shows what it was filled with, not what the one before had.
+        let second = again(&k, &l);
+        assert_eq!((lies(&second), waiting(), card.counts.again.load(Relaxed), card.counts.alive.load(Relaxed)), ((was, lay), 0, 1, 3));
+        let whose = lock(&card.heaps)[lay.kind][lay.heap].as_ref().expect("its heap").of[&lay.at].1.upgrade();
+        assert!(whose.is_some_and(|t| Arc::ptr_eq(&t, &second)));
+        filled(&second, 2, 41);
+        // While somebody waits for memory none waits; nor while the part is held off, when those that wait go too; nor for longer than it says.
+        let taken = card.memory().1;
+        drop(second);
+        card.set_want_free(1);
+        card.buries();
+        assert_eq!((waiting(), card.memory().1), (0, taken + lay.bytes));
+        card.set_want_free(0);
+        // (Made, let go of and buried: how many wait then.)
+        let leaves = |t: Arc<Tex>| {
+            lies(&t);
+            drop(t);
+            card.buries();
+            waiting()
+        };
+        // One waits; the next takes it over, and waits in its turn.
+        assert_eq!((leaves(again(&k, &l)), leaves(again(&k, &l)), card.counts.again.load(Relaxed)), (1, 1, 2));
+        parts::TEST_TEXTURES_AGAIN.set(Some(false));
+        card.buries();
+        assert_eq!((waiting(), leaves(again(&k, &l)), card.counts.again.load(Relaxed)), (0, 0, 2));
+        parts::TEST_TEXTURES_AGAIN.set(Some(true));
+        assert_eq!(leaves(again(&k, &l)), 1);
+        lock(&card.spares)[0].since = Instant::now().checked_sub(2 * SPARE_STAYS).expect("a moment ago");
+        card.buries();
+        assert_eq!(waiting(), 0);
+        // And all of them go when the card's memory is asked back.
+        assert_eq!(leaves(again(&k, &l)), 1);
+        drop((small, plain));
+        card.gives_back();
+        assert_eq!(waiting(), 0);
+        let (all, free) = card.memory();
+        assert_eq!(all, free, "all of it is free again: {}", card.line());
+        assert!(card.line().contains("; 2 of those made took over the object one like them had left, 0 wait for the next"), "{}", card.line());
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+        parts::TEST_TEXTURES_AGAIN.set(None);
     }
 
     /// With `keep_heaps` enabled (Wine/vkd3d-proton), `tidy` neither queues compaction moves nor drops empty heaps,

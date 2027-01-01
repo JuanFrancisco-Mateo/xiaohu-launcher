@@ -42,6 +42,41 @@ Both say it in the log when DLSS is made: `DLSS: feature made render=1120x624 ou
 `E:\vt\post\native\run-native.ps1` (`-Setup <build>` once a build, then runs), `E:\vt\post\native\cmp.ps1` (Classic, Native, Native, Classic at one place, read out),
 `E:\vt\post\native\cmpread.py` (the reader). Everything this engine writes there is under `E:\vt\native-run`.
 
+## Comparing settings
+
+(After pull request 23 by JuanFrancisco-Mateo. **Not run against the game yet, by them or by us**: its tests and `-DryRun` pass, a real
+run is still owed. Until one is done, take its first table as a trial of the script, not as numbers.)
+
+`scripts\bench-settings.ps1` runs Native once per configuration of a manifest and reads the same numbers out of every run, so
+that two settings (60 fps on and off, the DLSS presets, the rows of the F1 menu) can be put side by side at one place.
+
+    pwsh -NoProfile -File scripts\bench-settings.ps1 -Config scripts\bench-settings.example.json [-Scene <name>] [-DryRun]
+
+The manifest is a JSON list of `{ "name", "env", "ini" }`: `env` are the variables Native gets for that run (the
+`XIAOHU_NATIVE_*` ones), `ini` are rows of a settings file, e.g. `{ "file": "7952987A/settings.ini", "key": "tree_quality",
+"value": "low" }`. The file is an `.ini` inside Native's data folder, `%LOCALAPPDATA%\victory\data-native`, named from there:
+a full path, or one that leaves the folder, is refused, so that a manifest from somebody else cannot write anywhere else. The
+scene is `XIAOHU_TEST_SCENE` (default `city-day,seat=foot,for=150`).
+
+For each configuration: every file it touches is kept as its exact bytes, with a copy beside it (`<file>.before-bench`), and put
+back afterwards, whatever happens; a run that was cut short finds the copy at the next start and puts it back first. **These are
+the player's own settings files**, changed for the length of a run: do not play meanwhile. Native is started with
+`target\native\xiaohu-native.exe run "<game exe>" --execute`, with the scene and an input script that presses A while the menu
+shows; the game's own window is brought to the front and gets SPACE while the profile screen is up (it asks for the keyboard,
+the pad does not pass it), so leave the keyboard alone until the drive begins. Only programs this run started are ever ended,
+and the script refuses to run while the game is open. The game's folder comes from `-GameDir`, else from `game_dir.txt` of this
+folder. The start is a short form of the launcher's (nothing of its Settings page, no folder of FSR or XeSS): compare the rows
+of one table with each other, not with a game started from the launcher.
+
+What it reads, from `test scene: READY` to the end of the drive, in the 5-second lines of `render::frames` and `host`: the mean
+of the windows' fps, the median / p95 / p99 of their ms a frame (nearest rank), the mean draws/frame, the highest card memory in
+use, and how many lines say `hitch: frame ... took ... ms`. The result is a table on the console and one CSV row per
+configuration in `bench-results\<UTC>\results.csv`; `-DryRun` prints what each configuration would change and launch.
+
+`scripts\bench-settings.example.json` holds the default and the six groups of rows tagged UNTESTED in `F1_MENU.md` (shadows,
+water, textures and LOD, volumetrics, light, the rest), each group with every one of its rows at its cheapest value.
+`scripts\tests\bench-settings.ps1` tests the manifest, the rows and the reader of the log without starting anything.
+
 ## What is not the same, whatever is set
 
 - **Draws** are counted where each engine hands them to the card. They say how full a place was within one engine, and nothing between the two; so nothing

@@ -63,7 +63,7 @@ use super::views::{asked_for, BLOCK, Blocks, Mapped, NULL, RawView, SYSTEM, TITL
 use crate::d3d::err;
 use crate::engine::gap::{self, Did};
 use crate::engine::parts::{
-    COMPUTE_WAITS, CUTOUT_SHADOWS_NEAR, DISCARDS, EMPTY_MESH, EXACT_WAITS, FEWER_LOCKS, ONE_WAIT, POST_REST, SAME_VIEWS, SKY_REST, TEXTURE_WAITS, fast_stage_on, fast_tables_on,
+    COMPUTE_WAITS, CUTOUT_SHADOWS_NEAR, DISCARDS, EMPTY_DISPATCH, EMPTY_MESH, EXACT_WAITS, FEWER_LOCKS, ONE_WAIT, POST_REST, SAME_VIEWS, SKY_REST, TEXTURE_WAITS, fast_stage_on, fast_tables_on,
 };
 use crate::title::get;
 
@@ -793,12 +793,31 @@ fn plants_in_turn() -> bool {
     *ON.get_or_init(|| in_turn(Some(FIELD_PLANTS), super::card::radeon(), crate::panels::on_wine(), crate::system::ram::on("XIAOHU_NATIVE_RADEON_PLANTS")))
 }
 
-/// Whether an indirect draw of `kind` takes the number of its groups for the number of its commands as well ([`EMPTY_MESH`]). Most is one, so a mesh draw whose
+/// Whether an indirect call of `kind` takes the number of its groups for the number of its commands as well (`mesh`: [`EMPTY_MESH`]; `dispatch`:
+/// [`EMPTY_DISPATCH`], the same for a dispatch and its groups in x). Most is one, so a mesh draw whose
 /// groups were all left out by the card runs no command at all, and any other the one it had. The first word of what the card reads for a mesh draw is that
 /// number. It is read when the arguments themselves are, by the same stage and access, so what waits for the ones waits for the other.
 /// (After EngineHook 3.3, GPL-3.0-or-later, `console/list/indirect_mesh.rs`, `Records::Counted`.)
-fn counts_itself(kind: usize, on: bool) -> bool {
-    kind == 3 && on
+fn counts_itself(kind: usize, mesh: impl Fn() -> bool, dispatch: impl Fn() -> bool) -> bool {
+    match kind {
+        2 => dispatch(),
+        3 => mesh(),
+        _ => false,
+    }
+}
+
+/// Whether a dispatch may come with a count here: not under Wine. vkd3d, which vkd3d-proton began as, leaves a dispatch out altogether when a count comes
+/// with it ("Count buffers not supported for indirect dispatch"; a draw's count it knows), and nobody has tried what today's does. Asked once, and only where
+/// [`EMPTY_DISPATCH`] is on.
+fn dispatch_counts_here() -> bool {
+    static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HERE.get_or_init(|| {
+        let wine = crate::panels::on_wine();
+        if wine {
+            tracing::info!("PC renderer: XIAOHU_NATIVE_PC_EMPTY_DISPATCH does nothing under Wine: a dispatch with a count may not run there at all");
+        }
+        !wine
+    })
 }
 
 /// Two programs that gather light along rays. Radeons are reported to stop at the first of them on the way into the world unless all that was written in front of
@@ -1818,6 +1837,11 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (a far cutout's shadow)", None, None, None);
                 return;
             }
+            if let Some(why) = super::shadow_rests::left_out(self.program.as_ref().map_or("", |(_, p)| p.title)) {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(Pipe::Graphics, why, None, None, None);
+                return;
+            }
             if POST_REST.on()
                 && !crate::script_watch::cutscene_plays()
                 && super::purpose::rest_window(r.space.frames())
@@ -1886,12 +1910,15 @@ impl Recorder {
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
+            // (One the card counts is timed where it is made, [`Self::indirect`].)
+            let cost = if matches!(work, Work::Indirect { .. }) { 0 } else { super::call_cost::begins() };
             match work {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
                 Work::Groups { count } => list.DispatchMesh(count, 1, 1),
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
             }
+            super::call_cost::ends(super::call_cost::Call::Draw, cost);
             slow::is_over(began, || format!("to draw with {} ({work:?})", made.past()));
             if let Some(n) = counted {
                 listing::counted(&list, n);
@@ -1945,6 +1972,7 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
+            super::call_cost::drawn(false, made.plan.dwords, || r.space.frames());
             if crate::engine::light_parts::counts() {
                 crate::engine::light_parts::passes(self.program.as_ref().map_or("", |(_, p)| p.title), false);
             }
@@ -2269,6 +2297,7 @@ impl Recorder {
             if exact_rt {
                 super::rays::before_trace_barrier(&list);
             }
+            let cost = if indirect.is_none() { super::call_cost::begins() } else { 0 };
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
@@ -2277,6 +2306,7 @@ impl Recorder {
                     }
                 }
             }
+            super::call_cost::ends(super::call_cost::Call::Dispatch, cost);
             if exact_rt {
                 super::rays::after_trace_barrier(&list);
             }
@@ -2304,6 +2334,7 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
+            super::call_cost::drawn(true, made.plan.dwords, || r.space.frames());
             if rr::makes() {
                 self.tell_of_rays(pipe);
             }
@@ -2385,9 +2416,11 @@ impl Recorder {
             // SAFETY: the list being recorded and a live buffer.
             unsafe { crash::sized(open, kind, &buffer, at) };
         }
-        let (count, count_at) = if counts_itself(kind, EMPTY_MESH.on()) { (Some(buffer), at) } else { (None, 0) };
+        let (count, count_at) = if counts_itself(kind, || EMPTY_MESH.on(), || EMPTY_DISPATCH.on() && dispatch_counts_here()) { (Some(buffer), at) } else { (None, 0) };
+        let cost = super::call_cost::begins();
         // SAFETY: a live buffer, a signature of ours; the caller's list. The count, where there is one, is the first word of the numbers themselves.
         unsafe { list.ExecuteIndirect(&r.signatures[kind], 1, buffer, at, count, count_at) };
+        super::call_cost::ends(if kind == 2 { super::call_cost::Call::DispatchCounted } else { super::call_cost::Call::DrawCounted }, cost);
         self.tally.indirect += 1;
         true
     }
@@ -2876,7 +2909,9 @@ impl Recorder {
                     SizeInBytes: set.1,
                     Format: if set.2 { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R16_UINT },
                 };
+                let cost = super::call_cost::begins();
                 list.IASetIndexBuffer((set.0 != 0).then_some(&raw const view));
+                super::call_cost::ends(super::call_cost::Call::Buffers, cost);
             }
             let _ = &mut set;
         }
@@ -2931,8 +2966,10 @@ impl Recorder {
             self.vertices.extend_from_slice(&views[..n]);
             // (What lies in places behind them is not read.)
             if n != 0 {
+                let cost = super::call_cost::begins();
                 // SAFETY: views on our stack.
                 unsafe { list.IASetVertexBuffers(0, Some(&views[..n])) };
+                super::call_cost::ends(super::call_cost::Call::Buffers, cost);
             }
         }
     }
@@ -2988,6 +3025,7 @@ impl Recorder {
         unsafe {
             if self.state != state.as_raw() as usize {
                 self.state = state.as_raw() as usize;
+                let cost = super::call_cost::begins();
                 match &self.open {
                     Some(open) if self.scribe.is_some() => made.set_first_in(list, || {
                         self.written();
@@ -2995,10 +3033,13 @@ impl Recorder {
                     }),
                     _ => made.set(list),
                 };
+                super::call_cost::ends(super::call_cost::Call::Pipeline, cost);
             }
             if self.sets[n].signature != signature.as_raw() as usize {
                 self.sets[n].anew(signature.as_raw() as usize);
+                let cost = super::call_cost::begins();
                 if n == 0 { list.SetGraphicsRootSignature(signature) } else { list.SetComputeRootSignature(signature) }
+                super::call_cost::ends(super::call_cost::Call::Signature, cost);
             }
         }
         let plan = &made.plan;
@@ -3072,6 +3113,7 @@ impl Recorder {
         set.valid |= bit;
         set.values[param as usize] = value;
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
+        let cost = super::call_cost::begins();
         // SAFETY: a parameter of the root signature in place, of this kind (the plan is made with it), and a value for it.
         unsafe {
             match (n, kind) {
@@ -3085,6 +3127,7 @@ impl Recorder {
                 (_, Kind::Views) => list.SetComputeRootDescriptorTable(param, handle),
             }
         }
+        super::call_cost::ends(if matches!(kind, Kind::Views) { super::call_cost::Call::Table } else { super::call_cost::Call::Address }, cost);
     }
 
     /// Brings table `i` of a pipe up to date: a ready one of the engine's, or the entries of what is bound to the engine's slots now.
@@ -3460,6 +3503,21 @@ impl Recorder {
         if let Some(slot) = same.and_then(|row| self.same.get(&row)) {
             self.last_view = None;
             self.r.short.shared.fetch_add(1, Relaxed);
+            if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
+                cell.slot = slot;
+                if cell.va == 0 {
+                    cell.va = self.r.views.va(slot);
+                }
+            }
+            return slot;
+        }
+        // (Or one that has a slot of its own from frame to frame, and is written there no more: [`Views::kept_view`]. The slot is this list's to name,
+        // as the cell is: the next list looks again.)
+        if let Some((record, v)) = self.last_view
+            && record == c.record
+            && let Some(slot) = self.r.views.kept_view(&v)
+        {
+            self.last_view = None;
             if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
                 cell.slot = slot;
                 if cell.va == 0 {
@@ -3898,6 +3956,11 @@ impl Recorder {
                     if i < count {
                         let address = r.space.title_address(ctx!(self, values + 8 * usize::from(i)));
                         self.reach("a root address", address, 4);
+                        if matches!(kind, Kind::Unordered) {
+                            // (The card writes through it, as through an unordered view: `Space::card_writes`. Nobody says how far it writes, so it is
+                            // the part of the frames' data the address lies in.)
+                            r.space.card_writes(address, 4);
+                        }
                         va = r.space.va(address);
                     }
                     self.set(list, n, v.param, kind, if va != 0 { va } else if matches!(kind, Kind::Unordered) { written } else { nothing });
@@ -3965,11 +4028,13 @@ impl Recorder {
                     if self.sets[n].has(param, words) {
                         return;
                     }
+                    let cost = super::call_cost::begins();
                     if n == 0 {
                         list.SetGraphicsRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), 0);
                     } else {
                         list.SetComputeRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), 0);
                     }
+                    super::call_cost::ends(super::call_cost::Call::Words, cost);
                 }
                 WordsAt::View { param } => {
                     if self.sets[n].has(param, words) {

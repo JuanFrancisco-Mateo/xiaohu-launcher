@@ -5,6 +5,7 @@
 /.rustc_info.json
 /xess/
 /tester-results/
+/bench-results/
 /Xiaohu-test-*.zip
 __pycache__/
 *.pyc

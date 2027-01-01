@@ -982,6 +982,11 @@ fn raw_input(lparam: isize) {
     }
     // SAFETY: a mouse's input.
     let mouse = unsafe { &raw.data.mouse };
+    // (A panel of the host's that flies a camera, while the game gets nothing.)
+    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && FOR_PANEL.load(Ordering::Relaxed) {
+        PANEL_X.fetch_add(mouse.lLastX, Ordering::Relaxed);
+        PANEL_Y.fetch_add(mouse.lLastY, Ordering::Relaxed);
+    }
     // Relative motion only (a tablet's absolute positions are left out).
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && !crate::held_out() {
         if mouse.lLastX != 0 || mouse.lLastY != 0 {
@@ -2042,6 +2047,23 @@ unsafe fn install_menus(base: usize) {
             Err(e) => tracing::warn!("menu mouse: no hover-to-select ({e})"),
         }
     }
+}
+
+/// A panel of the host's wants to know how far the mouse goes, and how far it went since it was last asked (counts: to the right, down).
+static FOR_PANEL: AtomicBool = AtomicBool::new(false);
+static PANEL_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static PANEL_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// From now on the mouse's way is counted for the host's panel, or no longer. What was counted before is dropped.
+pub(crate) fn for_panel(on: bool) {
+    FOR_PANEL.store(on, Ordering::Relaxed);
+    PANEL_X.store(0, Ordering::Relaxed);
+    PANEL_Y.store(0, Ordering::Relaxed);
+}
+
+/// How far the mouse went since the last asking: to the right, down.
+pub(crate) fn panel_moved() -> (i32, i32) {
+    (PANEL_X.swap(0, Ordering::Relaxed), PANEL_Y.swap(0, Ordering::Relaxed))
 }
 
 #[cfg(test)]

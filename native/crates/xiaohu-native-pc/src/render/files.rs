@@ -1852,7 +1852,9 @@ impl Files {
             return;
         }
         (r.flying, p.begun) = (1, false);
-        let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
+        let tex = Tex::new(&self.card, &r.key, layout, 0);
+        tex.comes_again();
+        let load = Load { handle, tex, layout: layout.clone(), bytes: Bytes::At(p.address) };
         lock(&self.loads.0).push_back(load);
         behind.loads += 1;
     }

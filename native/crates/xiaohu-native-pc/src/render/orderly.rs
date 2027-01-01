@@ -34,6 +34,8 @@ pub(super) struct Lists {
     /// How many of them are this flight's.
     used: usize,
     barrier: bool,
+    /// The kind of queue they are for: one that only copies, but for [`Self::of`].
+    kind: D3D12_COMMAND_LIST_TYPE,
     /// Why this flight must not be sent.
     fault: Option<String>,
 }
@@ -43,13 +45,19 @@ const KEPT: usize = 16;
 
 impl Lists {
     pub(super) fn new(device: &ID3D12Device) -> Result<Lists, String> {
-        Self::made(device, by_barrier())
+        Self::made(device, by_barrier(), D3D12_COMMAND_LIST_TYPE_COPY)
     }
 
-    fn made(device: &ID3D12Device, barrier: bool) -> Result<Lists, String> {
+    /// The same for a queue of another kind, one that computes or draws, which is given copies alone all the same (`carry.rs`). Where one copy wants
+    /// another over first it goes as on a queue that only copies: a list that ends is right on any queue.
+    pub(super) fn of(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Result<Lists, String> {
+        Self::made(device, by_barrier(), kind)
+    }
+
+    fn made(device: &ID3D12Device, barrier: bool, kind: D3D12_COMMAND_LIST_TYPE) -> Result<Lists, String> {
         // SAFETY: a plain creation.
-        let allocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.map_err(err("memory for a list of copies"))?;
-        Ok(Lists { allocator, all: vec![closed(device)?], used: 0, barrier, fault: None })
+        let allocator = unsafe { device.CreateCommandAllocator(kind) }.map_err(err("memory for a list of copies"))?;
+        Ok(Lists { allocator, all: vec![closed(device, kind)?], used: 0, barrier, kind, fault: None })
     }
 
     /// Begins a flight. The card is through with the one before.
@@ -107,7 +115,7 @@ impl Lists {
             let mut device: Option<ID3D12Device> = None;
             // SAFETY: a plain question.
             unsafe { self.allocator.GetDevice(&mut device) }.map_err(err("the device of a list of copies"))?;
-            self.all.push(closed(&device.ok_or("a list of copies without a device")?)?);
+            self.all.push(closed(&device.ok_or("a list of copies without a device")?, self.kind)?);
         }
         // SAFETY: a list of our own, open since `begin` or the last cut; the next one is closed, and its last flight is over.
         unsafe {
@@ -146,10 +154,10 @@ impl Lists {
     }
 }
 
-fn closed(device: &ID3D12Device) -> Result<ID3D12GraphicsCommandList7, String> {
+fn closed(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Result<ID3D12GraphicsCommandList7, String> {
     let device: ID3D12Device4 = device.cast().map_err(err("a device that makes closed lists"))?;
     // SAFETY: a plain creation.
-    unsafe { device.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_FLAG_NONE) }.map_err(err("a list of copies"))
+    unsafe { device.CreateCommandList1(0, kind, D3D12_COMMAND_LIST_FLAG_NONE) }.map_err(err("a list of copies"))
 }
 
 #[cfg(test)]
@@ -169,7 +177,7 @@ mod tests {
     #[test]
     fn a_flight_without_another_list_goes_no_further() {
         let Some(gpu) = Gpu::get() else { return };
-        let mut lists = Lists::made(&gpu.device, false).unwrap();
+        let mut lists = Lists::made(&gpu.device, false, D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
         lists.begin().unwrap();
         assert!((0..2 * KEPT).all(|_| lists.order(false)));
         assert!(lists.end().is_ok() && lists.all.len() == 2 * KEPT + 1);
@@ -184,6 +192,17 @@ mod tests {
     /// Both ways: what lies over another copy wins, and what reads one finds it. Twice, as lists are used again.
     #[test]
     fn copies_in_an_order_come_out_in_it() {
+        in_their_order(D3D12_COMMAND_LIST_TYPE_COPY);
+    }
+
+    /// The same on a queue that computes and on one that draws (`XIAOHU_NATIVE_RADEON_CARRY_QUEUE`): the lists are of the queue's kind, the copies the same.
+    #[test]
+    fn copies_in_an_order_come_out_in_it_on_other_queues() {
+        in_their_order(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        in_their_order(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    }
+
+    fn in_their_order(kind: D3D12_COMMAND_LIST_TYPE) {
         let Some(gpu) = Gpu::get() else { return };
         const BYTES: u64 = 4 << 20;
         let from = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 3 * BYTES, D3D12_RESOURCE_FLAG_NONE);
@@ -197,12 +216,12 @@ mod tests {
         let back = committed(&gpu.device, D3D12_HEAP_TYPE_READBACK, BYTES, D3D12_RESOURCE_FLAG_NONE);
         // SAFETY: plain creations.
         let (queue, fence): (ID3D12CommandQueue, ID3D12Fence) = unsafe {
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() };
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() };
             (gpu.device.CreateCommandQueue(&desc).unwrap(), gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap())
         };
         let mut turn = 0;
         for barrier in [true, false] {
-            let mut lists = Lists::made(&gpu.device, barrier).unwrap();
+            let mut lists = Lists::made(&gpu.device, barrier, kind).unwrap();
             for _ in 0..2 {
                 lists.begin().unwrap();
                 // SAFETY: inside the buffers, which live until the card is through.
@@ -223,7 +242,7 @@ mod tests {
                     let mut there = std::ptr::null_mut();
                     back.Map(0, None, Some(&mut there)).unwrap();
                     let words = std::slice::from_raw_parts(there.cast::<u32>(), (BYTES / 4) as usize);
-                    assert!(words.iter().all(|&w| w == 3), "barrier {barrier}");
+                    assert!(words.iter().all(|&w| w == 3), "barrier {barrier}, a queue of kind {}", kind.0);
                     back.Unmap(0, None);
                 }
             }

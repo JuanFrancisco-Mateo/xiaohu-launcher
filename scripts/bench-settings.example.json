@@ -1,0 +1,131 @@
+[
+  {
+    "name": "default",
+    "note": "as it is: no file is touched and no variable is set",
+    "env": {},
+    "ini": []
+  },
+  {
+    "name": "A-shadows",
+    "note": "the shadows table of native/docs/F1_MENU.md (The game's own options of unknown effect): all 14 rows at their cheapest value",
+    "env": {},
+    "ini": [
+      { "file": "7952987A/settings.ini", "key": "directional_shadow_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "local_shadow_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "directional_screen_space_shadow_quality", "value": "0" },
+      { "file": "7952987A/settings.ini", "key": "rt_directional_shadows", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "rt_local_shadows", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "rt_lod_light_shadows", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "rt_dynamic_shadows", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "shadow_alpha_shadow_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "shadow_alpha_tinted_shadows", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "shadow_grass_shadows", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "shadow_long_shadows", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "shadow_particle_shadows", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "shadow_soft_shadows", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "world_height_shadow_quality", "value": "0" }
+    ]
+  },
+  {
+    "name": "B-water",
+    "note": "the water rows of the lighting table: all 8 at their cheapest value",
+    "env": {},
+    "ini": [
+      { "file": "7952987A/settings.ini", "key": "water_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "water_lighting_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "water_reflection_res_x", "value": "256" },
+      { "file": "7952987A/settings.ini", "key": "water_reflection_res_y", "value": "128" },
+      { "file": "7952987A/settings.ini", "key": "water_reflection_ssr", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "water_simulation_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "water_surface_wave_sim_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "water_tessellation_quality", "value": "low" }
+    ]
+  },
+  {
+    "name": "C-textures-lod",
+    "note": "the textures and LOD table: all 26 rows at their cheapest value",
+    "env": {},
+    "ini": [
+      { "file": "7952987A/settings.ini", "key": "texture_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "decoration_texture_shift", "value": "3" },
+      { "file": "7952987A/settings.ini", "key": "grass_lod", "value": "0.25" },
+      { "file": "7952987A/settings.ini", "key": "object_detail_distance", "value": "0.25" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_all", "value": "0.25" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_high_mat", "value": "0.0625" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_medium_mat", "value": "0.125" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_low_mat", "value": "0.25" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_buildings", "value": "0.25" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_objects", "value": "0.25" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_hd_models", "value": "0.25" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_lone_hd", "value": "0.25" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_distant", "value": "0.5" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_far_1", "value": "1" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_far_2", "value": "2" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_far_3", "value": "4" },
+      { "file": "7952987A/settings.ini", "key": "texture_distance_far_4", "value": "8" },
+      { "file": "7952987A/settings.ini", "key": "small_cull_threshold", "value": "4" },
+      { "file": "7952987A/settings.ini", "key": "texture_upgrades_a_frame", "value": "1" },
+      { "file": "7952987A/settings.ini", "key": "texture_streaming_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "people_texture_limit", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "people_props_texture_limit", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "vehicle_lod_bias", "value": "-1" },
+      { "file": "7952987A/settings.ini", "key": "vehicle_texture_limit", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "weapon_texture_limit", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "texture_level_bias", "value": "0.5" }
+    ]
+  },
+  {
+    "name": "D-volumetrics",
+    "note": "the volumetric rows of the lighting table: all 4 at their cheapest value",
+    "env": {},
+    "ini": [
+      { "file": "7952987A/settings.ini", "key": "volumetrics_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "volumetrics_lighting_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "volumetrics_raymarch_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "volumetrics_raymarch_resolution_unclamped", "value": "off" }
+    ]
+  },
+  {
+    "name": "E-gi-lights",
+    "note": "the light rows of the first table: all 5 at their cheapest value",
+    "env": {},
+    "ini": [
+      { "file": "7952987A/settings.ini", "key": "global_illumination_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "lighting_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "mirror_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "ssro_sample_count", "value": "1" },
+      { "file": "7952987A/settings.ini", "key": "timecycle_quality", "value": "low" }
+    ]
+  },
+  {
+    "name": "F-rest",
+    "note": "the other rows of the first table: all 24 at their cheapest value",
+    "env": {},
+    "ini": [
+      { "file": "7952987A/settings.ini", "key": "desired_fps", "value": "30" },
+      { "file": "7952987A/settings.ini", "key": "graphics_quality_preset", "value": "0" },
+      { "file": "7952987A/settings.ini", "key": "particle_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "subsurface_scatter_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "tessellation", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "async_compute_enabled", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "alpha_transmission", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "bvh_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "damage_models_enabled", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "decal_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "deepsurface_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "fur_display_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "hair_gpu_memory_budget", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "hair_simulation_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "lens_flares_screen_res_div_exponent", "value": "4" },
+      { "file": "7952987A/settings.ini", "key": "pom_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "sharpen_intensity", "value": "0" },
+      { "file": "7952987A/settings.ini", "key": "transfer_queues_enabled", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "tree_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "tree_tessellation_enabled", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "imposter_quality", "value": "low" },
+      { "file": "7952987A/settings.ini", "key": "vehicle_hd_count", "value": "0" },
+      { "file": "7952987A/settings.ini", "key": "map_msaa", "value": "off" },
+      { "file": "7952987A/settings.ini", "key": "vrs_enabled", "value": "off" }
+    ]
+  }
+]

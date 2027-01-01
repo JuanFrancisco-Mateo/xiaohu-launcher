@@ -34,6 +34,7 @@ use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, For, Seen, Shows};
+use super::kept_views::{self, KeptViews};
 use super::places::Places;
 use super::rays::Rays;
 use super::records::{self, SHAPES, Says, Shapes, Words};
@@ -44,7 +45,7 @@ use super::room_left::Limit;
 use super::space::{Space, Wants};
 use super::textures::{self, Shape, Tex, Textures, as_desc};
 use crate::d3d::err;
-use crate::engine::parts::{SECONDS_BACK, fast_stage_on};
+use crate::engine::parts::{SECONDS_BACK, fast_stage_on, kept_views_on, kept_views_wanted, lists_once_on, lists_once_wanted};
 use crate::system::pieces;
 use crate::title::get;
 
@@ -123,6 +124,10 @@ fn says_lamp_rays() -> bool {
 
 /// Whether views of structures for rays in the heap show them, with the mark: `XIAOHU_NATIVE_LAMP_STRUCTURES=1` (off by itself). Without it the lamps that
 /// "Ray-traced local shadows" above Low gives structures of their own shine through walls, and what is built for them is built for nothing.
+///
+/// Without a word of that switch's own they are shown where the player's settings ask for such lamps and `XIAOHU_NATIVE_LAMPS_BY_SETTING=1` says that this
+/// is enough ([`lamps_by_setting`]; after pull request 32, where that was so by itself): on an NVIDIA card alone, by the number of the card that draws. A
+/// mark left standing over memory nothing was built in can stop an RX 6000 for good ([`Traced`]), and no run has shown them on any card yet.
 pub(crate) fn shows_lamp_structures() -> bool {
     static SHOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
@@ -131,12 +136,29 @@ pub(crate) fn shows_lamp_structures() -> bool {
     }
     *SHOWS.get_or_init(|| {
         const SWITCH: &str = "XIAOHU_NATIVE_LAMP_STRUCTURES";
-        let on = xiaohu_native_core::switch::on(SWITCH);
+        let own = std::env::var_os(SWITCH).is_some().then(|| xiaohu_native_core::switch::on(SWITCH));
+        let on = lamps_shown(own, LAMPS_BY_SETTING.load(Relaxed), super::card::is_nvidias());
         if on {
-            tracing::info!("PC renderer: the lamps' own structures for rays are shown to the programs that trace their shadows ({SWITCH}=1)");
+            let why = if own.is_some() { format!("{SWITCH}=1") } else { format!("rt_local_shadows is above low and {BY_SETTING}=1; {SWITCH}=0: not") };
+            tracing::info!("PC renderer: the lamps' own structures for rays are shown to the programs that trace their shadows ({why})");
         }
         on
     })
+}
+
+const BY_SETTING: &str = "XIAOHU_NATIVE_LAMPS_BY_SETTING";
+
+/// The player's settings have lamps with structures of their own (`rt_local_shadows` above `low`, with rays), and [`BY_SETTING`] is on.
+static LAMPS_BY_SETTING: AtomicBool = AtomicBool::new(false);
+
+/// Said by `settings::load`, before the renderer comes up and anybody asks [`shows_lamp_structures`]: what was chosen at the start counts for the run.
+pub(crate) fn lamps_by_setting(asked: bool) {
+    LAMPS_BY_SETTING.store(asked, Relaxed);
+}
+
+/// Whether they are shown: the switch's own word goes first, on any card as ever; without one, where the settings ask and the card is NVIDIA's.
+fn lamps_shown(own: Option<bool>, by_setting: bool, nvidia: bool) -> bool {
+    own.unwrap_or(by_setting && nvidia)
 }
 
 #[cfg(test)]
@@ -148,6 +170,22 @@ thread_local! {
 /// What the list of shifts has for a slot that shows a structure for rays (`xiaohu_native_shader::emit::SHIFT_STRUCTURE`; `shows_structure` in
 /// `shaders/replace/trace_shadow_rays.hlsli`): rays begin in no other slot.
 const STRUCTURE_MARK: u32 = 0x80;
+
+/// Nothing is known of what the two lists have for a slot ([`Views::list`]).
+const UNLISTED: u64 = u64::MAX;
+
+/// Which of a slot's two words have to be written, the shift and the stride, where the lists were last given `was` of it; and what they have then, the
+/// stride above. `once`: only what is another than before ([`crate::engine::parts::LISTS_ONCE`]).
+#[inline]
+fn listing(was: u64, shift: u32, stride: u32, once: bool) -> (bool, bool, u64) {
+    let now = u64::from(shift) | u64::from(stride) << 32;
+    debug_assert_ne!(now, UNLISTED);
+    // (Half of nothing known is no stride of all ones.)
+    if !once || was == UNLISTED {
+        return (true, true, now);
+    }
+    (was as u32 != shift, (was >> 32) as u32 != stride, now)
+}
 
 /// The address of the structure for rays the record shows, if it shows one.
 fn structure_shown(says: &Says) -> Option<u64> {
@@ -784,6 +822,9 @@ pub(crate) struct Views {
     texels: [u128; 2],
     shifts: Mapped,
     strides: Mapped,
+    /// What these two were last given of each slot ([`listing`]): they lie in the card's memory, which the processor does not read. Empty without
+    /// [`crate::engine::parts::LISTS_ONCE`].
+    listed: Box<[AtomicU64]>,
     /// The draws' tables (t252), the persistent records' words first.
     pub(crate) tables: Arc<Mapped>,
     /// The shift of each slot in dwords, for the processor.
@@ -818,6 +859,8 @@ pub(crate) struct Views {
     /// [`Views::let_go_of`].
     went: AtomicU64,
     pub(crate) blocks: Blocks,
+    /// Places behind the ring's blocks for draws' own views of buffers, where [`crate::engine::parts::KEPT_VIEWS`] is put in place.
+    kept: Option<KeptViews>,
     copies: Mutex<Copies>,
     /// Frames count only because a list does not end ([`super::ends::Ends::hangs`]): what it reads must not go.
     pub(super) hangs: AtomicBool,
@@ -854,6 +897,10 @@ impl Views {
         let copies = if lazy_copies() { None } else { Some(space.near(copies_bytes())?) };
         let (copies_va, copies_short) = copies.as_ref().map_or((0, 0), |m| (m.va, m.short));
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // (Kept views have the last blocks of the ring's, which never go round then: 32 of 1,535. Each view that is found there takes no slot of the ring.)
+        let all = u64::from((SLOTS - 1 - RING) / BLOCK);
+        let keeps = kept_views_wanted();
+        let round = if keeps { all - u64::from(kept_views::PLACES.div_ceil(BLOCK)) } else { all };
         let v = Arc::new(Views {
             device: device.clone(),
             seen: Heap::new(device, kind, SLOTS, true)?,
@@ -862,6 +909,8 @@ impl Views {
             texels: texels(device),
             shifts: Mapped::new(device, u64::from(LISTED) * 4)?,
             strides: Mapped::new(device, u64::from(LISTED) * 4)?,
+            // (What the card's memory holds at first nobody knows: each slot's first words are written.)
+            listed: if lists_once_wanted() { (0..SLOTS).map(|_| AtomicU64::new(UNLISTED)).collect() } else { Box::default() },
             tables,
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
@@ -881,7 +930,8 @@ impl Views {
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
-            blocks: Blocks::new(u64::from((SLOTS - 1 - RING) / BLOCK), asked_for("XIAOHU_NATIVE_PC_RING_BLOCKS")),
+            blocks: Blocks::new(round, asked_for("XIAOHU_NATIVE_PC_RING_BLOCKS")),
+            kept: keeps.then(|| KeptViews::new(Self::ring_slot(round, 0))),
             copies_at: (AtomicU64::new(copies_va), AtomicU64::new(copies_short)),
             hangs: AtomicBool::new(false),
             named_before: Mutex::default(),
@@ -1110,14 +1160,51 @@ impl Views {
         }
     }
 
+    /// Writes a slot's shift and stride for the programs; with [`crate::engine::parts::LISTS_ONCE`] only what is another than the list has. Whether
+    /// that is on.
+    ///
+    /// The lists hold at all times what they held without it: a word is left out only where the same one stands. That is known because a slot has one
+    /// writer at a time: who has [`Places::making`] of a persistent one, the recorder that has the ring's block, who makes a kept place
+    /// ([`KeptViews::slot`]). The next one comes behind a lock or after frames. (A block nobody reads, [`Blocks::waste`], can have two; no program looks
+    /// its slots up.)
+    #[inline]
+    fn list(&self, slot: u32, shift: u32, stride: u32) -> bool {
+        let Some(listed) = self.listed.get(slot as usize) else {
+            self.shifts.put(slot, shift);
+            self.strides.put(slot, stride);
+            return false;
+        };
+        // (While it is held off both are written, and what is there is known when it is let go again.)
+        let once = lists_once_on();
+        let (shifts, strides, now) = listing(listed.load(Relaxed), shift, stride, once);
+        if shifts {
+            self.shifts.put(slot, shift);
+        }
+        if strides {
+            self.strides.put(slot, stride);
+        }
+        if shifts || strides {
+            listed.store(now, Relaxed);
+        }
+        once
+    }
+
+    /// Writes a slot's shift alone: the mark of a structure for rays, or its end. What [`Self::list`] knows of the slot is nothing from then on, so
+    /// whoever writes a view there next writes both words, and takes a mark away whatever stood there before it.
+    fn list_mark(&self, slot: u32, shift: u32) {
+        self.shifts.put(slot, shift);
+        if let Some(listed) = self.listed.get(slot as usize) {
+            listed.store(UNLISTED, Relaxed);
+        }
+    }
+
     /// What programs and the recorder are told of the slot beside its view: the card's address of its bytes, the word with their short
     /// address, and its entries in the shift and stride lists.
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32, stride: u32) {
-        self.shifts.put(slot, shift);
-        self.strides.put(slot, stride);
+        let once = self.list(slot, shift, stride);
         let at = slot as usize;
         self.va_of[at].store(va, Relaxed);
-        let was = if fast_stage_on() {
+        let was = if once || fast_stage_on() {
             // (Ring slots belong to one recorder and always have `short == 0`; persistent slots hold `places.making(slot)`.
             // Checking first avoids a `LOCK XCHG` immediately behind the two WC stores above.)
             let cur = self.short_of[at].load(Relaxed);
@@ -1266,6 +1353,10 @@ impl Views {
             return false;
         }
         let count = u64::from(v.count).min(room / element) as u32;
+        if v.unordered {
+            // (The card writes through it: in the copy of the frames' data the place has memory before it does.)
+            self.space.card_writes(v.address, u64::from(count) * element);
+        }
         self.for_heaps(slot, target, |h| {
             // SAFETY: a view inside a live window, in our own heap.
             unsafe {
@@ -1917,7 +2008,7 @@ impl Views {
         match before {
             // (What it shows stays until no list goes by the mark any more.)
             Some((_, true, _)) => {
-                self.shifts.put(slot, 0);
+                self.list_mark(slot, 0);
                 from = now + FRAMES;
             }
             Some((_, false, until)) if until > now => from = until,
@@ -1933,7 +2024,7 @@ impl Views {
         if self.traced().get(&slot).is_none_or(|t| t.turn != turn || !t.marked) {
             return false;
         }
-        self.shifts.put(slot, 0);
+        self.list_mark(slot, 0);
         self.turn(slot, None);
         self.traced().remove(&slot);
         true
@@ -1954,7 +2045,7 @@ impl Views {
             // (It shows something else by now, and whoever wrote that took the mark away. Only a place that borrows from now on left its own slot as it was.)
             if self.turns[slot as usize].load(Relaxed) != t.turn {
                 if t.marked && self.shifts.word(slot) == STRUCTURE_MARK {
-                    self.shifts.put(slot, 0);
+                    self.list_mark(slot, 0);
                 }
                 all.remove(&slot);
                 continue;
@@ -1964,12 +2055,12 @@ impl Views {
                 Step::View => self.structure_view(slot, t.at),
                 // (Not [`Self::says`]: to every other program this is no view of bytes, and has no shift.)
                 Step::Mark => {
-                    self.shifts.put(slot, STRUCTURE_MARK);
+                    self.list_mark(slot, STRUCTURE_MARK);
                     if self.counts.marks.fetch_add(1, Relaxed) == 0 {
                         tracing::info!("PC renderer: the first structure for rays in the heap is shown to programs, at {:#x} in slot {slot}", t.at);
                     }
                 }
-                Step::Unmark => self.shifts.put(slot, 0),
+                Step::Unmark => self.list_mark(slot, 0),
             }
             marked += u64::from(t.marked);
         }
@@ -2153,6 +2244,49 @@ impl Views {
             }
         }
         self.buffer(slot, v);
+    }
+
+    /// The slot that shows a draw's own view of a buffer from frame to frame, if it can have one ([`KeptViews`]): written now if no place has it yet.
+    /// Whoever gets one may name it in the list he has open, and writes nothing there.
+    ///
+    /// Two views with the same key are the same view, and tell the lists the same: the card's address says which buffer and where in it (windows and
+    /// blocks of the title's memory stay until the end, and how much room a view has behind an address stays with them), the rest is what the view is
+    /// made of.
+    pub(crate) fn kept_view(&self, v: &BufferView) -> Option<u32> {
+        let kept = self.kept.as_ref()?;
+        if !kept_views_on() {
+            return None;
+        }
+        let (format, texel) = match v.form {
+            Form::Raw => (u32::MAX, 0),
+            // (Those lie in windows of their own, which are told of each view's tiles: [`Space::on_twelve`].)
+            Form::Typed { texel: 12, .. } => return None,
+            Form::Typed { format, texel } => (format, texel),
+        };
+        // (The frames' data lies elsewhere in the next one: each such view would take a place for nothing.)
+        if self.space.in_arena(v.address) {
+            kept.left_out();
+            return None;
+        }
+        // (What the space has to be told of first goes the ring's way, which does that: [`Self::buffer_ring`].)
+        if !self.space.known(v.address, v.own_bytes()) {
+            return None;
+        }
+        let va = self.space.va(v.address);
+        if va == 0 {
+            return None;
+        }
+        debug_assert!(v.shift < 256 && texel < 1 << 16);
+        let key = [va, u64::from(v.count) | u64::from(v.stride) << 32, u64::from(v.shift) | u64::from(v.unordered) << 8 | u64::from(texel) << 16 | u64::from(format) << 32];
+        // (The frame first, then whether frames only count: so a place never goes by a frame that came while a list did not end.)
+        let now = self.now();
+        let may_go = !self.hangs.load(Relaxed);
+        kept.slot(key, now, may_go, |slot| {
+            self.counts.buffers.fetch_add(1, Relaxed);
+            // Into both heaps, whatever the ring's slots get: runs of views are copied from these, too. And only if it shows what the key says: a buffer
+            // can get other memory between the two looks ([`Self::moved`]).
+            self.buffer_in(slot, v, HeapTarget::Both) && self.va(slot) == va + u64::from(v.shift)
+        })
     }
 
     /// The bytes a view shows, whatever its kind and format: their address and number. None of a texture.
@@ -2758,9 +2892,10 @@ impl Views {
         } else {
             String::new()
         };
+        let kept = self.kept.as_ref().map_or(String::new(), KeptViews::line);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{lamps}{lazy}",
+            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{lamps}{lazy}{kept}",
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
             c.records.load(Relaxed),
@@ -3108,6 +3243,18 @@ mod tests {
         assert_eq!((mark(62), v.traced().len()), (0, 1));
         TEST_LAMPS.set(false);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// What the settings ask for shows the lamps' structures on an NVIDIA card alone; the switch's own word is as ever, on any card.
+    #[test]
+    fn lamps_by_the_settings_are_shown_on_an_nvidia_card_alone() {
+        assert!(lamps_shown(None, true, true));
+        assert!(!lamps_shown(None, true, false), "a Radeon, an Arc: a mark left standing can stop an RX 6000");
+        assert!(!lamps_shown(None, false, true), "nobody asked");
+        assert!(!lamps_shown(Some(false), true, true), "its own word leaves them out");
+        assert!(lamps_shown(Some(true), false, false), "its own word shows them, as before");
+        // (Nobody has said anything in this thread's run: off by itself.)
+        assert!(!LAMPS_BY_SETTING.load(Relaxed));
     }
 
     #[test]
@@ -4191,6 +4338,182 @@ mod ring_seen_only_tests {
         // Copy both into a contiguous destination run (exercises plain->seen CopyDescriptors).
         v.copy_run(RING + 20, &[slot_on, NULL, slot_off]);
         crate::engine::parts::TEST_RING_SEEN_ONLY.set(None);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod lists_once_tests {
+    use super::*;
+    use crate::engine::parts::TEST_LISTS_ONCE;
+    use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn a_slots_shift_and_stride_are_written_where_they_are_others() {
+        // Nothing is known of the slot: both.
+        assert_eq!(listing(UNLISTED, 0, 0, true), (true, true, 0));
+        assert_eq!(listing(UNLISTED, 0, u32::MAX, true), (true, true, u64::from(u32::MAX) << 32));
+        let had = listing(UNLISTED, 4, 12, true).2;
+        assert_eq!(had, 4 | 12 << 32);
+        // The same again: neither. Another of one: that one.
+        assert_eq!(listing(had, 4, 12, true), (false, false, had));
+        assert_eq!(listing(had, 8, 12, true), (true, false, 8 | 12 << 32));
+        assert_eq!(listing(had, 4, 16, true), (false, true, 4 | 16 << 32));
+        assert_eq!(listing(had, 0, 0, true), (true, true, 0));
+        // Held off: both, whatever is there, and it is known for the next turn.
+        assert_eq!(listing(had, 4, 12, false), (true, true, had));
+        assert_eq!(listing(UNLISTED, 4, 12, false), (true, true, had));
+    }
+
+    #[test]
+    fn the_lists_have_what_they_had_without_it() {
+        let Some(gpu) = Gpu::get() else { return };
+        let made = |on: bool| {
+            TEST_LISTS_ONCE.set(Some(on));
+            let space = Arc::new(Space::new(&gpu.device).expect("space"));
+            let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+            let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+            (v, space)
+        };
+        let lists = |v: &Views, slot: u32| (v.shifts.word(slot), v.strides.word(slot));
+        // Without it nothing is kept of them.
+        let (v, _) = made(false);
+        assert!(v.listed.is_empty());
+        v.says(RING + 3, 0, 0, 8, 24);
+        assert_eq!(lists(&v, RING + 3), (8, 24));
+        drop(v);
+
+        let (v, space) = made(true);
+        assert_eq!(v.listed.len(), SLOTS as usize);
+        let base = (160u64 << 30) + 0x55_0000;
+        space.hold(base, 4096).expect("held");
+        let raw = |shift: u32, stride: u32| BufferView { unordered: false, form: Form::Raw, address: base, count: 64, shift, stride };
+        // Every slot was given nothing when the views were made, and the lists say so.
+        for slot in [0, 77, NULL, RING, RING + 3, SLOTS - 1] {
+            assert_eq!(lists(&v, slot), (0, 0), "slot {slot}");
+        }
+        for slot in [77, RING + 3] {
+            assert!(v.buffer(slot, &raw(4, 12)));
+            assert_eq!((lists(&v, slot), v.shift(slot)), ((4, 12), 1), "slot {slot}");
+            // What stands there is not written again: words put behind its back stay.
+            v.shifts.put(slot, 0x55);
+            v.strides.put(slot, 0x66);
+            assert!(v.buffer(slot, &raw(4, 12)));
+            assert_eq!(lists(&v, slot), (0x55, 0x66), "slot {slot}");
+            // Another stride goes there, alone; then another shift.
+            assert!(v.buffer(slot, &raw(4, 16)));
+            assert_eq!(lists(&v, slot), (0x55, 16), "slot {slot}");
+            assert!(v.buffer(slot, &raw(8, 16)));
+            assert_eq!((lists(&v, slot), v.shift(slot)), ((8, 16), 2), "slot {slot}");
+            // Held off, both are written whatever stands there, and it is known when that is over.
+            TEST_LISTS_ONCE.set(Some(false));
+            v.shifts.put(slot, 0x55);
+            v.strides.put(slot, 0x66);
+            assert!(v.buffer(slot, &raw(8, 16)));
+            assert_eq!(lists(&v, slot), (8, 16), "slot {slot}");
+            assert!(v.buffer(slot, &raw(12, 20)));
+            TEST_LISTS_ONCE.set(Some(true));
+            v.strides.put(slot, 0x66);
+            assert!(v.buffer(slot, &raw(12, 20)));
+            assert_eq!(lists(&v, slot), (12, 0x66), "slot {slot}");
+            v.null(slot, 4);
+            assert_eq!(lists(&v, slot), (0, 0), "slot {slot}");
+        }
+        // The mark of a structure for rays goes with the next view, though that has the shift the slot had before the mark.
+        v.null(77, 4);
+        v.list_mark(77, STRUCTURE_MARK);
+        assert_eq!(lists(&v, 77), (STRUCTURE_MARK, 0));
+        v.null(77, 4);
+        assert_eq!(lists(&v, 77), (0, 0));
+        // And so does what is left where a mark was taken away.
+        v.list_mark(77, 0);
+        v.strides.put(77, 0x66);
+        v.null(77, 4);
+        assert_eq!(lists(&v, 77), (0, 0));
+        TEST_LISTS_ONCE.set(None);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod kept_views_tests {
+    use super::*;
+    use crate::engine::parts::TEST_KEPT_VIEWS;
+    use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn a_draws_view_of_a_buffer_keeps_its_slot() {
+        let Some(gpu) = Gpu::get() else { return };
+        let made = |on: bool| {
+            TEST_KEPT_VIEWS.set(Some(on));
+            let space = Arc::new(Space::new(&gpu.device).expect("space"));
+            let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+            let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+            (v, space)
+        };
+        let all = u64::from((SLOTS - 1 - RING) / BLOCK);
+        let places = u64::from(kept_views::PLACES.div_ceil(BLOCK));
+        // Without it every block is the ring's, and no view has a place.
+        let (v, space) = made(false);
+        let base = (160u64 << 30) + 0x55_0000;
+        space.hold(base, 8192).expect("held");
+        let raw = |at: u64, count: u32, shift: u32, stride: u32| BufferView { unordered: false, form: Form::Raw, address: base + at, count, shift, stride };
+        let one = raw(0, 64, 4, 12);
+        assert!(v.kept.is_none());
+        assert_eq!((v.blocks.waste, v.kept_view(&one)), ((all - WASTE, WASTE), None));
+        drop((v, space));
+
+        // With it the last blocks are the places', behind those nobody reads.
+        let (v, space) = made(true);
+        space.hold(base, 8192).expect("held");
+        assert_eq!(v.blocks.waste, (all - places - WASTE, WASTE));
+        let first = Views::ring_slot(all - places, 0);
+        let slot = v.kept_view(&one).expect("a place");
+        assert!((first..first + kept_views::PLACES).contains(&slot) && first + kept_views::PLACES <= SLOTS, "slot {slot}");
+        // It is written as a slot of the ring is, into both heaps.
+        assert!(v.has_plain(slot) && v.same_buffer(slot, &one));
+        assert_eq!((v.va(slot), v.shift(slot), v.is_short(slot)), (space.va(base) + 4, 1, false));
+        assert_eq!((v.shifts.word(slot), v.strides.word(slot)), (4, 12));
+        // The same view again has the same slot, and nothing is written: a word put behind its back stays.
+        let written = v.counts.buffers.load(Relaxed);
+        v.strides.put(slot, 0x66);
+        assert_eq!(v.kept_view(&one), Some(slot));
+        assert_eq!((v.strides.word(slot), v.counts.buffers.load(Relaxed)), (0x66, written));
+        v.strides.put(slot, 12);
+        // Whatever differs makes another view, in another slot, and that one is found again as well.
+        let others = [
+            raw(0, 64, 4, 16),
+            raw(0, 64, 8, 12),
+            raw(0, 32, 4, 12),
+            raw(256, 64, 4, 12),
+            BufferView { unordered: true, ..one },
+            BufferView { form: Form::Typed { format: 42, texel: 4 }, shift: 0, ..one },
+        ];
+        let mut slots = vec![slot];
+        for other in &others {
+            let its = v.kept_view(other).expect("a place");
+            assert!(!slots.contains(&its) && v.same_buffer(its, other), "{other:?}");
+            assert_eq!(v.kept_view(other), Some(its), "{other:?}");
+            assert_eq!((v.shifts.word(its), v.strides.word(its)), (other.shift, other.stride), "{other:?}");
+            slots.push(its);
+        }
+        // No place for texels of twelve bytes, nor for memory nobody has told the space of: those go the ring's way.
+        assert_eq!(v.kept_view(&BufferView { form: Form::Typed { format: 6, texel: 12 }, count: 2, shift: 0, ..one }), None);
+        assert_eq!(v.kept_view(&BufferView { address: (170u64 << 30) + 0x10_0000, ..one }), None);
+        // Held off there is none; let go again, the view is where it was. And it stays there over the frames in which it is asked for.
+        TEST_KEPT_VIEWS.set(Some(false));
+        assert_eq!(v.kept_view(&one), None);
+        TEST_KEPT_VIEWS.set(Some(true));
+        for _ in 0..3 * FRAMES {
+            assert_eq!(v.kept_view(&one), Some(slot));
+            v.frame();
+        }
+        assert_eq!(v.counts.buffers.load(Relaxed), written + others.len() as u64);
+        let line = v.line();
+        assert!(line.contains("views of draws kept from frame to frame:") && line.contains("7 made, 0 without a place, 0 that could not be shown"), "{line}");
+        TEST_KEPT_VIEWS.set(None);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

@@ -31,6 +31,14 @@ const CAMERA: usize = 0x098c_1580;
 const CAMERA_CLASS: usize = 0x098c_1590;
 const CAMERAS: usize = 0x098c_15b4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The angle the gameplay camera last handed over, in vertical degrees (a float's bits; 0: none yet): what the title's frame takes, as
+/// it left here. Not written while another camera has the picture, so it is the game's own angle from before that.
+static LAST: AtomicU32 = AtomicU32::new(0);
+
+/// The angle of view the game's own camera had when it last had the picture, in vertical degrees. For Photo Mode, which opens with it.
+pub(crate) fn last() -> Option<f32> {
+    Some(f32::from_bits(LAST.load(Ordering::Relaxed))).filter(|angle| angle.is_finite() && (1.0..=130.0).contains(angle))
+}
 /// The angle the player asks for in each view of [`Fov::ALL`], in degrees from side to side (a float; 0: the engine's own; [`FOLLOWS`]:
 /// the angle on foot of the same view).
 static ASKED: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
@@ -231,6 +239,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     }
     // SAFETY: checked publisher call, during the camera update.
     if let Some((native, mode)) = unsafe { gameplay_lens(base) } {
+        LAST.store(native.to_bits(), Ordering::Relaxed);
         let horizontal = angle_for(mode, asked, xiaohu_native_input::player_in_vehicle);
         if horizontal == 0.0 {
             return;
@@ -240,6 +249,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
         let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
         let before = *lens;
         apply(lens, native, horizontal);
+        LAST.store(lens.to_bits(), Ordering::Relaxed);
         if trace_lens() {
             static FRAMES: AtomicUsize = AtomicUsize::new(0);
             let n = FRAMES.fetch_add(1, Ordering::Relaxed);

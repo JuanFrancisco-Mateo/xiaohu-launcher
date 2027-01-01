@@ -180,6 +180,12 @@ $NativeEnglish = @{
     ask_dlss        = 'NVIDIA''s DLSS files are missing, so there is no DLSS and no DLSS frame generation. Get-NVIDIA-DLSS.cmd in the Xiaohu folder fetches them.'
     ask_dlss_driver = 'The NVIDIA driver {0} may be too old for DLSS, and Native then plays without it. Version {1} or later is recommended.'
     ask_xess_fg     = 'Intel XeSS is chosen for frame generation, but its files (libxess_fg.dll and libxell.dll) are missing. Where frame generation is on, another generator takes its place. Get-Intel-XeSS.cmd in the Xiaohu folder fetches them.'
+    xess_what       = 'Intel XeSS frame generation adds one picture of its own between every two the game draws, so the screen shows twice as many (2x); it is made by Intel and fetched from Intel''s own page.'
+    xess_ask        = 'Its files are not on this PC yet. Fetch them from Intel''s page now (about {0} MB, once)? With No the game starts all the same, and another frame generator takes its place.'
+    xess_button     = 'Get 2x frame generation from Intel'
+    xess_fetch      = 'Getting Intel''s files for XeSS frame generation from Intel''s page on GitHub (about {0} MB, once). Native goes on by itself then.'
+    xess_none       = 'Intel''s files for XeSS frame generation could not be fetched. Native starts all the same, and another frame generator takes its place. Check that this PC is online; PLAY asks again next time.'
+    xess_hint       = 'Its files are not on this PC yet: PLAY asks once and fetches them from Intel (about {0} MB).'
     import_ask      = 'Imported: Classic has these saves now, Native does not yet. Copy them to Native too? What Native has now is put aside, not deleted.'
     import_both     = 'Classic and Native both have these saves now.'
     import_classic  = 'Imported: Classic has these saves now. What was there before was backed up.'
@@ -2709,6 +2715,161 @@ function Stop-NativeTree($Process) {
         [void]$k.WaitForExit(5000); $k.Dispose()
         if (-not $Process.HasExited) { $Process.Kill() }
     } catch { }
+}
+
+# ---- Intel's frame generation, fetched when the player says yes -------------------------------------------------
+#
+# Intel XeSS frame generation is Intel's own program: libxess_fg.dll with libxell.dll, under the Intel Simplified Software License,
+# whose text is saved beside them. Nothing of it comes with Xiaohu. scripts\get-intel-xess.ps1 fetches Intel's release from Intel's
+# page on GitHub, checks it, and puts the files into xess\ here; Native's program itself fetches nothing. By Intel's own guide it
+# makes one picture to each frame on a card that is not Intel's, so "2x" is what is said of it everywhere.
+#
+# No function here knows a window, so that any page can have it behind one button:
+#   Get-NativeXessState     what to show: is this card offered it, are the files here, is it chosen, and the words for all three
+#   Invoke-NativeXessFetch  fetches the files. It waits for the download: call it on a thread of its own, after the player's yes
+#   Set-NativeXessChosen    writes the choice (Intel XeSS, 2x) where Native reads it
+# PLAY of today's window uses the first two (Start-NativeXessFetch in launcher-gui.ps1); the row "Frame generator" there writes the choice.
+$NativeXessMB = 77
+
+# The kind of card Intel's frame generation is offered to by itself, '' for every other. 'geforce': a card NVIDIA makes no DLSS frame
+# generation for (RTX 20 and 30, GTX 16). 'radeon': one from before the RX 9000, where AMD's library has its older frame generation
+# alone. 'intel': what it is made for. All of them need shader model 6.4. Another card that could run it (RTX 40 and 50, RX 9000) has
+# its maker's own, which makes more pictures or fits the card better: there it can be chosen by hand, and nobody is asked.
+function Get-NativeXessKind([string]$Name) {
+    if (-not $Name -or -not (Test-ShaderModel64Card $Name)) { return '' }
+    if (Test-NvidiaCard $Name) { return $(if (Test-NeedsFsrFiles $Name 'auto') { 'geforce' } else { '' }) }
+    if (Test-AmdCard $Name) { return $(if (Test-AmdRdna4Card $Name) { '' } else { 'radeon' }) }
+    if (Test-IntelCard $Name) { return 'intel' }
+    return ''
+}
+
+# What a page shows of it. $Card: the name of the card Native draws with. $Have: its files are here. $Chosen: it is the maker the
+# player chose, and frame generation is not off.
+# State: ''      the card cannot run it: show nothing
+#        'on'    chosen, and the files are here: nothing to do
+#        'fetch' chosen, and the files are still to be fetched
+#        'offer' not chosen, on a card it is offered to (Kind says which)
+#        'can'   not chosen, on a card that could run it and has its maker's own: nothing is offered by itself
+# What: the one sentence that says what it is and whose. Ask: the question before a fetch, '' where the files are here. Button: the
+# words of the one button, '' where there is nothing to press. MB: how much is fetched.
+function Get-NativeXessOffer([string]$Card, [bool]$Have, [bool]$Chosen, [string]$Language = '') {
+    $kind = Get-NativeXessKind $Card
+    $fits = [bool]($Card -and (Test-ShaderModel64Card $Card))
+    $state = if (-not $fits) { '' } elseif ($Chosen -and $Have) { 'on' } elseif ($Chosen) { 'fetch' } elseif ($kind) { 'offer' } else { 'can' }
+    return @{
+        State = $state; Kind = $kind; Have = $Have; Chosen = $Chosen; MB = $NativeXessMB
+        What = (Get-NativeText 'xess_what' @() $Language)
+        Ask = $(if ($Have) { '' } else { Get-NativeText 'xess_ask' @($NativeXessMB) $Language })
+        Button = $(if ($state -in 'offer', 'fetch') { Get-NativeText 'xess_button' @() $Language } else { '' })
+    }
+}
+# The same, read from this PC: $Menu the lines of victory-settings.txt, $Place Native's folders (Get-NativePlace).
+function Get-NativeXessState([string]$Repo, $Menu, $Place, [string]$Card, [string]$Language = '') {
+    return (Get-NativeXessOffer $Card ([bool](Get-NativeXessDir $Repo $Menu)) ([bool](Test-NativeWantsXessFg $Menu $Place)) $Language)
+}
+
+# What the fetch said when it went wrong, as one word: 'net' nothing came, 'check' what came is not Intel's release as this version
+# knows it, 'failed' anything else.
+function Get-NativeXessWhy([string]$Said) {
+    if ($Said -match 'not the archive|not the file this build|not validly signed|archive is missing') { return 'check' }
+    if ($Said -match 'could not get|curl: \(\d+\)|remote name|timed out|connection') { return 'net' }
+    return 'failed'
+}
+
+# Fetches Intel's files into xess\ of $Repo with scripts\get-intel-xess.ps1, in Windows PowerShell and without a window, and says how
+# it went: Ok; Dir; Why: '' or 'script' (the script is not there), 'stopped', 'net', 'check', 'failed' (Get-NativeXessWhy); Said: its
+# last words. It returns when the script has ended, or after $Seconds: call it on a thread of its own. $Start: a table whose Stop,
+# once true, ends it. Ask the player first: this is the only place that fetches, and it asks nobody.
+# $Script and $Shell: for tests.
+function Invoke-NativeXessFetch([string]$Repo, $Start = $null, [int]$Seconds = 1800, [string]$Script = '', [string]$Shell = '') {
+    $o = @{ Ok = $false; Why = ''; Said = ''; Dir = $(if ($Repo) { Join-Path $Repo 'xess' } else { '' }) }
+    if ($Repo -and -not $Script) { $Script = Join-Path $Repo 'scripts\get-intel-xess.ps1' }
+    if (-not $Repo -or -not $Script -or -not [IO.File]::Exists($Script)) { $o.Why = 'script'; return $o }
+    if (-not $Shell) { $Shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe' }
+    $p = $null
+    try {
+        $psi = New-Object Diagnostics.ProcessStartInfo($Shell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Script`" -To `"$($o.Dir)`"")
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $psi.WorkingDirectory = $Repo
+        # (Started from PowerShell 7, Windows PowerShell would look for its own commands, Get-FileHash among them, in the wrong place.)
+        if ($psi.EnvironmentVariables.ContainsKey('PSModulePath')) { $psi.EnvironmentVariables.Remove('PSModulePath') }
+        $p = [Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+        $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+        while (-not $p.WaitForExit(300)) {
+            $stop = [bool]($Start -and $Start.Stop)
+            if (-not $stop -and [DateTime]::UtcNow -lt $until) { continue }
+            Stop-NativeTree $p
+            $o.Why = $(if ($stop) { 'stopped' } else { 'net' })
+            return $o
+        }
+        $p.WaitForExit()
+        $outLines = @("$($out.Result)" -split "`r?`n" | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        $errLines = @("$($err.Result)" -split "`r?`n" | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        # (What went wrong is the first line of its errors; without any, its last word.)
+        $o.Said = [string]$(if ($errLines.Count) { $errLines[0] } elseif ($outLines.Count) { $outLines[$outLines.Count - 1] } else { '' })
+        if ($o.Said.Length -gt 300) { $o.Said = $o.Said.Substring(0, 300) }
+        if ($p.ExitCode -eq 0 -and (Test-NativeXessFgFiles $o.Dir)) { $o.Ok = $true; return $o }
+        # (An answer of nought without the files: something took them away again, a virus scanner for one.)
+        $o.Why = $(if ($p.ExitCode -eq 0) { 'failed' } else { Get-NativeXessWhy ((@($errLines) + @($outLines)) -join "`n") })
+        return $o
+    } catch {
+        $o.Why = 'failed'; $o.Said = "$($_.Exception.Message)"
+        return $o
+    } finally { if ($p) { $p.Dispose() } }
+}
+
+# The lines of victory-settings.txt named in $Values (an ordered table) get these values: the last line of a name is changed where it
+# stands and earlier ones of it go, a new name goes to the end, as the window's own page does it. Plain UTF-8, CRLF, through a file
+# beside it that takes its place whole. Only ever a file of that name.
+function Set-NativeSettingsLines([string]$Path, $Values) {
+    if ([IO.Path]::GetFileName($Path) -cne 'victory-settings.txt') { throw "refusing to write '$Path': the settings file is named victory-settings.txt" }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($l in @(Read-VictorySettingsLines $Path)) { [void]$lines.Add([string]$l) }
+    foreach ($name in @($Values.Keys)) {
+        $at = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match "^\s*$([regex]::Escape([string]$name))\s*=") { $i } })
+        if ($at.Count) {
+            $lines[$at[$at.Count - 1]] = "$name=$($Values[$name])"
+            for ($k = $at.Count - 2; $k -ge 0; $k--) { $lines.RemoveAt($at[$k]) }
+        } else { [void]$lines.Add("$name=$($Values[$name])") }
+    }
+    $text = if ($lines.Count) { ($lines -join "`r`n") + "`r`n" } else { '' }
+    $long = ConvertTo-LongPath $Path
+    $tmp = "$long.$PID.tmp"
+    try {
+        [IO.File]::WriteAllBytes($tmp, (New-Object Text.UTF8Encoding($false)).GetBytes($text))
+        if ([IO.File]::Exists($long)) { [IO.File]::Replace($tmp, $long, [NullString]::Value) } else { [IO.File]::Move($tmp, $long) }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+# Writes the choice where Native reads it: Intel XeSS as the maker, and two pictures to a frame where frame generation is off or
+# nobody chose a number (a number the player chose stays: on a card that is not Intel's it makes one picture whatever is asked).
+# $SettingsFile: victory-settings.txt. Native's own settings.ini, which F1 writes, goes before that file: a line there that says
+# otherwise is changed too, and nothing else in it. $true where Native then reads XeSS as chosen. A page that keeps the lines of
+# victory-settings.txt in memory reads them again after this.
+function Set-NativeXessChosen([string]$SettingsFile, $Place) {
+    $off = '0', 'off', 'false', 'no'
+    $menu = Read-VictorySettingsMap $SettingsFile
+    $set = New-Object System.Collections.Specialized.OrderedDictionary
+    $set['VICTORY_MENU_FG_TYPE'] = 'xess'
+    # (Native's own switch goes before every other line: one that names another maker would keep that one.)
+    $own = "$($menu['XIAOHU_NATIVE_FRAME_GENERATOR'])".Trim()
+    if ($own -and $own -notin 'xess', '5') { $set['XIAOHU_NATIVE_FRAME_GENERATOR'] = 'xess' }
+    $numbered = $false
+    foreach ($n in 'XIAOHU_NATIVE_FRAME_GENERATION', 'XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION') {
+        $v = "$($menu[$n])".Trim()
+        if ($v -in $off) { $set[$n] = '2x' } elseif ($v -and $v -ne 'default') { $numbered = $true }
+    }
+    # (The row's own line: written where it says off or nothing, and no other line has a number.)
+    $row = "$($menu['VICTORY_MENU_FRAMEGEN'])".Trim()
+    if ($row -in $off -or (-not $numbered -and $row -in '', 'default')) { $set['VICTORY_MENU_FRAMEGEN'] = '2' }
+    $kept = Read-NativeKeptRows $Place
+    $ini = @{}
+    if ($kept.Ini.ContainsKey('frame_generator') -and $kept.Ini['frame_generator'] -notin 'xess', '5') { $ini['frame_generator'] = 'xess' }
+    if ($kept.Ini.ContainsKey('frame_generation') -and $kept.Ini['frame_generation'] -in $off) { $ini['frame_generation'] = '2x' }
+    if ($ini.Count) { [void](Set-NativeIniKeyValues $kept.IniPath $ini $Place) }
+    Set-NativeSettingsLines $SettingsFile $set
+    return [bool](Test-NativeWantsXessFg (Read-VictorySettingsMap $SettingsFile) $Place)
 }
 
 # ---- The first setup --------------------------------------------------------------------------------------------

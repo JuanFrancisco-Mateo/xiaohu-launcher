@@ -39,6 +39,14 @@ pub(crate) fn demoted_active() -> u64 {
     DEMOTED_ACTIVE.load(Relaxed)
 }
 
+/// The same for the steady form of the guard that makes far textures coarser (`pressure.rs`), which asks Windows by itself: kept apart, so that turning that
+/// form on changes nothing for those who go by [`demoted_active`]. (Nought where Windows does not say, and under Wine.)
+static DEMOTED_KNOWN: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn demoted_known() -> u64 {
+    DEMOTED_KNOWN.load(Relaxed)
+}
+
 /// Active (non-`MINIMUM`) demoted bytes from [`by_rank`], confirmed across two samples (`min(prev, now)`):
 /// filters single-sample glitches on rise and drops immediately on recovery.
 fn confirm_demoted(ranks: Option<[u64; 5]>, prev: &mut u64) -> u64 {
@@ -123,9 +131,16 @@ fn watch(luid: LUID) {
     let mut prev_demoted = 0;
     loop {
         std::thread::sleep(EVERY);
-        let ranks = if super::guard::soft_headroom() {
+        let (headroom, steady) = (super::guard::soft_headroom(), super::pressure::steady());
+        let ranks = if headroom || steady {
             let ranks = by_rank(luid);
-            DEMOTED_ACTIVE.store(confirm_demoted(ranks, &mut prev_demoted), Relaxed);
+            let confirmed = confirm_demoted(ranks, &mut prev_demoted);
+            if headroom {
+                DEMOTED_ACTIVE.store(confirmed, Relaxed);
+            }
+            if steady {
+                DEMOTED_KNOWN.store(confirmed, Relaxed);
+            }
             Some(ranks)
         } else {
             None

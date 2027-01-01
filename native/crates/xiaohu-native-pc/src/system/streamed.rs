@@ -323,6 +323,20 @@ struct Pool {
     awaited: fn(usize, usize) -> bool,
     refused_in_a_row: u32,
     counts: Counts,
+    /// For each page the second ([`Self::now`]) in which a chunk was put there last; empty without the part `cold_doubles` ([`super::doubles`]).
+    born: Box<[u32]>,
+    /// The second it is, as [`super::doubles`] counts them.
+    now: u32,
+}
+
+/// What lies in the pool for the card: a chunk with pages of its own, or a page of small ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OfTheCard {
+    pub(super) at: usize,
+    pub(super) bytes: usize,
+    /// Its first page, as the pool counts them, and the second in which a chunk was put there last.
+    pub(super) page: u32,
+    pub(super) born: u32,
 }
 
 #[derive(Default)]
@@ -350,6 +364,8 @@ impl Pool {
             awaited,
             refused_in_a_row: 0,
             counts: Counts::default(),
+            born: if super::doubles::in_place() { vec![0; pages as usize].into() } else { Box::default() },
+            now: 0,
         }
     }
 
@@ -395,6 +411,9 @@ impl Pool {
             return None;
         }
         self.charge(pages);
+        if let Some(born) = self.born.get_mut(page as usize..(page + pages) as usize) {
+            born.fill(self.now);
+        }
         Some(page)
     }
 
@@ -463,6 +482,10 @@ impl Pool {
         };
         let slot = first_run(used, n)?;
         self.share(page, side, used | mask(slot, n));
+        // (A page of small chunks is as new as the last of them.)
+        if let Some(born) = self.born.get_mut(page as usize) {
+            *born = self.now;
+        }
         Some(self.address(page) + slot as usize * SLOT)
     }
 
@@ -542,6 +565,38 @@ impl Pool {
         }
     }
 
+    /// So many blocks are looked at under the lock, which the engine's streaming waits for.
+    const LOOKED: usize = 256;
+
+    /// What lies there for the card, from this page on, until there are `most` bytes of it or [`Self::LOOKED`] blocks were looked at. And the page to go on
+    /// from; none: that was all. It is second `now` from here on. (Nothing where nobody wrote down when a chunk came: without the part.)
+    fn of_the_card(&mut self, from: u32, most: usize, now: u32) -> (Vec<OfTheCard>, Option<u32>) {
+        self.now = now;
+        if self.born.is_empty() {
+            return (Vec::new(), None);
+        }
+        let blocks = self.blocks.range(from..).take(Self::LOOKED).map(|(&page, block)| (page, block.pages(), block.side));
+        let shared = self.shared.range(from..).take(Self::LOOKED).map(|(&page, shared)| (page, 1, shared.side));
+        let mut all: Vec<_> = blocks.chain(shared).collect();
+        all.sort_unstable_by_key(|&(page, ..)| page);
+        all.truncate(Self::LOOKED);
+        let (mut found, mut bytes, mut next) = (Vec::new(), 0, None);
+        for (page, pages, side) in all {
+            if bytes >= most {
+                break;
+            }
+            next = Some(page + pages);
+            if side == Side::Card {
+                // (A chunk is as new as the newest of its pages: one that was split has small ones of several ages.)
+                let born = self.born[page as usize..(page + pages) as usize].iter().copied().max().unwrap_or(now);
+                let its = pages as usize * PAGE;
+                bytes += its;
+                found.push(OfTheCard { at: self.address(page), bytes: its, page, born });
+            }
+        }
+        (found, next)
+    }
+
     /// All chunks of a list; of the processor's last one, what is to stay stays.
     fn give_back(&mut self, list: List) {
         for i in 0..list.count() {
@@ -615,6 +670,18 @@ fn pool() -> Option<MutexGuard<'static, Pool>> {
     Some(POOL.get()?.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
+/// Some of what is in use for the card ([`Pool::of_the_card`]); nothing before there is a pool.
+pub(super) fn of_the_card(from: u32, most: usize, now: u32) -> (Vec<OfTheCard>, Option<u32>) {
+    pool().map_or((Vec::new(), None), |mut pool| pool.of_the_card(from, most, now))
+}
+
+/// It is second `now`, for the chunks that come from here on.
+pub(super) fn time_is(now: u32) {
+    if let Some(mut pool) = pool() {
+        pool.now = now;
+    }
+}
+
 /// A word of the engine's for each kind of thing.
 fn of_kinds(rva: usize) -> [&'static AtomicU64; KINDS] {
     // SAFETY: ten variables of the engine's in a row, which it reads and writes one by one, for as long as the program runs.
@@ -665,7 +732,9 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             *AIM.lock().unwrap_or_else(PoisonError::into_inner) = Some((aim, Instant::now()));
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
-        POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
+        let is = POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok();
+        super::doubles::begin();
+        is
     }
 }
 

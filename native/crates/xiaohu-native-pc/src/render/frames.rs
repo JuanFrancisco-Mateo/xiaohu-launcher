@@ -12,6 +12,8 @@ use super::slow::Slow;
 
 /// Films, menus and the pictures while the game loads have a few hundred draws; the world has thousands.
 const WORLD: u64 = 1000;
+/// A mod's camera inside a wall, or close before one, still has some 960 (1 Jan 2027, the Replay Editor's free camera); pictures of a load have 4 to 24.
+const STILL: u64 = 300;
 /// How often the log hears of the rate.
 const SAID: Duration = Duration::from_secs(5);
 
@@ -186,11 +188,19 @@ pub(crate) fn of_the_world() -> bool {
     OF_THE_WORLD.load(Relaxed)
 }
 
+/// For whoever knows that the world was there a moment ago: whether the last frame can be one of it all the same, seen from a place with little in sight.
+/// ([`of_the_world`] says no there, and a mod that is stopped for it can never fetch its camera out of the wall again.)
+pub(crate) fn still_the_world() -> bool {
+    LAST.load(Relaxed) >= STILL
+}
+
 /// A frame begins: its number.
 pub(super) fn begins(_: Duration) -> u64 {
     BEGUN.fetch_add(1, Relaxed) + 1
 }
 
+/// The draws of the last frame.
+static LAST: AtomicU64 = AtomicU64::new(0);
 /// All draws since the start.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -199,6 +209,7 @@ pub(super) fn ends(draws: u64) {
     let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
     let world = of_it >= WORLD;
     OF_THE_WORLD.store(world, Relaxed);
+    LAST.store(of_it, Relaxed);
     if world {
         IN_THE_WORLD.store(true, Relaxed);
     }
@@ -369,13 +380,7 @@ fn hang_detail(
         let before_rec = ms(rec.began.saturating_duration_since(prev_shown));
         let rec_ms = ms(rec.done);
         let rec_end = rec.began + rec.done;
-        let last_name = crate::engine::order::phase_name(rec.last as u32);
-        let job_info = format!(
-            "last job: {last_name} {:.1} ms ({:.1} ran, usual {:.1})",
-            f64::from(rec.took) / 1000.0,
-            f64::from(rec.ran) / 1000.0,
-            f64::from(rec.usual) / 1000.0
-        );
+        let job_info = rec.last_job();
         if let Some(end_at) = frame_end
             && end_at >= prev_shown
         {
@@ -411,6 +416,7 @@ fn hang_detail(
 pub(super) fn shown() {
     static RATE: Mutex<Option<Rate>> = Mutex::new(None);
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
+    crate::system::priority::look(now);
     let (past, slow, felt, hang, stages) = {
         let mut rate = RATE.lock().unwrap_or_else(PoisonError::into_inner);
         let rate = rate.get_or_insert_with(|| Rate::from(now, Duration::ZERO, drawn));
@@ -427,7 +433,10 @@ pub(super) fn shown() {
             crate::engine::jobs::frame(took);
             crate::engine::parts::frame(took);
         }
+        let lately = super::meanwhile::lately();
         let since = rate.meanwhile.frame();
+        // (Whoever else asks whether the PC is full, by the same reading: also outside the world, so that nothing stays as a drive left it.)
+        crate::engine::jobs::any_frame();
         let card_max_us = super::submit::take_frame_card_max_us();
         let card_max = super::submit::format_card_max(card_max_us);
         let hang_calls = super::slow::take_hang_calls(is_hang);
@@ -439,6 +448,8 @@ pub(super) fn shown() {
                 super::reflex::last_sleep(took + 2 * usual),
                 card_max,
                 since.map(|s| s.to_string()),
+                lately,
+                crate::engine::order::recorded().and_then(|recorded| recorded.in_words(prev_shown, now)),
             ];
             (line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
         });

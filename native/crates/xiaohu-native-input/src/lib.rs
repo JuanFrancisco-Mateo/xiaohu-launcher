@@ -282,6 +282,17 @@ pub fn shown_now() -> pad::PadState {
     frame::shown().pad
 }
 
+/// A panel of the host's that keeps the input from the game ([`Host::held_out`]) flies a camera with the mouse: from now on its way is
+/// counted for it, or no longer.
+pub fn panel_mouse(on: bool) {
+    mouselook::for_panel(on);
+}
+
+/// How far the mouse went since this was last asked, in its own counts: to the right, down. Nought without [`panel_mouse`].
+pub fn panel_mouse_moved() -> (i32, i32) {
+    mouselook::panel_moved()
+}
+
 /// How long ago the player last did something in the game's window with a pad, a key or the mouse, in a panel of ours too; `None`: nothing yet. What a script of inputs or a scene presses is nobody's hand.
 pub fn untouched_for() -> Option<std::time::Duration> {
     frame::untouched_for()

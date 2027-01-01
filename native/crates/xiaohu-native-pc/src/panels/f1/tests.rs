@@ -219,7 +219,7 @@ fn xess_choice_in_f1_follows_files_and_sm64_and_explains_when_missing() {
     // Saved in settings.ini while files are missing: still shown so the player can see and change it.
     assert!(look::opt_picks(&opt(Some(xess_idx)), false).contains(&Some(xess_idx)));
     // Plain-words note when missing, suppressed if already offered or already stated in status.
-    let missing = "Intel's XeSS frame generation files (libxess_fg.dll and libxell.dll) are missing. Run Get-Intel-XeSS.cmd in the Xiaohu folder to fetch them from Intel.";
+    let missing = "Intel's XeSS frame generation files (libxess_fg.dll and libxell.dll) are missing. Choose Intel XeSS as the frame generator in the launcher: PLAY then asks once and fetches them from Intel (about 77 MB). Get-Intel-XeSS.cmd in the Xiaohu folder does the same by hand.";
     let note = look::xess_missing_note("frame_generator", Err(missing.into()), "Frame generation is off").unwrap();
     assert!(note.contains("libxess_fg.dll") && note.contains("Get-Intel-XeSS.cmd"), "{note}");
     assert_eq!(look::xess_missing_note("frame_generator", Err(missing.into()), &format!("No frame generation: XeSS: {missing}")), None);
@@ -795,6 +795,34 @@ fn crisp_shadows_row_is_ready_defaults_off_and_localized_in_all_twelve_locales()
         }
         let text = std::fs::read_to_string(&path).expect("locale json");
         for key in ["\"look.section.sun_shadows\"", "\"look.start.crisp_shadows.label\"", "\"look.start.crisp_shadows.about\""] {
+            assert!(text.contains(key), "{} missing {key}", path.display());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 12, "expected all 12 locale files");
+}
+
+/// "Film grain": a row of Screen effects, On by itself as the game has it, read once at the start, and worded in every language.
+#[test]
+fn film_grain_row_is_ready_on_by_itself_and_localized_in_all_twelve_locales() {
+    let i = extra::start("film_grain").expect("film_grain row");
+    let row = &extra::STARTS[i];
+    // (The first value is what the row is by itself: On.)
+    assert_eq!((row.first, row.values[0].0, row.values[1].0), (Some("XIAOHU_NATIVE_NO_FILM_GRAIN"), "1", "0"));
+    assert_eq!(row.first, Some(extra::FILM_GRAIN));
+    assert!(extra::from_next_start(row.key));
+    assert!(base::begin::has(row.key) && base::ready::start(row.key));
+    // What a switch set outside shows in the row: its 1 is the row's Off, anything else the row's On.
+    assert_eq!([extra::shown_of(row, Some("1"), 0), extra::shown_of(row, Some("0"), 1), extra::shown_of(row, None, 1)], [1, 0, 1]);
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&locales_dir).expect("locales dir").flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("locale json");
+        for key in ["\"look.start.film_grain.label\"", "\"look.start.film_grain.about\""] {
             assert!(text.contains(key), "{} missing {key}", path.display());
         }
         count += 1;

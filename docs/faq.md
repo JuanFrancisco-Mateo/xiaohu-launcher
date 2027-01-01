@@ -92,6 +92,24 @@ It is untested by us, as we have no such card. If it fails, it turns itself off 
 
 On game build 1.0.2.1, the Picture page and settings.ini offer `vignette`, `screen_gradient`, `film_grain`, and `lens_flares`. Each defaults to on (in older settings.ini files without `screen_gradient`, Screen gradient follows `vignette` until set explicitly). Set an effect to off to remove it. Film grain and lens flares are experimental. The existing `motion_blur` setting uses the title’s own value by default.
 
+### How do I get a sharper picture?
+
+Turn off the screen effects you do not want. In the Native engine they are rows under **F1 → Picture** (the search, `/`, finds each by name) and keys of `settings.ini`: **Depth of field** (`depth_of_field`), **Heat haze** (`heat_haze`), **Lens flare** (`lens_flare`), **Vignette** (`vignette`), **Aim and speed vignette** (`aim_vignette`; experimental, counts after a restart), **Dark screen edges** (`dark_edges`) and **Screen overlay** (`screen_overlay`). After that, **Upscaler sharpening** at 0.5 and **Texture LOD bias** (`mip_bias`) at -0.5 can add a little. The bias counts from the next start, and below 0 far surfaces can shimmer in motion, so try -0.5 before going lower.
+
+The numbers below are not ours. A contributor measured them (pull request 22) on one PC: RTX 4070 12 GB, Xiaohu Native 4.2.1, game build 1.0.2.1, one viewpoint in the city, one run for each line, in the launcher's modes 1 (2560x1440), 3 (1920x1080) and 16 (16 GB RAM). We have not repeated them. "Fine detail" is a number for how much small contrast a fixed strip of buildings has in the picture (the mean deviation of its Laplacian; higher is more).
+
+| Setting | Fine detail (modes 1 / 3 / 16) | Frames a second (modes 1 / 3 / 16) |
+|---|---|---|
+| as it comes | 69 / 77 / 77 | 42.9 / 43.9 / 44.1 |
+| `mip_bias = -0.5` alone | 66 / 72 / 68 | 40.0 / 46.8 / 44.5 |
+| `mip_bias = -1` alone | 69 / 75 / 76 | 40.1 / 45.8 / 46.3 |
+| the seven effects off | 95 / 106 / 99 | 38.5 / 43.8 / 44.8 |
+| the seven off, `mip_bias = -0.5`, `upscaler_sharpening = 0.5` | 99 / 111 / 111 | 39.8 / 45.0 / 46.8 |
+
+What the table says: with the seven effects off, the picture had about a third more fine detail at the same render size. Sharpening at 0.5 (the other lines had 0.3) with the bias at -0.5 added a little more. The bias alone changed nothing that could be seen. The seven effects were tried together, so nobody knows yet how much each one adds. The sharpener in these runs was NVIDIA Image Scaling (`upscaler_sharpener = nis`); RCAS is the one the game takes by itself.
+
+What it does not say: whether this costs frames. Each line is a single run, the traffic differs from run to run, and lines that should be alike are three or four frames a second apart (in mode 1 the two lines with the bias alone, which changed nothing in the picture, are 3 below the first line as well). So read the frame rates as "no large cost was seen", not as a measurement.
+
 ### Why do textures stay low-detail/blurry for a while after loading?
 The title's streamer upgrades only a limited number of texture detail levels per frame; the title's own default is **5**. The setting is **F10 → Picture → Texture upgrades a frame** (`texture_upgrades_a_frame` in `settings.ini`).
 

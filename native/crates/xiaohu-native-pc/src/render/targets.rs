@@ -82,6 +82,11 @@ impl Target {
         self.shows.words.map(|w| w[0]).filter(|f| *f != 0).unwrap_or(self.shows.shape[8])
     }
 
+    /// The engine's object of its texture.
+    pub(crate) fn object(&self) -> usize {
+        self.shows.object
+    }
+
     /// What it is bound as, with its texture.
     pub(crate) fn with<'a>(&'a self, tex: &'a Arc<Tex>) -> impl Iterator<Item = Bound> + 'a {
         self.bound.iter().map(|&(range, layout)| Bound { tex: tex.clone(), range, layout })

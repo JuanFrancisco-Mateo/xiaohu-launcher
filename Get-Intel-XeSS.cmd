@@ -7,5 +7,8 @@ rem which is saved beside them; this repository does not contain them.
 rem Started from PowerShell 7, Windows PowerShell would look for its own commands (Get-FileHash) in the wrong place.
 set "PSModulePath="
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\get-intel-xess.ps1" %*
+set "RC=%errorlevel%"
+rem Where the launcher waits for the files this window closes by itself, as Get-AMD-FSR.cmd does. (What went wrong is kept, and the launcher says it.)
+if defined XIAOHU_FETCH_NO_PAUSE exit /b %RC%
 echo.
 pause

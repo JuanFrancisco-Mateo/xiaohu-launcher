@@ -93,10 +93,27 @@ pub(super) fn is_after_loss() -> bool {
     LOST.load(Relaxed)
 }
 
-fn kept() -> [bool; 2] {
-    static KEPT: OnceLock<[bool; 2]> = OnceLock::new();
-    *KEPT.get_or_init(|| wanted(std::env::var_os("XIAOHU_NATIVE_D3D12_DRED").as_deref().and_then(|v| v.to_str()), AFTER_LOSS.load(Relaxed)))
+/// The address the card could not read, Windows' record of the commands, and marks of our own without a record of the run ([`light_watch`]).
+fn kept() -> [bool; 3] {
+    static KEPT: OnceLock<[bool; 3]> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let said = std::env::var_os("XIAOHU_NATIVE_D3D12_DRED");
+        let (said, after_loss) = (said.as_deref().and_then(|v| v.to_str()), AFTER_LOSS.load(Relaxed));
+        let kept = light_watch::of(wanted(said, after_loss), said.is_none() && after_loss, light_watch::asked);
+        if kept[2] {
+            light_watch::begins();
+        }
+        kept
+    })
 }
+
+/// Whether this start, the one after a lost card, keeps the address and marks of our own and not every command (`XIAOHU_NATIVE_PC_LIGHT_WATCH=1`).
+pub(crate) fn watches_lightly() -> bool {
+    kept()[2]
+}
+
+#[path = "crash_light.rs"]
+mod light_watch;
 
 /// Whether the addresses and the commands are kept.
 fn wanted(said: Option<&str>, after_loss: bool) -> [bool; 2] {
@@ -195,9 +212,9 @@ fn slots(list: Option<&ID3D12GraphicsCommandList7>) -> Option<&'static Slots> {
     ALL.get_or_init(new).as_ref()
 }
 
-/// Whether the marks are ours: for a record, where Windows keeps none.
+/// Whether the marks are ours: for a record, where Windows keeps none, and in the lighter start after a lost card ([`light_watch`]).
 pub(super) fn ours() -> bool {
-    super::record::keeps() && !by_windows()
+    (super::record::keeps() || kept()[2]) && !by_windows()
 }
 
 /// From here on there are few marks.

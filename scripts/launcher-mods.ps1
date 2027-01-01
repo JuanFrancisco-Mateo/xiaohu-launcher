@@ -1,7 +1,7 @@
-# Browse mods for Xiaohu Native: catalogue loading and refresh, search/filter/sort, verified GitHub downloads,
-# safe zip unpacking, VISE & INI helpers, installed-mod tracking, wrong-place mod migration, and image caching.
+# Browse mods for Xiaohu Native: catalogue loading and refresh, search/filter/sort, verified downloads from GitHub and from the
+# Forgejo/Gitea sites named here, safe zip unpacking, VISE & INI helpers, installed-mod tracking, wrong-place mod migration, and image caching.
 # Dot-sourced by launcher-gui.ps1 (after launch-checks.ps1 and launcher-native.ps1); defines functions and constants
-# only, nothing runs on load. ASCII only, Windows PowerShell 5.1 and PowerShell 7. Tested by scripts\tests\mods-browse.ps1.
+# only, nothing runs on load. ASCII only, Windows PowerShell 5.1 and PowerShell 7. Tested by scripts\tests\mods-browse.ps1 and mods-large.ps1.
 
 $BrowseModsCatalogUrl = 'https://raw.githubusercontent.com/larpxiaohu/xiaohu-launcher/main/scripts/mods-catalog.json'
 $BrowseModsApprovedOriginPrefix = 'https://raw.githubusercontent.com/larpxiaohu/xiaohu-launcher/'
@@ -10,6 +10,19 @@ $BrowseModsCatalogMaxBytes = [int64]2MB
 $BrowseModsDownloadMaxBytes = [int64]512MB
 $BrowseModsZipMaxFiles = 500
 $BrowseModsZipMaxBytes = [int64]512MB
+# What a mod may be that we approved ourselves ("approved" in the list from our own address; no other list can say it): KZIOX Real is
+# a zip of about 862 MB that unpacks to about 1.1 GB. Every other mod keeps the three limits above.
+$BrowseModsApprovedDownloadMaxBytes = [int64]2GB
+$BrowseModsApprovedZipMaxFiles = 5000
+$BrowseModsApprovedZipMaxBytes = [int64]3GB
+# The free room a drive has to keep after a download and what it unpacks to (for a small mod: as much again as the mod needs).
+$BrowseModsRoomReserveBytes = [int64]256MB
+# A download that broke off is kept from this size on and goes on from there at the next try; a smaller one begins again.
+$BrowseModsKeepPartBytes = [int64]32MB
+# How long a download may bring no byte at all before its connection counts as broken. While bytes come there is no limit.
+$BrowseModsStallMs = 60000
+# The pause before a broken download is taken up again.
+$BrowseModsRetryPauseMs = 1500
 $BrowseModsImageMaxBytes = [int64]512KB
 $BrowseModsImageCacheMaxBytes = [int64]25MB
 $BrowseModsBatchSize = 24
@@ -27,6 +40,14 @@ $BrowseModsGithubHosts = @(
     'github-releases.githubusercontent.com',
     'codeload.github.com'
 )
+# The Forgejo and Gitea sites a mod may be fetched from with one click (source "forge"), in small letters. This list is the only place
+# that names them: a host the catalogue says is looked up here and never used for itself, and an entry with another host is shown as the
+# link it carries, or left out. A site is asked on its own host alone, by https.
+$BrowseModsForgeHosts = @('git.gtahub.st')
+# Where a site of that list keeps the files of its releases, when that is not its own host: a download of that site may be sent on to
+# these, and to nothing else. (git.gtahub.st answers every release file with a redirect to lucia.st; seen 31 Dec 2026.) No list can
+# name such a host: it is no site that is asked, only a place the bytes come from, and size and SHA-256 are checked whoever sent them.
+$BrowseModsForgeFileHosts = @{ 'git.gtahub.st' = @('lucia.st') }
 $BrowseModsCategories = @('gameplay', 'graphics', 'menus', 'audio', 'tools', 'fixes')
 $BrowseModsAllowedTo = @('mods', 'vise', 'vise/scripts', 'vise/plugins', 'vise/mods', 'vise/packages')
 $BrowseModsBlockedExt = '(?i)\.(?:exe|msi|cmd|bat|ps1|psm1|psd1|vbs|vbe|js|jse|wsf|wsh|scr|com|pif|lnk|reg|hta|cpl|jar)$'
@@ -112,6 +133,10 @@ $BrowseModsEnglish = @{
     ask_enable_vise  = 'Turn on "Load VISE" so this mod loads at the next start?'
     ask_enable_mods  = 'Turn on "Load mods" so this mod loads at the next start?'
     downloading      = 'Downloading {0}...'
+    downloading_mb   = 'Downloading {0}: {1} of {2} MB'
+    btn_cancel       = 'Cancel'
+    cancelled        = 'Cancelled. Nothing was installed.'
+    no_room          = 'Not enough free space on drive {0}: {1} MB needed, {2} MB free. Nothing was installed.'
     verifying        = 'Checking file size and SHA-256...'
     unpacking        = 'Installing {0}...'
     installed_ok     = 'Installed {0} ({1}).'
@@ -241,11 +266,70 @@ function Resolve-ModWorksKind([string]$WorksRaw, [string]$NativeRaw) {
     return 'unsure'
 }
 
+# One release a mod is fetched from with one click, as the catalogue says it: { type, repo, tag, asset, sha256, size }, with type "github",
+# or "forge" and the "host" of a Forgejo or Gitea site. Returns @{ Ok; Error; Skip; Source }. Skip: nothing is wrong with the list, but this
+# launcher does not fetch that release - a type it does not know yet, a host that is not in $BrowseModsForgeHosts, or (with $Lenient, for a
+# release that stands inside a link) a download above $MaxBytes. Anything else that is wrong is an error, as it always was.
+function ConvertFrom-ModsCatalogRelease($Raw, [string]$Id, [int64]$MaxBytes, [bool]$Lenient = $false) {
+    $skip = @{ Ok = $true; Error = ''; Skip = $true; Source = $null }
+    $bad = { param([string]$Why) return @{ Ok = $false; Error = $Why; Skip = $false; Source = $null } }
+    if ($null -eq $Raw -or $Raw -is [string] -or $Raw -is [ValueType] -or $Raw -is [array]) { return $skip }
+    $kind = if ($Raw.PSObject.Properties['type']) { "$($Raw.type)".Trim().ToLowerInvariant() } else { '' }
+    if ($kind -cnotin 'github', 'forge') { return $skip }
+    $site = ''
+    if ($kind -ceq 'forge') {
+        $site = if ($Raw.PSObject.Properties['host']) { "$($Raw.host)".Trim().ToLowerInvariant() } else { '' }
+        if ($site.Length -gt 253 -or $site -cnotmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$') { return (& $bad "Invalid forge host '$site' for '$Id'.") }
+        if ($site -cnotin $BrowseModsForgeHosts) { return $skip }
+    }
+    $where = if ($kind -ceq 'forge') { 'forge' } else { 'GitHub' }
+    $repoSlug = if ($Raw.PSObject.Properties['repo']) { "$($Raw.repo)".Trim() } else { '' }
+    $assetRe = if ($Raw.PSObject.Properties['asset']) { "$($Raw.asset)".Trim() } else { '' }
+    $tag = if ($Raw.PSObject.Properties['tag']) { "$($Raw.tag)".Trim() } else { '' }
+    $sha = if ($Raw.PSObject.Properties['sha256']) { "$($Raw.sha256)".Trim().ToLowerInvariant() } else { '' }
+    $sz = [int64]0
+    if ($Raw.PSObject.Properties['size']) {
+        try { $sz = [int64]$Raw.size } catch { return (& $bad "Invalid size for '$Id'.") }
+    }
+    if ($repoSlug -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $repoSlug.Contains('..')) { return (& $bad "Invalid $where repo '$repoSlug' for '$Id'.") }
+    if ($tag -cnotmatch '^[A-Za-z0-9._+-]{1,80}$' -or $tag.Contains('..')) { return (& $bad "Invalid $where tag '$tag' for '$Id'.") }
+    if (-not $assetRe -or $assetRe.Length -gt 200) { return (& $bad "Invalid asset pattern for '$Id'.") }
+    try { $null = [regex]::new($assetRe) } catch { return (& $bad "Invalid asset regex for '$Id'.") }
+    if ($sha -cnotmatch '^[0-9a-f]{64}$') { return (& $bad "Invalid sha256 for '$Id'.") }
+    if ($sz -le 0) { return (& $bad "Invalid size '$sz' for '$Id'.") }
+    if ($sz -gt $MaxBytes) {
+        if ($Lenient) { return $skip }
+        return (& $bad "Invalid size '$sz' for '$Id'.")
+    }
+    # "unpacked": how many bytes the zip unpacks to, for the look at the free room before the download. A list may leave it out.
+    $unpacked = [int64]0
+    if ($Raw.PSObject.Properties['unpacked'] -and $null -ne $Raw.unpacked) {
+        try { $unpacked = [int64]$Raw.unpacked } catch { return (& $bad "Invalid unpacked size for '$Id'.") }
+        if ($unpacked -lt 0) { return (& $bad "Invalid unpacked size '$unpacked' for '$Id'.") }
+    }
+    $source = @{ Type = $kind; Repo = $repoSlug; Asset = $assetRe; Tag = $tag; Sha256 = $sha; Size = $sz; Unpacked = $unpacked }
+    if ($site) { $source.Host = $site }
+    return @{ Ok = $true; Error = ''; Skip = $false; Source = $source }
+}
+
 # Validates and normalizes a catalogue JSON string against the fixed schema.
 # $AllowApproved: only the shipped catalogue or one fetched from our own GitHub URL may set approved=true.
-# Returns @{ Ok; Error; Catalog; SkippedNoText }. On any schema violation returns Ok=$false.
+# Returns @{ Ok; Error; Catalog; SkippedNoText; SkippedUnknown }. On any schema violation returns Ok=$false.
+#
+# The source of an entry is one of:
+#   { "type": "builtin", "key": ... }                                 a mod that comes with the launcher
+#   { "type": "link", "url": ... }                                    a page to open, nothing is fetched
+#   { "type": "github", repo, tag, asset, sha256, size }              a release on GitHub, fetched with one click
+#   { "type": "forge", host, repo, tag, asset, sha256, size }         the same on a Forgejo or Gitea site of $BrowseModsForgeHosts
+#   { "type": "link", "url": ..., "oneclick": { "type": "forge" or "github", ... } }
+# The last form is the one to write for everything launcher 4.2.4 cannot take: 4.2.4 and older give up the WHOLE list for a type they
+# do not know (and for a download above 512 MB), but read such an entry as the plain link it also is. Launchers from 4.2.5 on fetch the
+# release in "oneclick" when they can, show the link when they cannot (unknown type, unknown host, too large), and leave an entry whose
+# own type they do not know out of the list (SkippedUnknown) instead of giving the list up.
+# A release may be up to 512 MB; one of an entry with "approved": true in the list from our own address up to 2 GB
+# ($BrowseModsApprovedDownloadMaxBytes). "unpacked" beside "size" says how many bytes its zip unpacks to.
 function ConvertFrom-ModsCatalog([string]$JsonText, [bool]$AllowApproved = $true) {
-    $fail = { param([string]$Why) return @{ Ok = $false; Error = $Why; Catalog = $null; SkippedNoText = 0 } }
+    $fail = { param([string]$Why) return @{ Ok = $false; Error = $Why; Catalog = $null; SkippedNoText = 0; SkippedUnknown = 0 } }
     if (-not $JsonText -or -not $JsonText.Trim()) { return (& $fail 'Empty catalogue.') }
     if ([Text.Encoding]::UTF8.GetByteCount($JsonText) -gt $BrowseModsCatalogMaxBytes) { return (& $fail 'Catalogue exceeds maximum allowed size.') }
     $raw = $null
@@ -264,6 +348,7 @@ function ConvertFrom-ModsCatalog([string]$JsonText, [bool]$AllowApproved = $true
     $seenIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $list = New-Object System.Collections.Generic.List[object]
     $skippedNoText = 0
+    $skippedUnknown = 0
     $idx = 0
 
     foreach ($m in $rawMods) {
@@ -306,35 +391,33 @@ function ConvertFrom-ModsCatalog([string]$JsonText, [bool]$AllowApproved = $true
         $source = $null
         $tagText = ''
         $sizeVal = [int64]0
-        if ($srcType -eq 'github') {
-            $repoSlug = if ($srcRaw.PSObject.Properties['repo']) { "$($srcRaw.repo)".Trim() } else { '' }
-            $assetRe = if ($srcRaw.PSObject.Properties['asset']) { "$($srcRaw.asset)".Trim() } else { '' }
-            $tag = if ($srcRaw.PSObject.Properties['tag']) { "$($srcRaw.tag)".Trim() } else { '' }
-            $sha = if ($srcRaw.PSObject.Properties['sha256']) { "$($srcRaw.sha256)".Trim().ToLowerInvariant() } else { '' }
-            $sz = [int64]0
-            if ($srcRaw.PSObject.Properties['size']) {
-                try { $sz = [int64]$srcRaw.size } catch { return (& $fail "Invalid size for '$id'.") }
-            }
-            if ($repoSlug -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $repoSlug.Contains('..')) { return (& $fail "Invalid GitHub repo '$repoSlug' for '$id'.") }
-            if ($tag -cnotmatch '^[A-Za-z0-9._+-]{1,80}$' -or $tag.Contains('..')) { return (& $fail "Invalid GitHub tag '$tag' for '$id'.") }
-            if (-not $assetRe -or $assetRe.Length -gt 200) { return (& $fail "Invalid asset pattern for '$id'.") }
-            try { $null = [regex]::new($assetRe) } catch { return (& $fail "Invalid asset regex for '$id'.") }
-            if ($sha -cnotmatch '^[0-9a-f]{64}$') { return (& $fail "Invalid sha256 for '$id'.") }
-            if ($sz -le 0 -or $sz -gt $BrowseModsDownloadMaxBytes) { return (& $fail "Invalid size '$sz' for '$id'.") }
-            $source = @{ Type = 'github'; Repo = $repoSlug; Asset = $assetRe; Tag = $tag; Sha256 = $sha; Size = $sz }
-            $tagText = $tag
-            $sizeVal = $sz
-        } elseif ($srcType -eq 'link') {
+        # Only what the list from our own address approved may be larger than 512 MB.
+        $approved = [bool]($AllowApproved -and $m.PSObject.Properties['approved'] -and $m.approved)
+        $maxDownload = if ($approved) { $BrowseModsApprovedDownloadMaxBytes } else { $BrowseModsDownloadMaxBytes }
+        if (-not $srcType) { return (& $fail "Missing source type for '$id'.") }
+        if ($srcType -eq 'link') {
             $url = if ($srcRaw.PSObject.Properties['url']) { "$($srcRaw.url)".Trim() } else { '' }
             if (-not (Test-SafeHttpsUrl $url)) { return (& $fail "Invalid link URL for '$id'.") }
             $source = @{ Type = 'link'; Url = $url }
+            # The release this launcher may fetch in its place. One it cannot fetch leaves the link as it is.
+            if ($srcRaw.PSObject.Properties['oneclick'] -and $null -ne $srcRaw.oneclick) {
+                $rel = ConvertFrom-ModsCatalogRelease $srcRaw.oneclick $id $maxDownload $true
+                if (-not $rel.Ok) { return (& $fail $rel.Error) }
+                if (-not $rel.Skip) { $source = $rel.Source; $source.Url = $url }
+            }
         } elseif ($srcType -eq 'builtin') {
             $key = if ($srcRaw.PSObject.Properties['key']) { "$($srcRaw.key)".Trim().ToLowerInvariant() } else { '' }
             if ($key -cnotmatch '^[a-z0-9][a-z0-9_-]{0,63}$') { return (& $fail "Invalid builtin key '$key' for '$id'.") }
             $source = @{ Type = 'builtin'; Key = $key }
         } else {
-            return (& $fail "Unsupported source type '$srcType' for '$id'.")
+            $rel = ConvertFrom-ModsCatalogRelease $srcRaw $id $maxDownload $false
+            if (-not $rel.Ok) { return (& $fail $rel.Error) }
+            # A type, or a site, that a newer list knows and this launcher does not: the entry is left out, the rest of the list stays.
+            if ($rel.Skip) { $skippedUnknown++; continue }
+            $source = $rel.Source
         }
+        $oneClickRelease = $source.Type -in 'github', 'forge'
+        if ($oneClickRelease) { $tagText = [string]$source.Tag; $sizeVal = [int64]$source.Size }
 
         $needs = @()
         if ($m.PSObject.Properties['needs'] -and $null -ne $m.needs -and -not ($m.needs -is [string] -and -not $m.needs)) {
@@ -358,7 +441,7 @@ function ConvertFrom-ModsCatalog([string]$JsonText, [bool]$AllowApproved = $true
                 $install += @{ From = $from; To = $to }
             }
         }
-        if ($srcType -eq 'github' -and $install.Count -eq 0) { return (& $fail "GitHub mod '$id' has no install rules.") }
+        if ($oneClickRelease -and $install.Count -eq 0) { return (& $fail "$(if ($source.Type -eq 'forge') { 'Forge' } else { 'GitHub' }) mod '$id' has no install rules.") }
 
         $ini = @()
         if ($m.PSObject.Properties['ini'] -and $null -ne $m.ini -and -not ($m.ini -is [string] -and -not $m.ini)) {
@@ -392,7 +475,6 @@ function ConvertFrom-ModsCatalog([string]$JsonText, [bool]$AllowApproved = $true
             try { $pop = [double]$m.popularity } catch { return (& $fail "Invalid popularity for '$id'.") }
         }
         $pinned = [bool]($m.PSObject.Properties['pinned'] -and $m.pinned)
-        $approved = [bool]($AllowApproved -and $m.PSObject.Properties['approved'] -and $m.approved)
 
         $img = if ($m.PSObject.Properties['image'] -and $null -ne $m.image) { "$($m.image)".Trim() } else { '' }
         if ($img -and -not (Test-SafeHttpsUrl $img)) { $img = '' }
@@ -441,7 +523,7 @@ function ConvertFrom-ModsCatalog([string]$JsonText, [bool]$AllowApproved = $true
             Approved      = $approved
             Image         = $img
             Date          = $modDate
-            OneClick      = ($srcType -eq 'github' -or ($srcType -eq 'builtin' -and $source.Key -eq 'replay-editor'))
+            OneClick      = ($oneClickRelease -or ($srcType -eq 'builtin' -and $source.Key -eq 'replay-editor'))
             OrderIndex    = $idx
             PopSortKey    = $popSortKey
             NewestSortKey = $newestSortKey
@@ -453,6 +535,7 @@ function ConvertFrom-ModsCatalog([string]$JsonText, [bool]$AllowApproved = $true
         Ok            = $true
         Error         = ''
         SkippedNoText = $skippedNoText
+        SkippedUnknown = $skippedUnknown
         Catalog       = @{
             Version = 1
             Updated = $updated
@@ -546,8 +629,12 @@ function Invoke-BrowseHttpFetch {
         [int64]$MaxBytes = 2MB,
         [int]$TimeoutMs = 15000,
         [string]$Accept = '*/*',
-        [scriptblock]$OnProgress = $null
+        [scriptblock]$OnProgress = $null,
+        [int64]$ResumeFrom = 0,           # $OutPath holds that many bytes already: ask for the rest (Range) and append it
+        [switch]$KeepPartial,             # a download that breaks off leaves what it has in $OutPath
+        [scriptblock]$ShouldStop = $null  # asked now and then; $true ends the download (Cancelled)
     )
+    # $TimeoutMs is the time without an answer, and then without a single byte. A download that keeps coming has no limit.
     $curUrl = $Url
     $maxHops = 5
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
@@ -562,6 +649,7 @@ function Invoke-BrowseHttpFetch {
         $req.Timeout = $TimeoutMs
         $req.ReadWriteTimeout = $TimeoutMs
         $req.AllowAutoRedirect = $false
+        if ($ResumeFrom -gt 0) { $req.AddRange([int64]$ResumeFrom) }
         try { if ($req.Proxy) { $req.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
 
         $resp = $null
@@ -598,9 +686,20 @@ function Invoke-BrowseHttpFetch {
             if ($code -lt 200 -or $code -ge 300) {
                 return @{ Ok = $false; StatusCode = $code; Bytes = [int64]0; Text = ''; Offline = $false; Error = "Server returned HTTP $code." }
             }
+            # The rest of a file: only when the server says it begins where ours ends. A server without ranges sends the whole file (200),
+            # and that is taken from its first byte.
+            $from = [int64]0
+            if ($code -eq 206) {
+                $said = [regex]::Match([string]$resp.Headers['Content-Range'], '^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$')
+                if ($ResumeFrom -le 0 -or -not $OutPath -or -not $said.Success -or [int64]$said.Groups[1].Value -ne $ResumeFrom -or -not [IO.File]::Exists($OutPath) -or (New-Object IO.FileInfo($OutPath)).Length -ne $ResumeFrom) {
+                    return @{ Ok = $false; StatusCode = $code; Bytes = [int64]0; Text = ''; Offline = $false; RangeBad = $true; Error = 'The server sent another part of the file than the one asked for.' }
+                }
+                $from = $ResumeFrom
+            }
             $total = [int64]$resp.ContentLength
-            if ($total -gt 0 -and $total -gt $MaxBytes) {
-                return @{ Ok = $false; StatusCode = $code; Bytes = [int64]0; Text = ''; Offline = $false; TooLarge = $true; Error = "File is larger than the limit ($total bytes)." }
+            $whole = if ($total -gt 0) { $from + $total } else { [int64]0 }
+            if ($whole -gt $MaxBytes) {
+                return @{ Ok = $false; StatusCode = $code; Bytes = [int64]0; Text = ''; Offline = $false; TooLarge = $true; Error = "File is larger than the limit ($whole bytes)." }
             }
             $inStream = $resp.GetResponseStream()
             $outStream = $null
@@ -609,42 +708,62 @@ function Invoke-BrowseHttpFetch {
                 if ($OutPath) {
                     $parent = Split-Path -Parent $OutPath
                     if ($parent) { [void][IO.Directory]::CreateDirectory($parent) }
-                    $outStream = [IO.File]::Create($OutPath)
+                    $outStream = if ($from -gt 0) { New-Object IO.FileStream($OutPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read) } else { [IO.File]::Create($OutPath) }
                 } else {
                     $ms = New-Object IO.MemoryStream
                     $outStream = $ms
                 }
                 $buf = New-Object byte[] 65536
-                $done = [int64]0
+                $done = [int64]$from
                 $lastTick = [Environment]::TickCount
+                # What ends a download before its end: the file is closed, and kept only where the caller goes on from it.
+                $endEarly = {
+                    param([bool]$Keep)
+                    # (Abort first: closing an answer that never ends would wait for its end.)
+                    try { $req.Abort() } catch { }
+                    if ($null -ne $outStream) { try { $outStream.Dispose() } catch { } }
+                    if (-not $Keep -and $OutPath -and [IO.File]::Exists($OutPath)) { try { [IO.File]::Delete($OutPath) } catch { } }
+                }
                 while ($true) {
-                    $n = $inStream.Read($buf, 0, $buf.Length)
-                    if ($n -le 0) { break }
+                    # One read waits $TimeoutMs at the most, whatever the host does; every byte that comes starts the wait anew.
+                    $n = -1
+                    try {
+                        $reading = $inStream.ReadAsync($buf, 0, $buf.Length)
+                        if ($reading.Wait($TimeoutMs)) { $n = [int]$reading.Result }
+                    } catch { $n = -2 }
+                    if ($n -lt 0) {
+                        & $endEarly ([bool]$KeepPartial); $outStream = $null
+                        $why = if ($n -eq -1) { "The server sent nothing for $([int]($TimeoutMs / 1000)) seconds ($done bytes received)." } else { "The connection broke off ($done bytes received)." }
+                        return @{ Ok = $false; StatusCode = $code; Bytes = $done; Text = ''; Offline = $true; Broken = $true; Error = $why }
+                    }
+                    if ($n -eq 0) { break }
                     $done += $n
                     if ($done -gt $MaxBytes) {
-                        $outStream.Dispose(); $outStream = $null
-                        if ($OutPath -and [IO.File]::Exists($OutPath)) { try { [IO.File]::Delete($OutPath) } catch { } }
+                        & $endEarly $false; $outStream = $null
                         return @{ Ok = $false; StatusCode = $code; Bytes = $done; Text = ''; Offline = $false; TooLarge = $true; Error = "Download exceeded size limit ($MaxBytes bytes)." }
                     }
                     $outStream.Write($buf, 0, $n)
-                    if ($null -ne $OnProgress) {
-                        $nowTick = [Environment]::TickCount
-                        if (($nowTick - $lastTick) -ge 120 -or ($total -gt 0 -and $done -ge $total)) {
-                            $lastTick = $nowTick
-                            try { & $OnProgress $done $total } catch { }
+                    $nowTick = [Environment]::TickCount
+                    if (($nowTick - $lastTick) -ge 120 -or $nowTick -lt $lastTick -or ($whole -gt 0 -and $done -ge $whole)) {
+                        $lastTick = $nowTick
+                        if ($null -ne $OnProgress) { try { & $OnProgress $done $whole } catch { } }
+                        $stopNow = $false
+                        if ($null -ne $ShouldStop) { try { $stopNow = [bool](& $ShouldStop) } catch { } }
+                        if ($stopNow) {
+                            & $endEarly ([bool]$KeepPartial); $outStream = $null
+                            return @{ Ok = $false; StatusCode = $code; Bytes = $done; Text = ''; Offline = $false; Cancelled = $true; Error = 'Cancelled.' }
                         }
                     }
                 }
-                if ($total -gt 0 -and $done -ne $total) {
-                    $outStream.Dispose(); $outStream = $null
-                    if ($OutPath -and [IO.File]::Exists($OutPath)) { try { [IO.File]::Delete($OutPath) } catch { } }
-                    return @{ Ok = $false; StatusCode = $code; Bytes = $done; Text = ''; Offline = $true; Error = "Connection ended early ($done of $total bytes)." }
+                if ($whole -gt 0 -and $done -ne $whole) {
+                    & $endEarly ([bool]$KeepPartial); $outStream = $null
+                    return @{ Ok = $false; StatusCode = $code; Bytes = $done; Text = ''; Offline = $true; Broken = $true; Error = "Connection ended early ($done of $whole bytes)." }
                 }
                 $textOut = ''
                 if (-not $OutPath -and $null -ne $ms) {
                     $textOut = [Text.Encoding]::UTF8.GetString($ms.ToArray())
                 }
-                return @{ Ok = $true; StatusCode = $code; Bytes = $done; Text = $textOut; Offline = $false; Error = '' }
+                return @{ Ok = $true; StatusCode = $code; Bytes = $done; Text = $textOut; Offline = $false; Resumed = ($from -gt 0); Error = '' }
             } finally {
                 if ($null -ne $outStream) { $outStream.Dispose() }
                 if ($null -ne $inStream) { $inStream.Dispose() }
@@ -703,7 +822,11 @@ function Get-StringSha256Hex([string]$Text) {
 
 function Get-FileSha256Hex([string]$Path) {
     $sha = [Security.Cryptography.SHA256]::Create()
-    $fs = [IO.File]::OpenRead($Path)
+    # Read as a stream: a file of any size, and never the whole of it in memory. A large one a megabyte at a time; a small one as it
+    # always was (measured: a megabyte of buffer for each of the many small files makes them 2.5 to 7 times slower).
+    $fs = if ((New-Object IO.FileInfo($Path)).Length -ge 8MB) {
+        New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 1048576, [IO.FileOptions]::SequentialScan)
+    } else { [IO.File]::OpenRead($Path) }
     try {
         $bytes = $sha.ComputeHash($fs)
         return ([BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant())
@@ -822,6 +945,61 @@ function Resolve-ModGithubAssetUrl {
     return @{ Ok = $false; Url = ''; FileName = ''; Offline = [bool]$res.Offline; Error = $res.Error }
 }
 
+# The file of a release on a Forgejo or Gitea site. The site is only asked for the names of the release's files; the address of the download is
+# made here, from the site ($BaseUrl, which the caller makes from $BrowseModsForgeHosts), the project, the tag and the name - an address
+# in the site's answer is never used. $AllowedHosts: the one host of that site, for the question and for whatever it is sent on to.
+function Resolve-ModForgeAssetUrl {
+    param(
+        [Parameter(Mandatory)][hashtable]$Source,
+        [Parameter(Mandatory)][string]$BaseUrl,
+        [Parameter(Mandatory)][string[]]$AllowedHosts,
+        [string[]]$TestHosts = @(),
+        [int]$TimeoutMs = 15000
+    )
+    $repo = [string]$Source.Repo
+    $tag = [string]$Source.Tag
+    $assetRe = [string]$Source.Asset
+    $base = $BaseUrl.TrimEnd('/')
+    $none = @{ Ok = $false; Url = ''; FileName = ''; Offline = $false; Error = '' }
+    # (Checked again here, as in the catalogue: both stand in the address.)
+    if ($repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $repo.Contains('..') -or $tag -cnotmatch '^[A-Za-z0-9._+-]{1,80}$' -or $tag.Contains('..')) {
+        $none.Error = 'The project or the tag of this release is not a name.'
+        return $none
+    }
+    $plainName = '^[A-Za-z0-9][A-Za-z0-9._+ ()-]{0,119}$'
+    $res = Invoke-BrowseHttpFetch -Url "$base/api/v1/repos/$repo/releases/tags/$tag" -AllowedHosts $AllowedHosts -TestHosts $TestHosts -MaxBytes 1MB -TimeoutMs $TimeoutMs -Accept 'application/json'
+    $name = ''
+    $why = [string]$res.Error
+    if ($res.Ok) {
+        $listed = $false
+        try {
+            $rel = $res.Text | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $rel -and $rel -isnot [array] -and $rel.PSObject.Properties['assets']) {
+                $listed = $true
+                $rx = [regex]::new($assetRe, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                foreach ($a in @($rel.assets)) {
+                    $aname = if ($a -and $a.PSObject.Properties['name']) { "$($a.name)" } else { '' }
+                    if ($aname -cmatch $plainName -and -not $aname.Contains('..') -and -not $aname.EndsWith('.') -and $rx.IsMatch($aname)) { $name = $aname; break }
+                }
+            }
+        } catch { $listed = $false }
+        if ($listed -and -not $name) { $none.Error = "Release $tag of $repo has no file matching '$assetRe'."; return $none }
+        if (-not $listed) { $why = 'Could not read the release data of the site.' }
+    } elseif ($res.Offline -or $res.RefusedHost) {
+        $none.Offline = [bool]$res.Offline; $none.Error = $why
+        return $none
+    }
+    if (-not $name) {
+        # The site does not answer that question (it wants a sign-in for it, or shows a page in its place): a pattern that is one plain file
+        # name needs no answer.
+        if ($assetRe -cmatch '^\^?((?:[A-Za-z0-9_-]|\\?\.)+)\$?$') { $name = $Matches[1].Replace('\.', '.') }
+        if (-not $name -or $name -cnotmatch $plainName -or $name.Contains('..') -or $name.EndsWith('.')) { $none.Error = $why; return $none }
+    }
+    $url = "$base/$repo/releases/download/$tag/$([Uri]::EscapeDataString($name))"
+    if (-not (Test-SafeHttpsUrl $url $AllowedHosts $TestHosts)) { $none.Error = "Blocked URL (host or protocol not allowed): $url"; return $none }
+    return @{ Ok = $true; Url = $url; FileName = $name; Offline = $false; Error = '' }
+}
+
 function Test-ModArchiveDigest([string]$FilePath, [int64]$ExpectedSize, [string]$ExpectedSha256) {
     if (-not $FilePath -or -not [IO.File]::Exists($FilePath)) {
         return @{ Ok = $false; Error = 'Downloaded file is missing.' }
@@ -835,6 +1013,113 @@ function Test-ModArchiveDigest([string]$FilePath, [int64]$ExpectedSize, [string]
         return @{ Ok = $false; Error = 'SHA-256 checksum mismatch.' }
     }
     return @{ Ok = $true; Error = '' }
+}
+
+# ---- Limits, Free Room & A Download That Goes On ---------------------------------------------------------------
+
+# The limits of one mod: @{ Download; ZipFiles; ZipBytes }. The larger ones only for a mod the list from our own address approved.
+function Get-BrowseModLimits($Mod) {
+    if ($Mod -and $Mod.PSObject.Properties['Approved'] -and $Mod.Approved -eq $true) {
+        return @{ Download = [int64]$BrowseModsApprovedDownloadMaxBytes; ZipFiles = [int]$BrowseModsApprovedZipMaxFiles; ZipBytes = [int64]$BrowseModsApprovedZipMaxBytes }
+    }
+    return @{ Download = [int64]$BrowseModsDownloadMaxBytes; ZipFiles = [int]$BrowseModsZipMaxFiles; ZipBytes = [int64]$BrowseModsZipMaxBytes }
+}
+
+# Whether the drives have room for a download and for what it unpacks to. $Stage: the folder both lie in until they are checked.
+# $Targets: the folders the files are moved to after that - on the drive of $Stage that costs nothing more, on another one the unpacked
+# bytes once more. Returns @{ Ok; Drive; Need; Free } with the first drive that is too full. A drive whose free room cannot be read
+# (a network path) counts as roomy. $FreeOf: tests only, the free bytes of a drive's root.
+function Test-BrowseModRoom {
+    param([string]$Stage, [string[]]$Targets = @(), [int64]$DownloadBytes = 0, [int64]$UnpackedBytes = 0, [int64]$Reserve = $BrowseModsRoomReserveBytes, [scriptblock]$FreeOf = $null)
+    $rootOf = { param([string]$Path) try { ([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path))).ToUpperInvariant() } catch { '' } }
+    $need = @{}
+    $stageRoot = & $rootOf $Stage
+    if ($stageRoot) { $need[$stageRoot] = [Math]::Max([int64]0, $DownloadBytes) + [Math]::Max([int64]0, $UnpackedBytes) }
+    foreach ($t in @($Targets | Where-Object { $_ })) {
+        $r = & $rootOf $t
+        if ($r -and -not $need.ContainsKey($r)) { $need[$r] = [Math]::Max([int64]0, $UnpackedBytes) }
+    }
+    foreach ($r in @($need.Keys | Sort-Object)) {
+        $free = [int64]-1
+        try { $free = if ($null -ne $FreeOf) { [int64](& $FreeOf $r) } else { [int64](New-Object IO.DriveInfo($r)).AvailableFreeSpace } } catch { $free = [int64]-1 }
+        if ($free -lt 0) { continue }
+        # (The reserve is never more than the mod itself needs there: a small mod is not turned away from a drive with little room.)
+        $want = [int64]$need[$r] + [Math]::Min([int64]$Reserve, [int64]$need[$r])
+        if ($free -lt $want) { return @{ Ok = $false; Drive = $r.TrimEnd('\'); Need = $want; Free = $free } }
+    }
+    return @{ Ok = $true; Drive = ''; Need = [int64]0; Free = [int64]0 }
+}
+
+# Fetches a mod's file to $PartPath, and goes on where an earlier try stopped: what lies there already is continued with a Range request,
+# and begun again from nothing where the server gives no ranges or the piece does not fit. A connection that breaks while the file comes
+# is taken up again by itself - $Tries times in a row without one new byte, then it gives up and leaves the piece for the next try.
+# Nothing of the file is held in memory but one buffer of 64 KB. Returns what Invoke-BrowseHttpFetch returns, with Resumed (the file
+# was pieced together) and Cancelled.
+function Invoke-BrowseModDownload {
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][string]$PartPath,
+        [Parameter(Mandatory)][int64]$Size,
+        [string[]]$AllowedHosts = @(),
+        [string[]]$TestHosts = @(),
+        [int]$StallMs = $BrowseModsStallMs,
+        [scriptblock]$OnProgress = $null,
+        [scriptblock]$ShouldStop = $null,
+        [int]$Tries = 4,
+        [int]$PauseMs = $BrowseModsRetryPauseMs
+    )
+    $pieced = $false
+    $moved = $false
+    $idle = 0
+    while ($true) {
+        $have = [int64]0
+        if ([IO.File]::Exists($PartPath)) { $have = (New-Object IO.FileInfo($PartPath)).Length }
+        if ($have -gt $Size) { [IO.File]::Delete($PartPath); $have = [int64]0 }
+        if ($have -gt 0) { $pieced = $true }
+        if ($have -eq $Size) { return @{ Ok = $true; StatusCode = 0; Bytes = $have; Text = ''; Offline = $false; Resumed = $pieced; Cancelled = $false; Error = '' } }
+        $r = Invoke-BrowseHttpFetch -Url $Url -OutPath $PartPath -ResumeFrom $have -KeepPartial -AllowedHosts $AllowedHosts -TestHosts $TestHosts -MaxBytes $Size -TimeoutMs $StallMs -Accept 'application/octet-stream' -OnProgress $OnProgress -ShouldStop $ShouldStop
+        $r.Resumed = $pieced
+        if ($r.Ok -or $r.Cancelled -or $r.TooLarge -or $r.RefusedHost) { return $r }
+        if ($have -gt 0 -and ($r.StatusCode -eq 416 -or $r.RangeBad)) {
+            # The piece that lies here is not a piece of what the server has now: once more, from the first byte.
+            try { [IO.File]::Delete($PartPath) } catch { }
+            continue
+        }
+        $now = [int64]0
+        if ([IO.File]::Exists($PartPath)) { $now = (New-Object IO.FileInfo($PartPath)).Length }
+        if ($now -gt $have) { $idle = 0; $moved = $true } else { $idle++ }
+        # The server said no (404, 403, ...), or was never reached at all: that is said at once. Only a file that was coming is waited for.
+        if (-not $r.Broken -and -not ($r.Offline -and $moved)) { return $r }
+        if ($idle -ge $Tries) { return $r }
+        for ($w = 0; $w -lt $PauseMs; $w += 100) {
+            $stopNow = $false
+            if ($null -ne $ShouldStop) { try { $stopNow = [bool](& $ShouldStop) } catch { } }
+            if ($stopNow) { $r.Cancelled = $true; $r.Error = 'Cancelled.'; return $r }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
+
+# How many files a zip holds and how many bytes they unpack to, as its directory says. Nothing is unpacked.
+function Get-ModArchiveTotals([string]$ZipPath) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $za = $null
+    try {
+        $za = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+        [int64]$bytes = 0
+        $files = 0
+        foreach ($entry in $za.Entries) {
+            if ($entry.Name -eq '') { continue }
+            $files++
+            $bytes += [int64]$entry.Length
+        }
+        return @{ Ok = $true; Files = $files; Bytes = $bytes; Error = '' }
+    } catch {
+        return @{ Ok = $false; Files = 0; Bytes = [int64]0; Error = $_.Exception.Message }
+    } finally {
+        if ($null -ne $za) { $za.Dispose() }
+    }
 }
 
 # ---- Safe Zip Unpacking -----------------------------------------------------------------------------------------
@@ -852,16 +1137,21 @@ function Test-BrowseZipEntrySafe([string]$EntryFullName) {
 
 # Safely unpacks a zip archive into a fresh directory. Refuses traversal, absolute paths, symlinks,
 # too many files, and excessive uncompressed bytes (including zip bombs checked while streaming).
+# Every file goes from the zip to the drive as a stream, 64 KB at a time, and its SHA-256 is reckoned on the way (Hashes: path -> hex),
+# so that nobody has to read a large mod a second time. $OnProgress: bytes written, bytes in all. $ShouldStop: $true ends it (Cancelled).
 function Expand-ModArchiveSafely {
     param(
         [Parameter(Mandatory)][string]$ZipPath,
         [Parameter(Mandatory)][string]$UnpackDir,
         [int]$MaxFiles = $BrowseModsZipMaxFiles,
-        [int64]$MaxBytes = $BrowseModsZipMaxBytes
+        [int64]$MaxBytes = $BrowseModsZipMaxBytes,
+        [scriptblock]$OnProgress = $null,
+        [scriptblock]$ShouldStop = $null
     )
     if (-not [IO.File]::Exists($ZipPath)) { return @{ Ok = $false; Files = @(); Error = 'Archive file not found.' } }
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stopped = $false
     [void][IO.Directory]::CreateDirectory($UnpackDir)
     $rootFull = [IO.Path]::GetFullPath($UnpackDir).TrimEnd('\') + '\'
     $za = $null
@@ -903,29 +1193,47 @@ function Expand-ModArchiveSafely {
         [int64]$actualTotal = 0
         $buf = New-Object byte[] 65536
         $outFiles = New-Object System.Collections.Generic.List[string]
-        foreach ($item in $entries) {
-            $parent = [IO.Path]::GetDirectoryName($item.Dest)
-            if ($parent) { [void][IO.Directory]::CreateDirectory($parent) }
-            $inS = $item.Entry.Open()
-            try {
-                $outS = [IO.File]::Open($item.Dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        $hashes = @{}
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $lastTick = [Environment]::TickCount
+        $stopped = $false
+        try {
+            foreach ($item in $entries) {
+                $parent = [IO.Path]::GetDirectoryName($item.Dest)
+                if ($parent) { [void][IO.Directory]::CreateDirectory($parent) }
+                $sha.Initialize()
+                $inS = $item.Entry.Open()
                 try {
-                    while ($true) {
-                        $n = $inS.Read($buf, 0, $buf.Length)
-                        if ($n -le 0) { break }
-                        $actualTotal += $n
-                        if ($actualTotal -gt $MaxBytes) {
-                            throw "Refused archive: unpacked stream exceeded maximum size ($MaxBytes bytes)."
+                    $outS = [IO.File]::Open($item.Dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+                    try {
+                        while ($true) {
+                            $n = $inS.Read($buf, 0, $buf.Length)
+                            if ($n -le 0) { break }
+                            $actualTotal += $n
+                            if ($actualTotal -gt $MaxBytes) {
+                                throw "Refused archive: unpacked stream exceeded maximum size ($MaxBytes bytes)."
+                            }
+                            $outS.Write($buf, 0, $n)
+                            [void]$sha.TransformBlock($buf, 0, $n, $null, 0)
+                            $nowTick = [Environment]::TickCount
+                            if (($nowTick - $lastTick) -ge 150 -or $nowTick -lt $lastTick) {
+                                $lastTick = $nowTick
+                                if ($null -ne $OnProgress) { try { & $OnProgress $actualTotal $declaredTotal } catch { } }
+                                if ($null -ne $ShouldStop) { try { $stopped = [bool](& $ShouldStop) } catch { } }
+                                if ($stopped) { throw 'Cancelled.' }
+                            }
                         }
-                        $outS.Write($buf, 0, $n)
-                    }
-                } finally { $outS.Dispose() }
-            } finally { $inS.Dispose() }
-            $outFiles.Add($item.RelSlash)
-        }
-        return @{ Ok = $true; Files = $outFiles.ToArray(); Error = '' }
+                    } finally { $outS.Dispose() }
+                } finally { $inS.Dispose() }
+                [void]$sha.TransformFinalBlock($buf, 0, 0)
+                $hashes[$item.RelSlash] = [BitConverter]::ToString($sha.Hash).Replace('-', '').ToLowerInvariant()
+                $outFiles.Add($item.RelSlash)
+            }
+        } finally { $sha.Dispose() }
+        if ($null -ne $OnProgress) { try { & $OnProgress $actualTotal $declaredTotal } catch { } }
+        return @{ Ok = $true; Files = $outFiles.ToArray(); Hashes = $hashes; Cancelled = $false; Error = '' }
     } catch {
-        return @{ Ok = $false; Files = @(); Error = $_.Exception.Message }
+        return @{ Ok = $false; Files = @(); Hashes = @{}; Cancelled = [bool]$stopped; Error = $_.Exception.Message }
     } finally {
         if ($null -ne $za) { $za.Dispose() }
     }
@@ -1233,11 +1541,17 @@ function Read-InstalledBrowseMods($State) {
                 if ($rec.PSObject.Properties['files'] -and $null -ne $rec.files) {
                     foreach ($f in @($rec.files)) {
                         if ($f) {
-                            $files += @{
+                            $one = @{
                                 root   = [string]$f.root
                                 rel    = [string]$f.rel
                                 sha256 = [string]$f.sha256
                             }
+                            # (From 4.2.5 on: the size and the time of writing the file had when it was installed. An older launcher drops them.)
+                            if ($f.PSObject.Properties['size'] -and $f.PSObject.Properties['mtime'] -and "$($f.size)" -match '^\d{1,18}$' -and "$($f.mtime)" -match '^\d{1,19}$') {
+                                $one.size = [int64]"$($f.size)"
+                                $one.mtime = "$($f.mtime)"
+                            }
+                            $files += $one
                         }
                     }
                 }
@@ -1445,9 +1759,18 @@ function Get-BrowseModInstallStatus([string]$ModId, [string]$CatalogTag, [hashta
             continue
         }
         try {
-            $curHash = Get-FileSha256Hex $onDisk
-            if ($f.sha256 -and ($curHash -cne ([string]$f.sha256).ToLowerInvariant()) -and $curHash -notin @($others | ForEach-Object { $_.Sha256 })) {
-                $changed.Add([string]$f.rel)
+            # A file that still has the size and the time of writing it was installed with is the file that was installed: it is not read.
+            # (Else the page would read every byte of a mod of a gigabyte each time it is shown.) Anything else is read and compared.
+            $asInstalled = $false
+            if ($f.mtime -and $null -ne $f.size) {
+                $seen = New-Object IO.FileInfo($onDisk)
+                $asInstalled = ($seen.Length -eq [int64]$f.size -and "$($seen.LastWriteTimeUtc.Ticks)" -ceq "$($f.mtime)")
+            }
+            if (-not $asInstalled) {
+                $curHash = Get-FileSha256Hex $onDisk
+                if ($f.sha256 -and ($curHash -cne ([string]$f.sha256).ToLowerInvariant()) -and $curHash -notin @($others | ForEach-Object { $_.Sha256 })) {
+                    $changed.Add([string]$f.rel)
+                }
             }
         } catch {
             $changed.Add([string]$f.rel)
@@ -1555,10 +1878,34 @@ function Install-BrowseMod {
         [string]$WebBaseUrl = 'https://github.com',
         [string[]]$TestHosts = @(),
         [string]$DateStamp = '',
-        [scriptblock]$OnProgress = $null
+        [scriptblock]$OnProgress = $null,
+        [string]$ForgeBaseUrl = '',  # tests only: the local server that stands in for the forge site (it has to be one of $TestHosts)
+        [scriptblock]$ShouldStop = $null,  # asked while the file comes and while it is unpacked; $true ends the install with nothing installed
+        [scriptblock]$FreeRoom = $null     # tests only: the free bytes of a drive's root
     )
-    $fail = { param([string]$Why, [switch]$HashBad, [switch]$Offline) return @{ Ok = $false; Error = $Why; HashMismatch = [bool]$HashBad; Offline = [bool]$Offline; InstalledFiles = @(); ReplacedFiles = @(); IniChanged = @() } }
-    if ($Mod.Source.Type -ne 'github') { return (& $fail 'This mod cannot be installed automatically.') }
+    $fail = { param([string]$Why, [switch]$HashBad, [switch]$Offline, [switch]$Cancelled, [switch]$NoRoom) return @{ Ok = $false; Error = $Why; HashMismatch = [bool]$HashBad; Offline = [bool]$Offline; Cancelled = [bool]$Cancelled; NoRoom = [bool]$NoRoom; InstalledFiles = @(); ReplacedFiles = @(); IniChanged = @() } }
+    if ($Mod.Source.Type -notin 'github', 'forge') { return (& $fail 'This mod cannot be installed automatically.') }
+    # How large this mod may be: the list was read with these limits, and they hold here again.
+    $limits = Get-BrowseModLimits $Mod
+    $size = [int64]$Mod.Source.Size
+    if ($size -le 0 -or $size -gt $limits.Download) { return (& $fail "This download is larger than the launcher allows for this mod ($size bytes).") }
+    # (Blocks handed to the functions below run inside them and see THEIR variables first - an $OnProgress in there is their own. So what
+    # such a block needs from here has names nothing else has.)
+    $installMod = $Mod; $installSay = $OnProgress; $installSize = $size
+    $installSizeMb = [int][Math]::Ceiling($size / 1MB)
+    # What goes along with every word of progress as a fourth value: the mod's name and the megabytes, as numbers. The words themselves are
+    # English where this runs in the background (no translations there); the page makes its own from these.
+    $installNum = @{ Name = [string]$Mod.Name; GotMb = [int64]0; OfMb = $installSizeMb }
+    $installStopped = { $say = $false; if ($null -ne $ShouldStop) { try { $say = [bool](& $ShouldStop) } catch { } }; return $say }
+    $installNoRoom = { param($Room) Get-BrowseModsText 'no_room' @($Room.Drive, [int64][Math]::Ceiling($Room.Need / 1MB), [int64][Math]::Floor($Room.Free / 1MB)) }
+    # Where the download may come from, and be sent on to: GitHub's hosts, or the forge site of this entry - which has to stand in our own
+    # list - and where that site keeps its files.
+    $fromHosts = $BrowseModsGithubHosts
+    if ($Mod.Source.Type -eq 'forge') {
+        $forgeSite = "$($Mod.Source.Host)".Trim().ToLowerInvariant()
+        if (-not $forgeSite -or $forgeSite -cnotin $BrowseModsForgeHosts) { return (& $fail "This mod comes from a site that is not in the launcher's list: $forgeSite") }
+        $fromHosts = @($forgeSite) + @($BrowseModsForgeFileHosts[$forgeSite] | Where-Object { $_ })
+    }
     if (-not $DateStamp) { $DateStamp = (Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
     $isVise = ($Mod.Id -ieq 'vise')
 
@@ -1571,36 +1918,93 @@ function Install-BrowseMod {
     $stageDir = Join-Path $StagingBaseDir ("mod-$($Mod.Id)-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 6))")
     $zipPath = Join-Path $stageDir 'download.zip'
     $unpackDir = Join-Path $stageDir 'unpacked'
+    # The download itself lies beside the staging folders, under a name of this mod and this very file (the beginning of its SHA-256): a
+    # try that broke off leaves it there, and the next one goes on from it.
+    $partPath = Join-Path $StagingBaseDir ("part-{0}-{1}.bin" -f $Mod.Id, ("$($Mod.Source.Sha256)".ToLowerInvariant() -replace '[^0-9a-f]', '0').PadRight(16, '0').Substring(0, 16))
     try {
         [void][IO.Directory]::CreateDirectory($stageDir)
-        if ($null -ne $OnProgress) { try { & $OnProgress 'resolve' 5 (Get-BrowseModsText 'downloading' @($Mod.Name)) } catch { } }
-        $asset = Resolve-ModGithubAssetUrl -Source $Mod.Source -ApiBaseUrl $ApiBaseUrl -WebBaseUrl $WebBaseUrl -TestHosts $TestHosts
+        # Pieces nobody goes on from: of another file of this mod, or two weeks old.
+        $mine = '^part-' + [regex]::Escape([string]$Mod.Id) + '-[0-9a-f]{16}\.bin$'
+        foreach ($old in @([IO.Directory]::GetFiles($StagingBaseDir, 'part-*.bin'))) {
+            if ($old -ieq $partPath) { continue }
+            if ([IO.Path]::GetFileName($old) -match $mine -or ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($old)).TotalDays -gt 14) { try { [IO.File]::Delete($old) } catch { } }
+        }
+        if ($null -ne $OnProgress) { try { & $OnProgress 'resolve' 5 (Get-BrowseModsText 'downloading' @($Mod.Name)) $installNum } catch { } }
+        $asset = if ($Mod.Source.Type -eq 'forge') {
+            Resolve-ModForgeAssetUrl -Source $Mod.Source -BaseUrl $(if ($ForgeBaseUrl) { $ForgeBaseUrl } else { "https://$forgeSite" }) -AllowedHosts @($forgeSite) -TestHosts $TestHosts
+        } else {
+            Resolve-ModGithubAssetUrl -Source $Mod.Source -ApiBaseUrl $ApiBaseUrl -WebBaseUrl $WebBaseUrl -TestHosts $TestHosts
+        }
         if (-not $asset.Ok) { return (& $fail $asset.Error -Offline:([bool]$asset.Offline)) }
+        if (& $installStopped) { return (& $fail (Get-BrowseModsText 'cancelled') -Cancelled) }
+        # (Such a release is the mod itself, not a zip.)
+        $oneFile = [string]$asset.FileName -match '(?i)^[^\\/:*?"<>|]+\.(?:asi|dll|luau|dgtex)$'
 
-        $dl = Invoke-BrowseHttpFetch -Url $asset.Url -OutPath $zipPath -AllowedHosts $BrowseModsGithubHosts -TestHosts $TestHosts -MaxBytes $Mod.Source.Size -TimeoutMs 60000 -Accept 'application/octet-stream' -OnProgress {
-            param($done, $tot)
-            if ($null -ne $OnProgress) {
-                $pct = if ($tot -gt 0) { [int][Math]::Min(70, 10 + (60.0 * $done / $tot)) } else { 35 }
-                try { & $OnProgress 'download' $pct (Get-BrowseModsText 'downloading' @($Mod.Name)) } catch { }
+        # Room, before a byte is fetched: for the rest of the download and for what it unpacks to (as the list says it; else twice the
+        # download, or the limit), on the drive of the staging folder; and for the unpacked files on the drive of the mod folders, if that is
+        # another one. With a reserve on each.
+        $have = [int64]0
+        if ([IO.File]::Exists($partPath)) { $have = [Math]::Min($size, (New-Object IO.FileInfo($partPath)).Length) }
+        $listed = [int64]0
+        if ($Mod.Source.Unpacked) { $listed = [int64]$Mod.Source.Unpacked }
+        $unpackGuess = if ($oneFile) { [int64]0 } elseif ($listed -gt 0) { $listed } else { [Math]::Min([int64]$limits.ZipBytes, 2 * $size) }
+        $targets = @(@($Mod.Install) | ForEach-Object { if ("$($_.To)" -like 'vise*') { $State.Vise } else { $State.Folder } } | Where-Object { $_ } | Select-Object -Unique)
+        $room = Test-BrowseModRoom -Stage $StagingBaseDir -Targets $targets -DownloadBytes ($size - $have) -UnpackedBytes $(if ($oneFile) { $size } else { $unpackGuess }) -FreeOf $FreeRoom
+        if (-not $room.Ok) { return (& $fail (& $installNoRoom $room) -NoRoom) }
+
+        $again = $false
+        while ($true) {
+            $dl = Invoke-BrowseModDownload -Url $asset.Url -PartPath $partPath -Size $size -AllowedHosts $fromHosts -TestHosts $TestHosts -ShouldStop $ShouldStop -OnProgress {
+                param($got, $of)
+                if ($null -ne $installSay) {
+                    $pct = [int][Math]::Min(70, 10 + (60.0 * $got / $installSize))
+                    $installNum.GotMb = [int64][Math]::Floor($got / 1MB)
+                    try { & $installSay 'download' $pct (Get-BrowseModsText 'downloading_mb' @($installMod.Name, $installNum.GotMb, $installSizeMb)) $installNum } catch { }
+                }
             }
+            if (-not $dl.Ok) {
+                $kept = [IO.File]::Exists($partPath) -and -not $dl.Cancelled -and -not $dl.TooLarge -and (New-Object IO.FileInfo($partPath)).Length -ge $BrowseModsKeepPartBytes
+                if (-not $kept -and [IO.File]::Exists($partPath)) { try { [IO.File]::Delete($partPath) } catch { } }
+                if ($dl.Cancelled) { return (& $fail (Get-BrowseModsText 'cancelled') -Cancelled) }
+                if ($dl.TooLarge) { return (& $fail (Get-BrowseModsText 'hash_mismatch') -HashBad) }
+                return (& $fail $dl.Error -Offline:([bool]$dl.Offline))
+            }
+            if ($null -ne $OnProgress) { try { & $OnProgress 'verify' 75 (Get-BrowseModsText 'verifying') $installNum } catch { } }
+            $chk = Test-ModArchiveDigest $partPath $size ([string]$Mod.Source.Sha256)
+            if ($chk.Ok) { break }
+            try { [IO.File]::Delete($partPath) } catch { }
+            # A file pieced together over several tries that is not the file of the list: fetched once more, from its first byte.
+            if ($dl.Resumed -and -not $again) { $again = $true; continue }
+            return (& $fail (Get-BrowseModsText 'hash_mismatch') -HashBad)
         }
-        if (-not $dl.Ok) {
-            if ($dl.TooLarge) { return (& $fail (Get-BrowseModsText 'hash_mismatch') -HashBad) }
-            return (& $fail $dl.Error -Offline:([bool]$dl.Offline))
-        }
+        if (& $installStopped) { try { [IO.File]::Delete($partPath) } catch { }; return (& $fail (Get-BrowseModsText 'cancelled') -Cancelled) }
+        [IO.File]::Move($partPath, $zipPath)
 
-        if ($null -ne $OnProgress) { try { & $OnProgress 'verify' 75 (Get-BrowseModsText 'verifying') } catch { } }
-        $chk = Test-ModArchiveDigest $zipPath ([int64]$Mod.Source.Size) ([string]$Mod.Source.Sha256)
-        if (-not $chk.Ok) { return (& $fail (Get-BrowseModsText 'hash_mismatch') -HashBad) }
-
-        if ($null -ne $OnProgress) { try { & $OnProgress 'unpack' 82 (Get-BrowseModsText 'unpacking' @($Mod.Name)) } catch { } }
-        $ext = if ([string]$asset.FileName -match '(?i)^[^\\/:*?"<>|]+\.(?:asi|dll|luau|dgtex)$') {
-            # (Such a release is the mod itself, not a zip.)
+        if ($null -ne $OnProgress) { try { & $OnProgress 'unpack' 82 (Get-BrowseModsText 'unpacking' @($Mod.Name)) $installNum } catch { } }
+        if ($oneFile) {
             [void][IO.Directory]::CreateDirectory($unpackDir)
-            [IO.File]::Copy($zipPath, (Join-Path $unpackDir $asset.FileName))
-            @{ Ok = $true; Files = @([string]$asset.FileName); Error = '' }
-        } else { Expand-ModArchiveSafely -ZipPath $zipPath -UnpackDir $unpackDir }
+            [IO.File]::Move($zipPath, (Join-Path $unpackDir $asset.FileName))
+            $ext = @{ Ok = $true; Files = @([string]$asset.FileName); Hashes = @{ ([string]$asset.FileName) = ([string]$Mod.Source.Sha256).ToLowerInvariant() }; Error = '' }
+        } else {
+            # Room once more, now with what the zip itself says it unpacks to. (A zip above this mod's limits is refused by the unpacking.)
+            $totals = Get-ModArchiveTotals $zipPath
+            if ($totals.Ok -and $totals.Bytes -le $limits.ZipBytes -and $totals.Files -le $limits.ZipFiles) {
+                $room = Test-BrowseModRoom -Stage $StagingBaseDir -Targets $targets -DownloadBytes 0 -UnpackedBytes $totals.Bytes -FreeOf $FreeRoom
+                if (-not $room.Ok) { return (& $fail (& $installNoRoom $room) -NoRoom) }
+            }
+            $ext = Expand-ModArchiveSafely -ZipPath $zipPath -UnpackDir $unpackDir -MaxFiles $limits.ZipFiles -MaxBytes $limits.ZipBytes -ShouldStop $ShouldStop -OnProgress {
+                param($got, $of)
+                if ($null -ne $installSay) {
+                    $pct = 82 + [int](12.0 * $got / [Math]::Max(1, $of))
+                    try { & $installSay 'unpack' $pct (Get-BrowseModsText 'unpacking' @($installMod.Name)) $installNum } catch { }
+                }
+            }
+            if ($ext.Cancelled) { return (& $fail (Get-BrowseModsText 'cancelled') -Cancelled) }
+            # (The zip has done its part: its room is free for what follows.)
+            if ($ext.Ok) { try { [IO.File]::Delete($zipPath) } catch { } }
+        }
         if (-not $ext.Ok) { return (& $fail $ext.Error) }
+        if (& $installStopped) { return (& $fail (Get-BrowseModsText 'cancelled') -Cancelled) }
 
         $plan = Get-BrowseInstallPlan -UnpackDir $unpackDir -ExtractedFiles $ext.Files -InstallRules $Mod.Install -State $State -IsViseBundle:$isVise
         if (-not $plan.Ok) { return (& $fail $plan.Error) }
@@ -1632,6 +2036,14 @@ function Install-BrowseMod {
             }
         }
 
+        # From here on the mod's folders change, and nothing stops it half-way.
+        if ($null -ne $OnProgress) { try { & $OnProgress 'place' 95 (Get-BrowseModsText 'unpacking' @($Mod.Name)) $installNum } catch { } }
+        # Each unpacked file is moved to its place - on the same drive that is a new name, and no second copy of a gigabyte. Only one that
+        # goes to two places is copied to the first. Its SHA-256 is the one reckoned while it was unpacked.
+        $uses = @{}
+        foreach ($item in $plan.Items) { $uses[[string]$item.SrcFull] = 1 + [int]$uses[[string]$item.SrcFull] }
+        $hashOf = @{}
+        if ($ext.Hashes) { foreach ($rel in @($ext.Hashes.Keys)) { $hashOf[(Join-Path $unpackDir ([string]$rel).Replace('/', '\'))] = [string]$ext.Hashes[$rel] } }
         $tracked = New-Object System.Collections.Generic.List[hashtable]
         $installedPaths = New-Object System.Collections.Generic.List[string]
         foreach ($item in $plan.Items) {
@@ -1644,13 +2056,16 @@ function Install-BrowseMod {
             }
             $tmp = "$writePath.$PID.new"
             try {
-                [IO.File]::Copy($item.SrcFull, $tmp, $true)
+                if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+                $uses[[string]$item.SrcFull] = [int]$uses[[string]$item.SrcFull] - 1
+                if ([int]$uses[[string]$item.SrcFull] -le 0) { [IO.File]::Move($item.SrcFull, $tmp) } else { [IO.File]::Copy($item.SrcFull, $tmp, $true) }
                 [IO.File]::Move($tmp, $writePath)
             } finally {
                 if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } }
             }
-            $fHash = Get-FileSha256Hex $writePath
-            $tracked.Add(@{ root = $item.RootKind; rel = $item.RelPath; sha256 = $fHash })
+            $fHash = if ($hashOf.ContainsKey([string]$item.SrcFull)) { $hashOf[[string]$item.SrcFull] } else { Get-FileSha256Hex $writePath }
+            $now = New-Object IO.FileInfo($writePath)
+            $tracked.Add(@{ root = $item.RootKind; rel = $item.RelPath; sha256 = $fHash; size = [int64]$now.Length; mtime = "$($now.LastWriteTimeUtc.Ticks)" })
             $installedPaths.Add($writePath)
         }
 
@@ -1670,6 +2085,7 @@ function Install-BrowseMod {
             Error          = ''
             HashMismatch   = $false
             Offline        = $false
+            Cancelled      = $false
             InstalledFiles = $installedPaths.ToArray()
             ReplacedFiles  = $replaced.ToArray()
             IniChanged     = $iniRes.Changed

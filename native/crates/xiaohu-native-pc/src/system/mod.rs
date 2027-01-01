@@ -9,6 +9,7 @@ pub mod census;
 mod classic;
 pub(crate) mod comfort;
 pub(crate) mod cores;
+mod doubles;
 pub(crate) mod ending;
 pub(crate) mod file_reads;
 mod files;
@@ -25,6 +26,7 @@ mod network;
 mod packed;
 pub(crate) mod pieces;
 mod prepared;
+pub(crate) mod priority;
 pub mod program;
 pub(crate) mod ram;
 mod reads;
@@ -338,7 +340,7 @@ pub(crate) fn ahead_measure() -> bool {
 /// How the game's memory stands, for the log; nothing if it is not ours.
 pub(crate) fn line() -> Option<String> {
     let trap = heap_check::line().or_else(heap_watch::line).map_or_else(String::new, |trap| format!("; {trap}"));
-    (base() != 0).then(|| format!("system: {}; {}; {}{trap}", streamed::line(), reads::line(), memory::line()))
+    (base() != 0).then(|| format!("system: {}{}; {}; {}{trap}", streamed::line(), doubles::line(), reads::line(), memory::line()))
 }
 
 static SAYS: OnceLock<fn() -> String> = OnceLock::new();

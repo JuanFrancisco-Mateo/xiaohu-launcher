@@ -19,6 +19,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn opus_decoder_ctl(st: *mut c_void, request: c_int, ...) -> c_int;
     fn opus_decoder_destroy(st: *mut c_void);
+    fn opus_decoder_get_size(channels: c_int) -> c_int;
 }
 
 /// `OPUS_RESET_STATE`.
@@ -32,6 +33,8 @@ pub struct Error(pub i32);
 pub struct Decoder {
     st: *mut c_void,
     channels: usize,
+    /// The bytes of its one block (`opus_decoder_get_size`).
+    size: usize,
 }
 
 // SAFETY: a libopus decoder has no thread affinity; it is used by one thread at a time (`&mut self`).
@@ -50,7 +53,9 @@ impl Decoder {
             }
             return Err(Error(error));
         }
-        Ok(Decoder { st, channels })
+        // SAFETY: a number of channels the library has just taken.
+        let size = unsafe { opus_decoder_get_size(channels as c_int) }.max(0) as usize;
+        Ok(Decoder { st, channels, size })
     }
 
     pub fn channels(&self) -> usize {
@@ -74,6 +79,25 @@ impl Decoder {
         let r = unsafe { opus_decoder_ctl(self.st, RESET_STATE) };
         if r < 0 { Err(Error(r)) } else { Ok(()) }
     }
+
+    /// All of the decoder: what it makes of the packets to come goes by these bytes and the packets, and by nothing else. ("The decoder state is always
+    /// continuous in memory and only a shallow copy is sufficient to copy it", `opus.h`.)
+    pub fn state(&self) -> &[u8] {
+        // SAFETY: a live decoder is one block of this size, and all of it was written when it was made (`opus_decoder_init` clears the whole first).
+        unsafe { std::slice::from_raw_parts(self.st.cast(), self.size) }
+    }
+
+    /// Becomes the decoder whose [`state`](Decoder::state) this was, with its rate: from here on it makes of every packet what that one would have.
+    /// `false`, and nothing done, if that one had another number of channels.
+    pub fn go_on_from(&mut self, state: &[u8]) -> bool {
+        let fits = state.len() == self.size;
+        if fits {
+            // SAFETY: as long as this decoder's own block, and the block of a decoder of the same library: beside numbers it has only addresses of
+            // the library's constant tables, which are the same for all.
+            unsafe { self.st.cast::<u8>().copy_from_nonoverlapping(state.as_ptr(), state.len()) };
+        }
+        fits
+    }
 }
 
 impl Drop for Decoder {
@@ -91,6 +115,90 @@ mod tests {
     const BAD_ARG: Error = Error(-1);
     const BUFFER_TOO_SMALL: Error = Error(-2);
     const INVALID_PACKET: Error = Error(-4);
+
+    /// Packets nobody encoded: the first byte says what they are (20 ms of CELT in stereo, mostly), the rest is dice. The decoder takes any bytes for a
+    /// packet, and these go through more of it than tones do.
+    fn any_packets(count: usize) -> Vec<Vec<u8>> {
+        let mut dice = 0x2545_F491_4F6C_DD1Du64;
+        let mut one = |n: usize| {
+            // (10 ms of CELT, 20 ms of both layers, 20 ms of SILK: one each in sixteen.)
+            let first = match n % 16 {
+                5 => 0xF4,
+                9 => 0x7C,
+                13 => 0x4C,
+                _ => 0xFC,
+            };
+            let mut packet = vec![first];
+            for _ in 0..30 + n * 37 % 300 {
+                dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                packet.push((dice >> 56) as u8);
+            }
+            packet
+        };
+        (0..count).map(&mut one).collect()
+    }
+
+    /// The samples' bits and what the decoder answered, in one number.
+    fn digest(of: &mut u64, answer: Result<usize, Error>, pcm: &[f32]) {
+        let mut byte = |b: u8| *of = (*of ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+        let answer = answer.map_or_else(|e| i64::from(e.0), |frames| frames as i64);
+        answer.to_le_bytes().into_iter().for_each(&mut byte);
+        pcm.iter().flat_map(|sample| sample.to_bits().to_le_bytes()).for_each(&mut byte);
+    }
+
+    /// What the library is built for must not be heard: it makes these samples to the last bit, built for SSE2 (as it is) or for AVX2
+    /// (`XIAOHU_NATIVE_OPUS_FOR_AVX2=1` when it is built, `build.rs`). `-- --nocapture` says the number.
+    #[test]
+    fn the_samples_are_the_same_to_the_bit_whatever_the_library_is_built_for() {
+        /// (`None` until a build has said it.)
+        const AS_BUILT_FOR_SSE2: Option<u64> = None;
+        let mut all = 0xCBF2_9CE4_8422_2325;
+        for channels in [2, 1] {
+            let mut d = Decoder::new(48_000, channels).unwrap();
+            let mut pcm = vec![0.0f32; 960 * channels];
+            for packet in any_packets(160) {
+                pcm.fill(0.0);
+                let answer = d.decode(&packet, 960, &mut pcm);
+                digest(&mut all, answer, &pcm);
+            }
+        }
+        println!("libopus: the samples of the packets nobody encoded: {all:#018x}");
+        if let Some(known) = AS_BUILT_FOR_SSE2 {
+            assert_eq!(all, known, "this build of libopus makes other samples than the one for SSE2: {all:#018x}");
+        }
+    }
+
+    #[test]
+    fn a_decoder_goes_on_from_another_ones_state() {
+        let packets = any_packets(48);
+        let new = || Decoder::new(48_000, 2).unwrap();
+        let (mut first, mut second, mut alone) = (new(), new(), new());
+        let (mut a, mut b) = (vec![0.0f32; 1920], vec![0.0f32; 1920]);
+        // The second one had other packets before: nothing of that is left.
+        for packet in packets[40..].iter().rev() {
+            let _ = second.decode(packet, 960, &mut b);
+        }
+        for (n, packet) in packets.iter().enumerate() {
+            let made = first.decode(packet, 960, &mut a);
+            a.fill(0.0);
+            assert_eq!((alone.decode(packet, 960, &mut a), n), (made, n));
+            if n >= 20 {
+                b.fill(0.0);
+                assert_eq!((second.decode(packet, 960, &mut b), n), (made, n));
+                assert!(a == b, "packet {n}");
+            }
+            if n == 19 {
+                assert!(second.go_on_from(first.state()));
+            }
+            // (Two that had the same packets are the same block of bytes.)
+            assert!(first.state() == alone.state() && (n < 19 || first.state() == second.state()), "packet {n}");
+        }
+        // One of another number of channels is another size, and is left as it is.
+        let mut mono = Decoder::new(48_000, 1).unwrap();
+        let before = mono.state().to_vec();
+        assert!(!mono.go_on_from(first.state()) && mono.state() == before.as_slice() && mono.state().len() < first.state().len());
+        assert!(!first.go_on_from(&[]) && first.state() == alone.state());
+    }
 
     #[test]
     fn decoders_are_made_for_opus_rates_and_one_or_two_channels() {

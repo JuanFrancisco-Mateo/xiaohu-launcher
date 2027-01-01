@@ -29,6 +29,8 @@ use std::time::Instant;
 
 use windows_sys::Win32::System::Memory::{GetWriteWatch, ResetWriteWatch};
 
+use crate::engine::parts::LASTING_WATCH;
+
 /// `WRITE_WATCH_FLAG_RESET` from `winbase.h`.
 const WRITE_WATCH_FLAG_RESET: u32 = 0x01;
 
@@ -38,6 +40,8 @@ const LINE: usize = 64;
 const PAGE: usize = 4096;
 /// A large stretch is copied in blocks of this many bytes, each until nobody was at work in it.
 const BLOCK: usize = 64 << 10;
+/// The card's copy gets its memory in parts of this many bytes, where it comes as it is needed ([`Cached::in_parts`]).
+pub(super) const PART: usize = 1 << 20;
 /// From this many bytes on the time of a copy is taken.
 const LARGE: usize = 64 << 10;
 /// One stretch in [`Cached::sent`]; the bytes lie below.
@@ -89,15 +93,17 @@ pub(super) fn lasting_diff_mode() -> u8 {
     })
 }
 
-/// `XIAOHU_NATIVE_CACHED_LASTING_WATCH`: off by default (`1` turns it on). Uses `MEM_WRITE_WATCH` on the ordinary half of the frames' data so
-/// `written_back_lasting` copies only the 4 KiB pages the processor wrote since the previous frame (after dude-VIctory-lmao, GPL-3.0-or-later).
+/// `XIAOHU_NATIVE_CACHED_LASTING_WATCH`: off by default (`1` turns it on; a part, [`LASTING_WATCH`]). Uses `MEM_WRITE_WATCH` on the ordinary half of the
+/// frames' data so `written_back_lasting` copies only the 4 KiB pages the processor wrote since the previous frame (after dude-VIctory-lmao,
+/// GPL-3.0-or-later).
+///
+/// What it costs is not in the pass alone. Windows takes the right to write from every page it has named, and the thread that writes one first gets a fault:
+/// 0.43 microseconds on a Ryzen 7 9800X3D (measured 31 Dec 2026, one thread; with six others at work 0.47), where to copy a page as ever takes 0.24. The
+/// asking is 20 to 70 microseconds a pass, and reaches every processor that runs a thread of ours. So it is worth it while fewer than a third of the pages
+/// are written in a frame, and the faults are the engine's threads' own, where the copy was a job's beside them.
 pub(super) fn lasting_watch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| lasting_watch_enabled(std::env::var("XIAOHU_NATIVE_CACHED_LASTING_WATCH").ok().as_deref()))
-}
-
-fn lasting_watch_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    *ON.get_or_init(|| LASTING_WATCH.wanted())
 }
 
 /// Scratch state for `MEM_WRITE_WATCH` incremental copying of `turns.rs` lasting data.
@@ -131,6 +137,9 @@ pub(crate) struct Cached {
     own: usize,
     card: usize,
     len: usize,
+    /// Or, with `XIAOHU_NATIVE_SPARSE_FRAMES_COPY=1`, where it finds each [`PART`] of the copy (0: that has no memory yet, for nobody was done with a byte
+    /// of it and the card was to write none). What has some keeps it.
+    parts: Option<Box<[AtomicUsize]>>,
     /// Since the last line: how many stretches ([`ONE`] each) and bytes, sharded per thread so thousands of calls a frame do not bounce one cache line;
     /// and the bytes and the nanoseconds of the large ones.
     sent: Box<[PaddedU64; SENT_SHARDS]>,
@@ -151,6 +160,9 @@ pub(crate) struct Cached {
     watch_dirty: AtomicU64,
     watch_pages: AtomicU64,
     watch_full: AtomicU64,
+    /// The passes that asked Windows, and their nanoseconds, the asking with them.
+    watch_passes: AtomicU64,
+    watch_ns: AtomicU64,
     /// With `XIAOHU_NATIVE_PC_RENDER_CACHED_CHECK=1`.
     watch: Option<Watch>,
 }
@@ -212,6 +224,7 @@ impl Cached {
             own,
             card,
             len,
+            parts: None,
             sent,
             large: none(),
             ns: none(),
@@ -226,7 +239,54 @@ impl Cached {
             watch_dirty: none(),
             watch_pages: none(),
             watch_full: none(),
+            watch_passes: none(),
+            watch_ns: none(),
             watch: checked().then(|| Watch::new(len)),
+        }
+    }
+
+    /// The card's copy has no memory yet (`card` was 0): each [`PART`] of it gets some ([`Self::part_is_at`]) before the first bytes go there.
+    pub(super) fn in_parts(mut self) -> Cached {
+        self.parts = Some((0..self.len.div_ceil(PART)).map(|_| AtomicUsize::new(0)).collect());
+        self
+    }
+
+    /// Whether a stretch reaches into a part of the copy that has no memory yet. (Asked with every stretch: one look where all of the copy has some.)
+    #[inline]
+    pub(super) fn lacks(&self, at: usize, bytes: usize) -> bool {
+        let Some(parts) = &self.parts else { return false };
+        let Some((off, n)) = self.inside(at, bytes) else { return false };
+        parts[off / PART..=(off + n - 1) / PART].iter().any(|p| p.load(Acquire) == 0)
+    }
+
+    /// Those parts, each with how many granules of `granule` bytes it has (the last one may be short).
+    pub(super) fn wanting(&self, at: usize, bytes: usize, granule: usize) -> Vec<(usize, usize)> {
+        let (Some(parts), Some((off, n))) = (&self.parts, self.inside(at, bytes)) else { return Vec::new() };
+        let without = (off / PART..=(off + n - 1) / PART).filter(|&i| parts[i].load(Acquire) == 0);
+        without.map(|i| (i, (self.len - i * PART).min(PART).div_ceil(granule))).collect()
+    }
+
+    /// The processor finds a part of the card's copy at `card`, all nought, and the card finds it too: bytes go there from now on.
+    pub(super) fn part_is_at(&self, part: usize, card: usize) {
+        debug_assert_eq!(card % LINE, self.own % LINE);
+        if let Some(parts) = &self.parts {
+            parts[part].store(card, SeqCst);
+        }
+    }
+
+    /// Goes through `n` bytes at `off`: for each piece its place in here, where the card's copy of it lies, and its bytes. (A part that found no memory is
+    /// left out: the card reads noughts there, and the log has said so.)
+    #[inline]
+    fn pieces_of(&self, off: usize, n: usize, mut each: impl FnMut(usize, usize, usize)) {
+        let Some(parts) = &self.parts else { return each(off, self.card + off, n) };
+        let mut from = off;
+        while from < off + n {
+            let to = ((from / PART + 1) * PART).min(off + n);
+            match parts[from / PART].load(Acquire) {
+                0 => {}
+                card => each(from, card + from % PART, to - from),
+            }
+            from = to;
         }
     }
 
@@ -268,18 +328,30 @@ impl Cached {
     /// # Safety
     /// As [`Self::written_back_whole`].
     pub(crate) unsafe fn written_back_lasting(&self, at: usize, bytes: usize) {
+        // SAFETY: caller's contract.
+        unsafe { self.written_back_lasting_as(at, bytes, LASTING_WATCH.works()) };
+    }
+
+    /// As [`Self::written_back_lasting`]. `watching`: where Windows watches the pages, those it names are what is copied. Held off, all of it goes, and
+    /// Windows keeps its marks (nobody takes them away, so no write faults for them either): the next pass that asks is told every page written since the
+    /// last one that did.
+    ///
+    /// # Safety
+    /// As [`Self::written_back_whole`].
+    unsafe fn written_back_lasting_as(&self, at: usize, bytes: usize, watching: bool) {
         if self.watch.is_some() {
             // SAFETY: caller's contract.
             unsafe { self.written_back_whole(at, bytes) };
             return;
         }
-        let mode = lasting_diff_mode();
+        // (A copy in parts is in no one place to compare it at: [`Space::arena`] makes none where this is asked for, and here it would not be done.)
+        let mode = if self.parts.is_some() { 0 } else { lasting_diff_mode() };
         if mode != 0 {
             // SAFETY: caller's contract.
             unsafe { self.written_back_lasting_with(at, bytes, mode == 1) };
             return;
         }
-        if self.lasting_watch.is_some() {
+        if self.lasting_watch.is_some() && watching {
             // SAFETY: caller's contract.
             unsafe { self.written_back_lasting_watch(at, bytes) };
             return;
@@ -425,6 +497,8 @@ impl Cached {
         self.watch_checked.fetch_add(n as u64, Relaxed);
         self.watch_dirty.fetch_add(copied as u64, Relaxed);
         self.watch_pages.fetch_add(count as u64, Relaxed);
+        self.watch_passes.fetch_add(1, Relaxed);
+        self.watch_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
         self.said(copied, Some(began));
     }
 
@@ -520,8 +594,8 @@ impl Cached {
     /// `n` bytes at `off` are in here.
     unsafe fn copy(&self, off: usize, n: usize) {
         let from = (self.own + off) as *const u8;
-        // SAFETY: the caller's.
-        unsafe { send(from, (self.card + off) as *mut u8, n) };
+        // SAFETY: the caller's; a part that is told of is mapped for good.
+        self.pieces_of(off, n, |at, card, n| unsafe { send((self.own + at) as *const u8, card as *mut u8, n) });
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -532,8 +606,8 @@ impl Cached {
     /// `n` bytes at `off` are in here; caller issues `_mm_mfence()` / `wc_fence()` afterwards.
     unsafe fn copy_nofence(&self, off: usize, n: usize) {
         let from = (self.own + off) as *const u8;
-        // SAFETY: the caller's.
-        unsafe { send_wc_nofence(from, (self.card + off) as *mut u8, n) };
+        // SAFETY: the caller's; a part that is told of is mapped for good.
+        self.pieces_of(off, n, |at, card, n| unsafe { send_wc_nofence((self.own + at) as *const u8, card as *mut u8, n) });
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -641,7 +715,7 @@ impl Cached {
             count += v / ONE;
             bytes += v % ONE;
         }
-        let [large, ns, again, l_checked, l_dirty, l_full, w_checked, w_dirty, w_pages, w_full] = [
+        let [large, ns, again, l_checked, l_dirty, l_full, w_checked, w_dirty, w_pages, w_full, w_passes, w_ns] = [
             &self.large,
             &self.ns,
             &self.again,
@@ -652,6 +726,8 @@ impl Cached {
             &self.watch_dirty,
             &self.watch_pages,
             &self.watch_full,
+            &self.watch_passes,
+            &self.watch_ns,
         ]
         .map(|c| c.swap(0, Relaxed));
         let mut s = format!(
@@ -667,7 +743,19 @@ impl Cached {
         }
         if w_checked > 0 {
             use std::fmt::Write;
-            let _ = write!(s, "; lasting watch {}/{} MiB ({w_pages} pages, {w_full} full)", w_dirty >> 20, w_checked >> 20);
+            // (A page it names is one fault of the thread that wrote it first.)
+            let _ = write!(
+                s,
+                "; lasting watch {}/{} MiB ({w_pages} pages in {w_passes} passes that asked, {:.1} ms; {w_full} full)",
+                w_dirty >> 20,
+                w_checked >> 20,
+                w_ns as f64 / 1e6
+            );
+        }
+        if let Some(parts) = &self.parts {
+            use std::fmt::Write;
+            let there = parts.iter().filter(|p| p.load(Relaxed) != 0).count();
+            let _ = write!(s, "; {there} of the copy's {} parts of 1 MiB have memory, {} were never needed (XIAOHU_NATIVE_SPARSE_FRAMES_COPY=1)", parts.len(), parts.len() - there);
         }
         s
     }
@@ -983,6 +1071,65 @@ mod tests {
         assert_eq!(there[there.len() - 1], (2 * BLOCK + 100) / 4 - 1);
     }
 
+    /// A copy whose memory comes part by part: nothing goes where there is none, and what goes lies where its part is.
+    #[test]
+    fn a_copy_in_parts_takes_bytes_only_where_a_part_has_memory() {
+        const LEN: usize = 2 * PART + 3 * BLOCK;
+        let room = |bytes: usize| vec![0u64; bytes / 8 + 8];
+        let own = room(LEN);
+        let line = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(LINE);
+        let from = line(&own);
+        // SAFETY: the test's memory, which outlives it; nobody else writes it.
+        unsafe { (0..LEN).for_each(|i| ((from + i) as *mut u8).write((i % 249 + 1) as u8)) };
+        // SAFETY: as above. One in one piece lacks nothing; the other has no place yet.
+        let (whole, c) = unsafe { (Cached::new(from, from, LEN), Cached::new(from, 0, LEN).in_parts()) };
+        assert!(!whole.lacks(from, LEN) && whole.wanting(from, LEN, BLOCK).is_empty());
+        assert!(c.lacks(from, 1) && c.lacks(from + LEN - 1, 1) && !c.lacks(from + LEN, 64) && !c.lacks(from - 64, 64) && !c.lacks(from, 0));
+        // All three, the last one short; a stretch within the second and third: those; in granules of 64 KiB.
+        assert_eq!(c.wanting(from - 100, LEN + 200, BLOCK), [(0, 16), (1, 16), (2, 3)]);
+        assert_eq!(c.wanting(from + PART + 5, PART, BLOCK), [(1, 16), (2, 3)]);
+        // Nothing has memory: nothing is written anywhere (at address 0 it would be), and the stretch still counts as said.
+        // SAFETY: as above.
+        unsafe {
+            assert!(c.written_back(from + 100, 3 * BLOCK));
+            c.written_back_whole(from, LEN);
+            c.written_back_lasting(from, LEN);
+        }
+        // The second part gets memory, and the third. The first has none.
+        let (second, third) = (room(PART), room(3 * BLOCK));
+        c.part_is_at(1, line(&second));
+        assert_eq!(c.wanting(from, LEN, BLOCK), [(0, 16), (2, 3)]);
+        c.part_is_at(2, line(&third));
+        assert!(c.lacks(from + PART - 1, 2) && !c.lacks(from + PART, LEN) && c.wanting(from + PART, LEN, BLOCK).is_empty());
+        // SAFETY: the test's memory.
+        let seen = |at: usize, n: usize| unsafe { std::slice::from_raw_parts(at as *const u8, n) }.to_vec();
+        // A stretch over the seam of the first two parts: only what lies in the second arrives, at its beginning.
+        // SAFETY: as above.
+        unsafe { c.written_back(from + PART - 300, 1000) };
+        assert!(seen(line(&second), 700) == seen(from + PART, 700) && seen(line(&second) + 700, PART - 700).iter().all(|&b| b == 0));
+        // One over the seam of the second and the third, by each way of copying: each piece in its own part.
+        for way in 0..3 {
+            let (at, n) = (2 * PART - 4096 - way * 64, 8192 + way * 200);
+            // SAFETY: as above.
+            unsafe {
+                match way {
+                    0 => _ = c.written_back(from + at, n),
+                    1 => c.written_back_whole(from + at, n),
+                    _ => c.written_back_lasting(from + at, n),
+                }
+            }
+            let in_second = 2 * PART - at;
+            assert!(seen(line(&second) + at - PART, in_second) == seen(from + at, in_second), "way {way}");
+            assert!(seen(line(&third), n - in_second) == seen(from + 2 * PART, n - in_second), "way {way}");
+        }
+        // All of it: the two parts are whole, and the line says how many have memory.
+        // SAFETY: as above.
+        unsafe { c.written_back_whole(from, LEN) };
+        assert!(seen(line(&second), PART) == seen(from + PART, PART) && seen(line(&third), 3 * BLOCK) == seen(from + 2 * PART, 3 * BLOCK));
+        let said = c.line();
+        assert!(said.contains("; 2 of the copy's 3 parts of 1 MiB have memory, 1 were never needed"), "{said}");
+    }
+
     #[test]
     fn send_wc_handles_unaligned_source_and_dest_offsets() {
         let src = Box::new(Memory([0; 1 << 14]));
@@ -1134,12 +1281,33 @@ mod tests {
         assert_eq!(c.lasting_full.load(Relaxed), 4);
     }
 
+    /// Held off, all of it goes and Windows keeps its marks: let go again, the pass is told every page written since the last one that asked.
     #[test]
-    fn lasting_watch_defaults_off_and_accepts_explicit_on() {
-        assert!(!lasting_watch_enabled(None));
-        assert!(!lasting_watch_enabled(Some("0")));
-        assert!(lasting_watch_enabled(Some("1")));
-        assert!(lasting_watch_enabled(Some("on")));
+    fn lasting_watch_held_off_copies_all_and_misses_nothing_when_let_go() {
+        const LEN: usize = 2 * BLOCK;
+        let own = alloc_write_watch(LEN);
+        let card_buf = vec![0x99u8; LEN + LINE];
+        let card = (card_buf.as_ptr() as usize).next_multiple_of(LINE);
+        // SAFETY: `own` is `MEM_WRITE_WATCH` and nought, `card` is aligned and outlives `c`; one thread.
+        unsafe {
+            let c = Cached::new_with_watch(own, card, LEN, true);
+            let card_has = |at: usize| *((card + at) as *const u8);
+            c.written_back_lasting_as(own, LEN, true);
+            // Held off: a page that was written goes with all the others, and so does one of which the card has something else.
+            ((own + 3 * PAGE) as *mut u8).write(1);
+            ((card + 9 * PAGE) as *mut u8).write(0xee);
+            c.written_back_lasting_as(own, LEN, false);
+            assert_eq!((card_has(3 * PAGE), card_has(9 * PAGE)), (1, 0));
+            // Let go: the pages written since the pass that last asked are both named, the one behind the copy of all too, and no other is touched.
+            ((own + 5 * PAGE) as *mut u8).write(2);
+            ((card + 3 * PAGE) as *mut u8).write(0xee);
+            ((card + 9 * PAGE) as *mut u8).write(0xee);
+            c.written_back_lasting_as(own, LEN, true);
+            assert_eq!((card_has(3 * PAGE), card_has(5 * PAGE), card_has(9 * PAGE)), (1, 2, 0xee));
+            let line = c.line();
+            assert!(line.contains("(2 pages in 1 passes that asked") && line.contains("1 full)"), "{line}");
+            free_write_watch(own);
+        }
     }
 
     fn alloc_write_watch(len: usize) -> usize {
@@ -1201,7 +1369,7 @@ mod tests {
             assert_eq!(*((card + sub_off + 5 * PAGE) as *const u8), 0xee, "still clean page untouched");
 
             let line = c.line();
-            assert!(line.contains("lasting watch ") && line.contains("3 pages, 1 full)"), "{line}");
+            assert!(line.contains("lasting watch ") && line.contains("(3 pages in 2 passes that asked") && line.contains("1 full)"), "{line}");
             free_write_watch(own);
         }
     }

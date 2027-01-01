@@ -605,26 +605,33 @@ impl Geometry {
     /// `described` at `+4`, and each block's vertex-list start from the `16 * blocks` records so the 16-bit
     /// corner numbers behind the triangle words are covered too. When the processor cannot read the head (or
     /// all block records), falls back to the safe upper bound `cap` from the title's buffer/memory size. `cap` is told how much is enough.
-    pub(super) fn packed_bytes(&self, address: u64, mut read: impl FnMut(u64, &mut [u8]) -> bool, cap: impl Fn(u64) -> Option<u64>) -> u64 {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn packed_bytes(&self, address: u64, read: impl FnMut(u64, &mut [u8]) -> bool, cap: impl Fn(u64) -> Option<u64>) -> u64 {
+        self.packed_length(address, read, cap).0
+    }
+
+    /// [`Self::packed_bytes`], and whether that is what the list itself says: its head and all of its blocks were read and say something. Only such a
+    /// length is the same as long as the list is (`engine::parts::RAY_LENGTHS_KEPT`); what stands in for it is a guess for the moment.
+    pub(super) fn packed_length(&self, address: u64, mut read: impl FnMut(u64, &mut [u8]) -> bool, cap: impl Fn(u64) -> Option<u64>) -> (u64, bool) {
         let step = super::space::STEP;
         if !self.packed() || self.counts().0 == 0 {
-            return self.bytes()[0];
+            return (self.bytes()[0], false);
         }
         let mut head = [0u8; PACKED_HEAD as usize];
         if !read(address, &mut head) {
-            return cap(step).unwrap_or_else(|| self.bytes()[0]).min(step);
+            return (cap(step).unwrap_or_else(|| self.bytes()[0]).min(step), false);
         }
         let h0 = u32::from_le_bytes(head[0..4].try_into().unwrap());
         let h1 = u32::from_le_bytes(head[4..8].try_into().unwrap());
         let blocks = u64::from(h0 & 0x1ffff);
         let described = u64::from(h1);
         if blocks == 0 || described == 0 {
-            return cap(PACKED_HEAD).map_or(PACKED_HEAD, |c| PACKED_HEAD.min(c));
+            return (cap(PACKED_HEAD).map_or(PACKED_HEAD, |c| PACKED_HEAD.min(c)), false);
         }
         let blocks_end = PACKED_HEAD.saturating_add(16 * blocks);
         let words_end = blocks_end.saturating_add(4 * described);
         if words_end > step {
-            return cap(step).unwrap_or(PACKED_HEAD).min(step);
+            return (cap(step).unwrap_or(PACKED_HEAD).min(step), false);
         }
         let mut max_first = 0u64;
         let mut buf = [0u8; 64 * 16];
@@ -633,7 +640,7 @@ impl Geometry {
             let n = (blocks - done).min(64);
             let slice = &mut buf[..(n * 16) as usize];
             if !read(address.saturating_add(PACKED_HEAD + done * 16), slice) {
-                return cap(step).unwrap_or(words_end).min(step);
+                return (cap(step).unwrap_or(words_end).min(step), false);
             }
             for rec in slice.chunks_exact(16) {
                 let w0 = u32::from_le_bytes(rec[0..4].try_into().unwrap());
@@ -645,7 +652,13 @@ impl Geometry {
         }
         // Each triangle's 7-bit local corner index adds 0..=127 to its block's `first` entry.
         let upper = words_end.saturating_add(2 * (max_first + 128)).next_multiple_of(4);
-        cap(upper).map_or(upper, |c| upper.min(c)).min(step)
+        // (What the title's buffer has behind it is part of the answer: a buffer that is made anew is one the engine builds anew of.)
+        (cap(upper).map_or(upper, |c| upper.min(c)).min(step), true)
+    }
+
+    /// What a packed list of triangles is known by from one update to the next: where it is, and its counts as the engine has them.
+    pub(super) fn packed_key(&self) -> [u64; 2] {
+        [self.0[4], self.0[3]]
     }
 
     /// For the card: `places` are where it is moved to, its corners' numbers and its corners (or boxes), the way the card takes them.
@@ -1116,6 +1129,8 @@ struct Taken {
     beside: Option<(u64, u64)>,
     /// Per-geometry cached unpacked 16-bit index buffers in [`Rays::ib_cache`].
     unpacked_ibs: Vec<Option<CachedIb>>,
+    /// Of each packed list of triangles it is built of: [`Geometry::packed_key`] and its bytes ([`Rays::packed_are`]).
+    packed: Vec<[u64; 3]>,
 }
 
 impl Taken {
@@ -1180,6 +1195,8 @@ fn builds_at_once(radeon: Option<Radeon>, asked: Option<usize>) -> Option<usize>
 pub(crate) struct Counts {
     pub(super) built: AtomicU64,
     pub(super) updated: AtomicU64,
+    /// Packed lists of triangles whose length was not looked up for an update, as it was kept (`engine::parts::RAY_LENGTHS_KEPT`).
+    pub(super) lengths_kept: AtomicU64,
     /// Those the engine wanted brought up to date, but there was nothing the same to start from.
     pub(super) anew: AtomicU64,
     pub(super) of_files: AtomicU64,
@@ -2720,6 +2737,21 @@ impl Rays {
         Some((ib_cache.va + off, false))
     }
 
+    /// What [`Self::packed_are`] was told of the structure at `address`.
+    pub(super) fn packed_before(&self, address: u64) -> Vec<[u64; 3]> {
+        self.taken().get(&address.wrapping_sub(self.structures.va)).map(|t| t.packed.clone()).unwrap_or_default()
+    }
+
+    /// The packed lists of triangles the structure at `address` is built of and how long each is, for the next time it is brought up to date: its
+    /// triangles are the same then (the builder asks for that), and so are the lists' lengths. Empty: it is built anew, and nothing is known of it.
+    pub(super) fn packed_are(&self, address: u64, packed: Vec<[u64; 3]>) {
+        if let Some(t) = self.taken().get_mut(&address.wrapping_sub(self.structures.va))
+            && t.packed != packed
+        {
+            t.packed = packed;
+        }
+    }
+
     /// Releases any previously cached unpacked index buffers for `address`.
     pub(super) fn clear_cached_ibs(&self, address: u64) {
         let Some(ib_cache) = &self.ib_cache else { return };
@@ -2838,6 +2870,7 @@ impl Rays {
             }
             (t.built, t.built_on, t.beside, t.unpacked_ibs) = (source.built.map(|b| Built { small: true, ..b }), source.built_on, source.beside, source.unpacked_ibs);
             t.top = source.top;
+            t.packed = source.packed;
         }
         if !self.by_card {
             self.place_is(to, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
@@ -3033,8 +3066,12 @@ impl Rays {
         };
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
+        let lengths = match n(&c.lengths_kept) {
+            0 => String::new(),
+            kept => format!(" ({kept} lengths of packed triangles kept and not looked up)"),
+        };
         format!(
-            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
+            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date{lengths}, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked{}, {} taken, {} given back, {} without memory; {} of files copied to where they stay, {} MiB less, {} times there was no room for that{of_files}; still ones of the engine's: {} to be traced fast, {} to be built fast, {} neither; {} times one was named before it was built; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \

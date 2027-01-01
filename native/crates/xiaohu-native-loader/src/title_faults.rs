@@ -8,6 +8,9 @@
 //! before any recovery runs. Sites already guarded elsewhere (`entry_type`, `bare_vehicle`, `absent_part`,
 //! `missing_parts`, `stale_job`, `frame_contexts`, `lost_entity`) and non-null / non-plain stops are left out.
 //!
+//! One more place has a switch of its own ([`CLOCK`], `XIAOHU_NATIVE_CLOCK_GUARD=0` leaves it alone): the script command that stops the
+//! clock, called where no script of the title's runs or the running one has no handler. (Three crashes of one player in one afternoon, 4.2.3.)
+//!
 //! Nothing of the title is written, and nothing runs before the fault itself: the exception handler looks up
 //! the faulting address in [`PLACES`], verifies the title's code at both the fault and continuation sites,
 //! checks the null register and faulting address, and changes registers alone. Any other fault stays a crash,
@@ -122,7 +125,7 @@ const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
 const PAIR: &[(usize, Code)] =
     &[(0x51c_350a, Code::new(38, 0xa2fe_3893_e16e_58ca)), (0x51c_3534, Code::new(17, 0x0c72_a106_9512_953b))];
 
-static PLACES: [Place; 16] = [
+static PLACES: [Place; 17] = [
     // The ground under a character: the list of what the character touches is gone while its count is not yet 0.
     // The three searches in it answer as for a character that touches nothing.
     Place {
@@ -244,6 +247,20 @@ static PLACES: [Place; 16] = [
         ],
         what: "a thread came to help with moving bodies when that work was over and gone: it leaves again",
     },
+    // The script command that stops the clock or lets it go (`+0x3cd53c0`, through `+0x3ce0480`) asks for the running script's handler (`+0xa54d90`:
+    // the thread of the script that runs, by its number, and the handler at 0x378 of it) and jumps into `+0x29974e0` without a look at the answer.
+    // That function writes the clock's own byte (`+0x92e0031`) first and then marks the handler (bit 1 of the byte at 0x123), so that the clock goes
+    // on when the script ends (`+0x19037bf`). Without a handler the mark is the fault: nothing runs that could be marked, or the script that runs is
+    // ended, or has no handler yet or any more. The function is left at its `ret`: the clock does as it was asked, and no script is marked. (Its only
+    // other caller, `+0x19037cd`, has read the same byte of the same handler just before.) A handler that is there but bad is not this fault.
+    Place {
+        name: CLOCK,
+        at: 0x299_74e8,
+        fault: reads(rcx, 0x123),
+        answer: Answer::At(0x299_74f8, None),
+        code: &[(0x299_74e0, Code::new(25, 0x845c_3565_57d4_5abe))],
+        what: "the clock was stopped or let go where no script with a handler ran: it does as asked, and no script is marked to let it go again",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -257,6 +274,21 @@ static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 /// Left to crash until somebody has seen what follows. `collector`: an object of the scripts without a kind may be memory that is damaged already, and what the
 /// scripts have is written into a save. `helper`: if what it takes back is not what it had counted, the game stands still for good, and nothing says why.
 pub const LEFT_ALONE: &str = "collector,helper";
+
+/// The place with a switch of its own (by itself since 4.3.0): a clock that no script stopped is let go by none when that script ends. It stands until a
+/// script lets it go or a game is loaded, and what waits for an hour of the day waits with it.
+pub const CLOCK: &str = "clock";
+
+/// `skip` with `name` in it where the place's own switch is off, and without it where that is on: such a place goes by its own switch alone, whatever
+/// else is named (`none` too).
+pub fn by_its_own_switch(skip: &str, name: &str, on: bool) -> String {
+    let skip = if skip.trim().eq_ignore_ascii_case("none") { "" } else { skip };
+    let mut names: Vec<&str> = skip.split(',').map(str::trim).filter(|other| !other.is_empty() && !other.eq_ignore_ascii_case(name)).collect();
+    if !on {
+        names.push(name);
+    }
+    if names.is_empty() { "none".to_owned() } else { names.join(",") }
+}
 
 /// The places whose names `skip` has (with commas between them), and the names it has that match none.
 fn skipped(skip: &str) -> (u64, Vec<&str>) {
@@ -576,6 +608,40 @@ mod tests {
     #[test]
     fn a_helper_that_comes_too_late_leaves_again() {
         assert_eq!(goes_on(0x4ba_e4fb).0, 0x4ba_e5ff);
+    }
+
+    #[test]
+    fn a_clock_that_no_script_stopped_does_as_asked_and_marks_no_script() {
+        let clock = place(0x299_74e8);
+        // The function's `ret`, behind the three instructions of the mark; the clock's own byte is written before the read.
+        let (fault, mut ctx) = faulting(clock);
+        ctx.Rdx = 2;
+        assert!(answer(clock, BASE_AT, &fault, &mut ctx, there));
+        assert_eq!((ctx.Rip as usize - BASE_AT, ctx.Rax, ctx.Rcx, ctx.Rdx), (0x299_74f8, 0x7777, 0, 2), "no register but the place in the code");
+        assert_eq!(clock.code[0].0 + clock.code[0].1.length(), 0x299_74f8 + 1, "the code compared goes up to that `ret`");
+        // A handler that is there and bad is another fault, and stays a crash.
+        let (mut fault, mut ctx) = faulting(clock);
+        (ctx.Rcx, fault.ExceptionInformation[1]) = (0x5000, 0x5123);
+        assert!(!answer(clock, BASE_AT, &fault, &mut ctx, there));
+        assert_eq!(ctx.Rip as usize - BASE_AT, clock.at);
+    }
+
+    #[test]
+    fn the_clock_goes_by_its_own_switch_alone() {
+        assert_eq!(by_its_own_switch(LEFT_ALONE, CLOCK, false), "collector,helper,clock");
+        assert_eq!(by_its_own_switch(LEFT_ALONE, CLOCK, true), LEFT_ALONE);
+        assert_eq!(by_its_own_switch(" None ", CLOCK, false), "clock");
+        assert_eq!(by_its_own_switch("none", CLOCK, true), "none");
+        assert_eq!(by_its_own_switch("", CLOCK, true), "none");
+        assert_eq!(by_its_own_switch("ground, Clock ,", CLOCK, true), "ground");
+        assert_eq!(by_its_own_switch("clock,ground", CLOCK, false), "ground,clock");
+        let bit = 1 << PLACES.iter().position(|place| place.name == CLOCK).expect("the clock's place");
+        assert_eq!(PLACES.iter().filter(|place| place.name == CLOCK).count(), 1);
+        for asked in ["none", "", LEFT_ALONE, "clock"] {
+            assert_eq!(skipped(&by_its_own_switch(asked, CLOCK, false)).0 & bit, bit, "{asked}: left alone without its switch");
+            assert_eq!(skipped(&by_its_own_switch(asked, CLOCK, true)).0 & bit, 0, "{asked}: answered with it");
+            assert_eq!(skipped(&by_its_own_switch(asked, CLOCK, true)).0, skipped(asked).0 & !bit, "{asked}: the others as they were asked for");
+        }
     }
 
     #[test]

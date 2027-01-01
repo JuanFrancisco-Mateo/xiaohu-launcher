@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU32;
 use xiaohu_native_game::settings::Light;
 
 use super::*;
-use crate::engine::parts::{AIR_LAMPS, ESTIMATE_SHARED, LIGHT_BEHIND, REFLECT_ROOM, REFLECT_SKY, ROOM_CONTRAST, ROOM_SHINE, SKY_LIGHT};
+use crate::engine::parts::{AIR_LAMPS, ESTIMATE_SHARED, LIGHT_BEHIND, REFLECT_ROOM, REFLECT_SKY, ROOM_CONTRAST, ROOM_SHINE, SKY_GUARD, SKY_LIGHT};
 use crate::render::desc::Pipeline;
 use crate::render::decode::pc_format;
 use crate::render::rays::own_buffer;
@@ -205,6 +205,8 @@ enum Part {
     RaiseOpen,
     TellRooms,
     HoldShine,
+    SkyCover,
+    SkyCoverWide,
 }
 const CODE: [&[u8]; 12] = [
     include_bytes!("../../shaders/estimate_keep.dxil"),
@@ -233,6 +235,14 @@ const OPEN: [Part; 4] = [Part::OpenSky, Part::SkyMeter, Part::ReflectOpen, Part:
 /// Compiled from `shaders/estimate_shine.hlsl`, in the order of [`SHINE`].
 const CODE_SHINE: [&[u8]; 2] = [include_bytes!("../../shaders/estimate_tell_rooms.dxil"), include_bytes!("../../shaders/estimate_hold_shine.dxil")];
 const SHINE: [Part; 2] = [Part::TellRooms, Part::HoldShine];
+/// Compiled from `sky_cover` and `sky_cover_wide` in `shaders/estimate_open.hlsl`, in the order of [`COVER`]: whether the picture shows a broad cover over each
+/// point, and that made wide among the points and held over the frames ([`SKY_GUARD`]).
+const CODE_COVER: [&[u8]; 2] = [include_bytes!("../../shaders/estimate_sky_cover.dxil"), include_bytes!("../../shaders/estimate_sky_cover_wide.dxil")];
+const COVER: [Part; 2] = [Part::SkyCover, Part::SkyCoverWide];
+/// One thread a point, eight by eight in a group.
+const COVER_GROUPS: [u32; 2] = [20, 12];
+/// The bit of the fifth word that has `reflect_open` and `raise_open` hold the sky's part down under a cover (`GUARDS` in that file).
+const GUARDS: u32 = 1;
 const CORNER: &[u8] = include_bytes!("../../shaders/estimate_corner.dxil");
 const MIRROR: &[u8] = include_bytes!("../../shaders/estimate_mirror.dxil");
 
@@ -260,11 +270,12 @@ fn reflection_parts(groups: [u32; 2], gathers: bool, skip_gather_more: bool) -> 
 }
 
 /// What each part is called where the card's time goes by names ([`clock`]): without one it counted as the engine's program in front of it.
-const NAMES: [&str; 19] = [
+const NAMES: [&str; 21] = [
     "light estimate: keep", "light estimate: mean", "light estimate: place", "light estimate: gather", "light estimate: gather more", "light estimate: raise",
     "light estimate: air", "light estimate: reflect", "light estimate: bound", "light estimate: neutral", "light estimate: nothing", "light estimate: measured",
     "light estimate: raise, shared", "light estimate: open sky", "light estimate: sky meter", "light estimate: reflect, open sky",
-    "light estimate: raise, open sky", "light estimate: tell rooms", "light estimate: hold shine",
+    "light estimate: raise, open sky", "light estimate: tell rooms", "light estimate: hold shine", "light estimate: sky cover",
+    "light estimate: sky cover, wide",
 ];
 
 /// Whether the light of each pixel may be worked out once for four at one depth (`raise_shared` in `shaders/estimate.hlsl`, [`ESTIMATE_SHARED`]): only without
@@ -321,6 +332,40 @@ fn keeps_the_sky(rays: bool) -> bool {
     true
 }
 
+/// Whether the sky's light and its reflection are held down under a roof ([`SKY_GUARD`]): only without rays, and only with its program. (It does something
+/// where [`keeps_the_sky`] or [`tells_the_sky`] does: else there is no sky's part to hold down.)
+fn guards_the_sky(rays: bool) -> bool {
+    if rays || !SKY_GUARD.wanted() {
+        return false;
+    }
+    if CODE_COVER.iter().any(|code| code.is_empty()) {
+        SKY_GUARD.is_not("shaders/estimate_sky_cover.dxil and estimate_sky_cover_wide.dxil were never compiled");
+        return false;
+    }
+    SKY_GUARD.is_there("under a roof, a bridge or a house on stilts the sky's light and its reflection are held down");
+    true
+}
+
+/// What follows the engine's resolve of its light, in order: the points, then what tells the open sky from a room (`tells`), what looks how much of the sky is
+/// covered (`guards`, and only in front of the program that keeps the sky's light), and the program that writes the light.
+fn resolve_parts(tells: bool, guards: bool, raise: (Part, [u32; 2], u32)) -> ([(Part, [u32; 2], u32); 7], usize) {
+    let mut parts = [raise; 7];
+    parts[..3].copy_from_slice(&GATHERED);
+    let mut len = 3;
+    if tells {
+        parts[len] = (Part::OpenSky, [8, 9], 1);
+        len += 1;
+    }
+    if guards && raise.0 == Part::RaiseOpen {
+        for part in COVER {
+            parts[len] = (part, COVER_GROUPS, 1);
+            len += 1;
+        }
+    }
+    parts[len] = raise;
+    (parts, len + 1)
+}
+
 /// Whether what faces the eye gets some of the light from behind it ([`LIGHT_BEHIND`]): `raise_open` does it, so rooms are lit as with [`ROOM_CONTRAST`] then.
 fn makes_up_behind(rays: bool) -> bool {
     if rays || !LIGHT_BEHIND.wanted() {
@@ -373,16 +418,16 @@ pub(super) fn has_shared() -> bool {
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (79 * CELLS + 2) * 16;
 /// (Behind the points one place for each cell and one more are those of `shaders/estimate_open.hlsl`, and the last, one for each point, those of
-/// `shaders/estimate_shine.hlsl`.)
-const POINT_BYTES: u64 = (160 * 90 * 16 + 2 + CELLS + 1 + 160 * 90) * 16;
+/// `shaders/estimate_shine.hlsl`, and behind them one for each point again, what covers the sky there: `sky_cover`.)
+const POINT_BYTES: u64 = (160 * 90 * 16 + 2 + CELLS + 1 + 2 * 160 * 90) * 16;
 
 struct Passes {
     signature: ID3D12RootSignature,
     parts: Vec<ID3D12PipelineState>,
     /// Created on first use when `ESTIMATE_SHARED` is active; failure here never breaks the other passes.
     raise_shared: OnceLock<Option<ID3D12PipelineState>>,
-    /// The same for [`OPEN`] and, behind them, [`SHINE`].
-    open: [OnceLock<Option<ID3D12PipelineState>>; 6],
+    /// The same for [`OPEN`] and, behind them, [`SHINE`] and [`COVER`].
+    open: [OnceLock<Option<ID3D12PipelineState>>; 8],
     /// For a mirror's view, by the format of what is drawn into.
     mirror: Mutex<Vec<(u32, Option<ID3D12PipelineState>)>>,
     cells: ID3D12Resource,
@@ -415,6 +460,8 @@ pub(super) struct Estimate {
     pub(super) behind: AtomicBool,
     /// See [`holds_shine`].
     pub(super) shine: AtomicBool,
+    /// See [`guards_the_sky`].
+    pub(super) guard: AtomicBool,
     /// See [`keeps_lamps`].
     pub(super) lamps_whole: AtomicBool,
     passes: OnceLock<Option<Passes>>,
@@ -434,6 +481,7 @@ impl Default for Estimate {
             sky: AtomicBool::new(keeps_the_sky(rays)),
             behind: AtomicBool::new(makes_up_behind(rays)),
             shine: AtomicBool::new(holds_shine(rays)),
+            guard: AtomicBool::new(guards_the_sky(rays)),
             passes: OnceLock::new(),
             colours: Mutex::default(),
             said: AtomicU32::new(0),
@@ -484,10 +532,14 @@ impl Passes {
             .as_ref()
     }
 
-    /// One of [`OPEN`] or [`SHINE`], built once on first use; `None` if it was never compiled or the driver refuses it.
+    /// One of [`OPEN`], [`SHINE`] or [`COVER`], built once on first use; `None` if it was never compiled or the driver refuses it.
     fn open(&self, device: &ID3D12Device, part: Part) -> Option<&ID3D12PipelineState> {
-        let n = OPEN.iter().chain(&SHINE).position(|&one| one as usize == part as usize)?;
-        let code = if n < OPEN.len() { CODE_OPEN[n] } else { CODE_SHINE[n - OPEN.len()] };
+        let n = OPEN.iter().chain(&SHINE).chain(&COVER).position(|&one| one as usize == part as usize)?;
+        let code = match n.checked_sub(OPEN.len()) {
+            None => CODE_OPEN[n],
+            Some(shine) if shine < SHINE.len() => CODE_SHINE[shine],
+            Some(cover) => CODE_COVER[cover - SHINE.len()],
+        };
         self.open[n]
             .get_or_init(|| {
                 if code.is_empty() {
@@ -669,6 +721,11 @@ impl Recorder {
         self.r.estimate.behind.load(Relaxed) && LIGHT_BEHIND.works()
     }
 
+    /// Whether the sky's part is held down under a cover, just now: only where something keeps or reflects the sky.
+    fn guards_the_sky(&self) -> bool {
+        self.r.estimate.guard.load(Relaxed) && SKY_GUARD.works() && self.keeps_the_sky() && self.has(&COVER)
+    }
+
     /// Whether these of [`OPEN`] or [`SHINE`] can run.
     fn has(&self, parts: &[Part]) -> bool {
         self.passes().is_some_and(|p| parts.iter().all(|&part| p.open(&self.r.device, part).is_some()))
@@ -696,7 +753,9 @@ impl Recorder {
         let views = self.r.views.clone();
         // (The last is for `raise_open` alone.)
         let behind = if self.makes_up_behind() { BEHIND } else { 0.0 };
-        let words = [level.to_bits(), other.to_bits(), size[0], size[1], 0, behind.to_bits()];
+        // (The fifth is bits for `reflect_open` and `raise_open`; nothing else that runs from here reads it.)
+        let bits = if self.guards_the_sky() { GUARDS } else { 0 };
+        let words = [level.to_bits(), other.to_bits(), size[0], size[1], bits, behind.to_bits()];
         // SAFETY: a list with the views' heap; the engine's program has just used what the two slots show, in the layouts they need; buffers and
         // programs that live as long as the renderer.
         unsafe {
@@ -715,7 +774,7 @@ impl Recorder {
                         Some(pso) => pso,
                         None => continue,
                     },
-                    Part::OpenSky | Part::SkyMeter | Part::ReflectOpen | Part::RaiseOpen | Part::TellRooms | Part::HoldShine => match p.open(&self.r.device, part) {
+                    Part::OpenSky | Part::SkyMeter | Part::ReflectOpen | Part::RaiseOpen | Part::TellRooms | Part::HoldShine | Part::SkyCover | Part::SkyCoverWide => match p.open(&self.r.device, part) {
                         Some(pso) => pso,
                         None => continue,
                     },
@@ -792,11 +851,9 @@ impl Recorder {
                         ((Part::Raise, groups, 1), false)
                     };
                     // (The engine's own light tells where the sky is seen from; `raise` writes over it.)
-                    let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::OpenSky, [8, 9], 1), raise];
-                    let without = [parts[0], parts[1], parts[2], parts[4]];
-                    let parts: &[(Part, [u32; 2], u32)] = if self.tells_the_sky() { &parts } else { &without };
+                    let (parts, len) = resolve_parts(self.tells_the_sky(), self.guards_the_sky(), raise);
                     // (The second number: see `raise_shared` and `raise_open`. `raise` and what gathers do not read it.)
-                    self.run_passes(list, &image, depth.slot, [wanted.share, if second { 1.0 } else { 0.0 }], size, parts);
+                    self.run_passes(list, &image, depth.slot, [wanted.share, if second { 1.0 } else { 0.0 }], size, &parts[..len]);
                 }
                 Role::Keeps => self.run_passes(list, &image, image.slot, [wanted.share, 0.0], size, &[(Part::Keep, [64, 36], 1), (Part::Mean, [1, 1], 1)]),
                 Role::Air | Role::Transparent => {
@@ -1041,6 +1098,33 @@ mod over {
             assert!([OPAQUE, SEEN_THROUGH].iter().all(|&layer| over_misses(&set, layer, room, sky) == Some(Over::Light([1.0, 0.0], true))));
             assert_eq!(over_misses(&set, 2, room, sky), None);
         }
+    }
+
+    #[test]
+    fn the_cover_is_looked_for_only_in_front_of_what_keeps_the_sky() {
+        let kinds = |tells, guards, raise| {
+            let (parts, len) = resolve_parts(tells, guards, (raise, [160, 90], 1));
+            parts[..len].iter().map(|p| p.0).collect::<Vec<_>>()
+        };
+        let points = [Part::Place, Part::Gather, Part::GatherMore];
+        // Without the guard, as it always was.
+        assert_eq!(kinds(false, false, Part::Raise), [&points[..], &[Part::Raise][..]].concat());
+        assert_eq!(kinds(true, false, Part::RaiseOpen), [&points[..], &[Part::OpenSky, Part::RaiseOpen][..]].concat());
+        // With it: behind what tells the sky, in front of the program that keeps its light, and nowhere else (the other two keep none).
+        assert_eq!(kinds(true, true, Part::RaiseOpen), [&points[..], &[Part::OpenSky, Part::SkyCover, Part::SkyCoverWide, Part::RaiseOpen][..]].concat());
+        assert_eq!(kinds(false, true, Part::RaiseOpen), [&points[..], &[Part::SkyCover, Part::SkyCoverWide, Part::RaiseOpen][..]].concat());
+        for other in [Part::Raise, Part::RaiseShared] {
+            assert_eq!(kinds(false, true, other), [&points[..], &[other][..]].concat());
+        }
+        // One thread a point, and the program is there, with the bit the two others go by.
+        assert!(COVER_GROUPS[0] * 8 >= 160 && COVER_GROUPS[1] * 8 >= 90 && CODE_COVER.iter().all(|code| !code.is_empty()));
+        let text = include_str!("../../shaders/estimate_open.hlsl");
+        // The points' buffer has room for what the two keep: one more place a point, behind those of the shine.
+        assert!(text.contains("#define GUARD_AT (MORE + 1 + 3 * PX * PY + CELLS + 1 + PX * PY)"));
+        assert_eq!(POINT_BYTES, (16 * 160 * 90 + 2 + CELLS + 1 + 2 * 160 * 90) * 16);
+        assert!(text.contains(&format!("#define GUARDS {GUARDS}u")) && text.matches("(count & GUARDS) != 0").count() == 2);
+        assert_eq!(NAMES[Part::SkyCover as usize], "light estimate: sky cover");
+        assert_eq!(NAMES.len(), Part::SkyCoverWide as usize + 1);
     }
 
     #[test]

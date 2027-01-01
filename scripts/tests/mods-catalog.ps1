@@ -8,6 +8,8 @@ $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (-not $Catalog) { $Catalog = Join-Path $repo 'scripts\mods-catalog.json' }
+# The launcher's own reader and its limits (functions and constants only, nothing runs on load).
+. (Join-Path $repo 'scripts\launcher-mods.ps1')
 
 $script:fails = 0
 $script:count = 0
@@ -73,6 +75,7 @@ function Test-Unbalanced([string]$Text) {
     return ($po -ne $pc) -or ($bo -ne $bc) -or (($dq % 2) -ne 0)
 }
 $badImages = @()
+$oneClickLinks = @()
 $badSources = @()
 $badInstall = @()
 $badIni = @()
@@ -198,8 +201,27 @@ for ($i = 0; $i -lt $mods.Count; $i++) {
                 if (-not $u -or $u -cnotmatch '^https://[^\s]+$') {
                     $badSources += "${id}:link-url=$u"
                 }
-                if ($inst.Count -gt 0) {
-                    $badInstall += "${id}:link-has-install"
+                # A link may carry the release that launchers from 4.2.5 on fetch with one click (GitHub, or a forge site of the launcher's list).
+                $one = if ('oneclick' -in @($src.PSObject.Properties | ForEach-Object { $_.Name })) { $src.oneclick } else { $null }
+                if ($null -eq $one) {
+                    if ($inst.Count -gt 0) { $badInstall += "${id}:link-has-install" }
+                } else {
+                    $oneClickLinks += $id
+                    [int64]$sz = 0
+                    # (Above 512 MB only what we approved ourselves; and then the list has to say what the zip unpacks to, for the look at the free room.)
+                    $own = ('approved' -in $props) -and [bool]$m.approved
+                    $szOk = [int64]::TryParse([string]$one.size, [ref]$sz) -and $sz -gt 0 -and $sz -le $(if ($own) { $BrowseModsApprovedDownloadMaxBytes } else { $BrowseModsDownloadMaxBytes })
+                    [int64]$un = 0
+                    $hasUn = 'unpacked' -in @($one.PSObject.Properties | ForEach-Object { $_.Name })
+                    if ($hasUn -and -not ([int64]::TryParse([string]$one.unpacked, [ref]$un) -and $un -gt 0 -and $un -le $(if ($own) { $BrowseModsApprovedZipMaxBytes } else { $BrowseModsZipMaxBytes }))) { $szOk = $false }
+                    if ($sz -gt $BrowseModsDownloadMaxBytes -and -not $hasUn) { $szOk = $false }
+                    $rxOk = $false
+                    if ([string]$one.asset) { try { [void][regex]::new([string]$one.asset); $rxOk = $true } catch { $rxOk = $false } }
+                    $kindOk = ([string]$one.type -ceq 'github') -or ([string]$one.type -ceq 'forge' -and [string]$one.host -cin $BrowseModsForgeHosts)
+                    if (-not $kindOk -or [string]$one.repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or [string]$one.tag -cnotmatch '^[A-Za-z0-9._+-]{1,80}$' -or -not $rxOk -or [string]$one.sha256 -cnotmatch '^[0-9a-f]{64}$' -or -not $szOk) {
+                        $badSources += "${id}:oneclick-fields"
+                    }
+                    if ($inst.Count -lt 1) { $badInstall += "${id}:oneclick-empty-install" }
                 }
             }
             'builtin' {
@@ -209,6 +231,7 @@ for ($i = 0; $i -lt $mods.Count; $i++) {
                 }
             }
             default {
+                # "forge" too: launcher 4.2.4 gives up the whole list for a type it does not know. Such a release stands inside a link ("oneclick").
                 $badSources += "${id}:unknown-type=$($src.type)"
             }
         }
@@ -277,6 +300,17 @@ $reMod = $mods | Where-Object { $_.id -eq 'replay-editor' } | Select-Object -Fir
 $reOk = ($null -ne $reMod -and $reMod.source.type -eq 'builtin' -and $reMod.source.key -eq 'replay-editor' -and $reMod.licence -eq 'GPL-3.0-only' -and
     ($reMod.summary + ' ' + $reMod.description + ' ' + $reMod.notes) -notmatch 'camera-suite|XIAOHU_CAMERA_SUITE')
 Test-That $reOk "replay-editor is builtin GPL-3.0-only Native mod with no camera-suite mention"
+
+# The list as the launchers read it: this one whole, with nothing left out; and 4.2.4 (its reader, word for word) whole too, with every
+# entry that carries a one-click release for newer launchers as a plain link.
+$mine = ConvertFrom-ModsCatalog $rawText
+Test-That ($mine.Ok -and $mine.SkippedUnknown -eq 0 -and ($mine.Catalog.Mods.Count + $mine.SkippedNoText) -eq $mods.Count) "this launcher reads the whole list ($($mine.Error); $(@($mine.Catalog.Mods).Count) of $($mods.Count), $($mine.SkippedUnknown) of an unknown kind)"
+$mineNot = @($oneClickLinks | Where-Object { $want = $_; -not @($mine.Catalog.Mods | Where-Object { $_.Id -ceq $want -and $_.OneClick }).Count })
+Test-That (-not $mineNot.Count) "every link that carries a one-click release is one-click here ($($mineNot -join ', '))"
+$oldReader = Join-Path $PSScriptRoot 'mods-catalog-reader-424.ps1'
+$old = & { param([string]$Json) . $oldReader; ConvertFrom-ModsCatalog $Json } $rawText
+$oldNot = @($oneClickLinks | Where-Object { $want = $_; -not @($old.Catalog.Mods | Where-Object { $_.Id -ceq $want -and $_.Source.Type -ceq 'link' -and -not $_.OneClick }).Count })
+Test-That ($old.Ok -and @($old.Catalog.Mods).Count -eq @($mine.Catalog.Mods).Count -and -not $oldNot.Count) "launcher 4.2.4 reads the whole list, and what is new to it as links ($($old.Error); $(@($old.Catalog.Mods).Count) entries; not links: $($oldNot -join ', '))"
 
 $genPath = Join-Path $repo 'tools\mods\make-catalog.py'
 if ([IO.File]::Exists($genPath)) {

@@ -23,7 +23,6 @@ use crate::d3d::err;
 const TILE: u64 = 64 << 10;
 /// What has memory or has none: a heap. (Small, as pieces scatter: one keeps all of its block. A heap only the card sees takes 0.2 ms.)
 const BLOCK: u64 = 2 << 20;
-const TILES: u32 = (BLOCK / TILE) as u32;
 /// Pieces begin on multiples of this, as structures have to.
 pub(super) const ALIGN: u64 = 256;
 /// Frames after which no list uses what was given back any more.
@@ -43,6 +42,31 @@ fn keeps() -> bool {
         _ => None,
     });
     asked.unwrap_or_else(|| card::radeon().is_some() && !crate::panels::on_wine())
+}
+
+/// `XIAOHU_NATIVE_RAY_BLOCK_KB=512` (or 256, 1024; off by itself): smaller blocks, of which fewer stay half empty between structures that come and go. Each
+/// is a heap, so there are up to eight times as many, made while a world loads, and the card may give them smaller pages of its own: rays may be slower
+/// through them. Not where memory stays ([`keeps`]): what is empty there is not given back anyway.
+fn block() -> u64 {
+    static ASKED: OnceLock<u64> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = std::env::var("XIAOHU_NATIVE_RAY_BLOCK_KB").ok();
+        let bytes = block_of(asked.as_deref(), keeps());
+        if bytes != BLOCK {
+            tracing::info!("PC renderer: memory for ray structures comes by {} KiB and not by {} (XIAOHU_NATIVE_RAY_BLOCK_KB)", bytes >> 10, BLOCK >> 10);
+        } else if asked.is_some() {
+            tracing::info!("PC renderer: memory for ray structures comes by {} KiB as ever: XIAOHU_NATIVE_RAY_BLOCK_KB takes 256, 512 or 1024, and nothing where memory stays", BLOCK >> 10);
+        }
+        bytes
+    })
+}
+
+/// The bytes of a block for what was `asked`: whole tiles, and a part of [`BLOCK`] it divides.
+fn block_of(asked: Option<&str>, keeps: bool) -> u64 {
+    match asked.and_then(|kib| kib.trim().parse::<u64>().ok()) {
+        Some(kib @ (256 | 512 | 1024)) if !keeps => kib << 10,
+        _ => BLOCK,
+    }
 }
 
 /// See the module. Places are counted from its beginning.
@@ -75,6 +99,8 @@ struct Of {
 
 #[derive(Default)]
 struct Books {
+    /// The bytes of a block: [`BLOCK`], or what [`block`] says. (Nought only in books that have no blocks.)
+    block: u64,
     /// The frame that was begun last ([`Field::frame`]).
     now: u64,
     /// Addresses nobody has: where they begin and how many.
@@ -102,9 +128,9 @@ impl Drop for Field {
     }
 }
 
-/// The blocks some bytes lie in.
-fn blocks_of(at: u64, bytes: u64) -> std::ops::Range<usize> {
-    (at / BLOCK) as usize..((at + bytes.max(1) - 1) / BLOCK) as usize + 1
+/// The blocks (of so many bytes each) some bytes lie in.
+fn blocks_of(block: u64, at: u64, bytes: u64) -> std::ops::Range<usize> {
+    (at / block) as usize..((at + bytes.max(1) - 1) / block) as usize + 1
 }
 
 impl Books {
@@ -113,7 +139,7 @@ impl Books {
     fn addresses(&mut self, bytes: u64, behind: bool) -> Option<u64> {
         let within = |at: u64, len: u64| if behind { at + len - bytes } else { at };
         let fits = |(_, len): &(&u64, &u64)| **len >= bytes;
-        let ready = |(at, _): &(&u64, &u64)| self.blocks.get(blocks_of(**at, bytes)).is_some_and(|b| b.iter().all(|b| b.heap.is_some()));
+        let ready = |(at, _): &(&u64, &u64)| self.blocks.get(blocks_of(self.block, **at, bytes)).is_some_and(|b| b.iter().all(|b| b.heap.is_some()));
         // (Some thousands at the most, and few are taken in a frame.)
         let all = || self.free.iter().filter(fits);
         let found = if behind { all().next_back() } else { all().find(ready).or_else(|| all().next()) };
@@ -154,6 +180,12 @@ impl Field {
     /// `span` bytes of addresses, of which the last tile is never dealt out. `structures`: rays are traced through what lies in it. Memory is
     /// put behind it through `mapper`, for which queues that run lists wait.
     pub(super) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>, span: u64, structures: bool) -> Result<Field, String> {
+        Field::by(device, mapper, span, structures, block())
+    }
+
+    /// [`Self::new`] with blocks of `block` bytes.
+    fn by(device: &ID3D12Device, mapper: &Arc<Mapper>, span: u64, structures: bool, block: u64) -> Result<Field, String> {
+        debug_assert!(block != 0 && block.is_multiple_of(TILE) && BLOCK.is_multiple_of(block));
         let desc = buffer_desc(span, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let state = if structures { D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE } else { D3D12_RESOURCE_STATE_COMMON };
         let mut resource: Option<ID3D12Resource> = None;
@@ -164,10 +196,11 @@ impl Field {
             // (For whoever looks at a capture.)
             let _ = resource.SetName(if structures { w!("structures for rays") } else { w!("beside the structures") });
             let books = Books {
+                block,
                 now: 0,
                 free: BTreeMap::from([(0, span - TILE)]),
                 leaving: VecDeque::new(),
-                blocks: (0..span.div_ceil(BLOCK)).map(|_| Block::default()).collect(),
+                blocks: (0..span.div_ceil(block)).map(|_| Block::default()).collect(),
                 empty: VecDeque::new(),
                 gone: VecDeque::new(),
                 taken: 0,
@@ -209,6 +242,7 @@ impl Field {
             let resource = resource.ok_or("no buffer for a placed field")?;
             let _ = resource.SetName(if structures { w!("structures for rays (placed)") } else { w!("beside the structures (placed)") });
             let books = Books {
+                block: BLOCK,
                 now: 0,
                 free: BTreeMap::from([(0, span - TILE)]),
                 leaving: VecDeque::new(),
@@ -273,10 +307,10 @@ impl Field {
         promise::again_in_words(|| self.put_memory(&mut self.lock(), at, bytes), || ())
     }
 
-    /// Memory for a block.
-    fn heap(&self) -> Result<ID3D12Heap, String> {
+    /// Memory for a block of so many bytes.
+    fn heap(&self, block: u64) -> Result<ID3D12Heap, String> {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
             ..Default::default()
@@ -293,12 +327,13 @@ impl Field {
         if self.placed_heap.is_some() {
             return if at.saturating_add(bytes) <= self.span { Ok(()) } else { Err("past the end of a field".into()) };
         }
-        self.put_memory_of(b, at, bytes, || self.heap())
+        let block = b.block;
+        self.put_memory_of(b, at, bytes, || self.heap(block))
     }
 
     /// [`Self::put_memory`], with memory from `heap`.
     fn put_memory_of(&self, b: &mut Books, at: u64, bytes: u64, mut heap: impl FnMut() -> Result<ID3D12Heap, String>) -> Result<(), String> {
-        let blocks = blocks_of(at, bytes);
+        let (block, blocks) = (b.block, blocks_of(b.block, at, bytes));
         if blocks.end > b.blocks.len() {
             return Err("past the end of a field".into());
         }
@@ -309,7 +344,7 @@ impl Field {
             }
             // (No piece lies in those before, so no piece that leaves would ever give them back.)
             let heap = heap().inspect_err(|_| b.in_vain(&made))?;
-            self.map(n, Some(&heap));
+            self.map(block, n, Some(&heap));
             b.blocks[n].heap = Some(heap);
             b.backed += 1;
             made.push(n);
@@ -318,9 +353,10 @@ impl Field {
         Ok(())
     }
 
-    /// Puts a heap behind a block, or nothing: then it reads as noughts, and what is written there is lost.
-    fn map(&self, block: usize, heap: Option<&ID3D12Heap>) {
-        self.mapper.map(&self.resource, heap, &[Row { to: block as u32 * TILES, from: 0, tiles: TILES }]);
+    /// Puts a heap behind the `n`th block of so many bytes, or nothing: then it reads as noughts, and what is written there is lost.
+    fn map(&self, block: u64, n: usize, heap: Option<&ID3D12Heap>) {
+        let tiles = (block / TILE) as u32;
+        self.mapper.map(&self.resource, heap, &[Row { to: n as u32 * tiles, from: 0, tiles }]);
     }
 
     /// Nobody asks for a piece any more; it is dealt out again when no list of this frame's (`now`) can use it.
@@ -341,10 +377,11 @@ impl Field {
     pub(super) fn frame(&self, now: u64) {
         let mut b = self.lock();
         b.now = now;
+        let block = b.block;
         while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
             let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
             if of.memory && self.placed_heap.is_none() {
-                for n in blocks_of(at, bytes) {
+                for n in blocks_of(block, at, bytes) {
                     b.blocks[n].pieces -= 1;
                     if b.blocks[n].pieces == 0 {
                         b.empty.push_back((now, n as u32, Instant::now()));
@@ -370,7 +407,7 @@ impl Field {
                 && !again
                 && let Some(heap) = b.blocks[n as usize].heap.take()
             {
-                self.map(n as usize, None);
+                self.map(block, n as usize, None);
                 b.backed -= 1;
                 freed.push(heap);
             }
@@ -392,13 +429,13 @@ impl Field {
         // (Nobody waits for a lock when everything has stopped.)
         let books = self.books.try_lock().ok()?;
         let n = books.blocks.iter().position(|b| b.heap.as_ref().is_some_and(|heap| super::careful::is_same(heap, object)))?;
-        Some(n as u32 * TILES)
+        Some(n as u32 * (books.block / TILE) as u32)
     }
 
     /// Bytes dealt out, and bytes of memory.
     pub(super) fn bytes(&self) -> (u64, u64) {
         let b = self.lock();
-        (b.taken, if self.placed_heap.is_some() { self.span } else { b.backed * BLOCK })
+        (b.taken, if self.placed_heap.is_some() { self.span } else { b.backed * b.block })
     }
 
     /// The buffer itself, for copies.
@@ -416,6 +453,34 @@ impl Field {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn blocks_are_smaller_only_where_that_is_asked_for_and_memory_goes_back() {
+        let asked = [None, Some("512"), Some(" 256 "), Some("1024"), Some("300"), Some("0"), Some("2048"), Some("64"), Some("much")];
+        assert_eq!(asked.map(|asked| block_of(asked, false) >> 10), [2048, 512, 256, 1024, 2048, 2048, 2048, 2048, 2048]);
+        assert_eq!([Some("256"), Some("512"), Some("1024")].map(|asked| block_of(asked, true)), [BLOCK; 3], "where memory stays nothing is won");
+        // Every size there is is whole tiles and divides the block of ever: a heap can lie behind it, and a field of whole blocks stays one.
+        assert!([256u64, 512, 1024].iter().all(|kib| (kib << 10).is_multiple_of(TILE) && BLOCK.is_multiple_of(kib << 10)));
+        let small = 512 << 10;
+        assert_eq!([blocks_of(BLOCK, small - 256, 512), blocks_of(small, small - 256, 512), blocks_of(small, 0, 0), blocks_of(small, small, small)], [0..1, 0..2, 0..1, 1..2]);
+        let Some(gpu) = Gpu::get() else { return };
+        let f = Field::by(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false, small).expect("a field");
+        // One piece over five blocks and one behind it. The first goes, and all of its blocks but the one they share.
+        let (a, b) = (f.take(4 * small + 256).unwrap(), f.take(4096).unwrap());
+        assert_eq!((a, b, f.bytes().1), (0, 4 * small + 256, 5 * small));
+        gpu.write_buffer(f.resource(), b, &[7; 16]);
+        f.leave(a, 4 * small + 256, 10);
+        f.frame(10 + FRAMES);
+        f.frame(10 + FRAMES + KEPT);
+        assert_eq!(f.bytes(), (4096, if f.keeps { 5 * small } else { small }));
+        assert_eq!(gpu.read_buffer(f.resource(), b, 16), [7; 16]);
+        // What comes next lies in front again, with memory of its own behind it.
+        let c = f.take(small + 8).unwrap();
+        gpu.write_buffer(f.resource(), c + small, &[9; 8]);
+        assert_eq!((c, gpu.read_buffer(f.resource(), c + small, 8)), (0, vec![9; 8]));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+    }
 
     #[test]
     fn pieces_have_memory_and_are_dealt_out_again_later() {
@@ -543,7 +608,7 @@ mod tests {
             let mut left = 2;
             f.put_memory_of(&mut f.lock(), 0, 4 * BLOCK, || {
                 left -= 1;
-                if left < 0 { Err("0x8007000E".into()) } else { f.heap() }
+                if left < 0 { Err("0x8007000E".into()) } else { f.heap(BLOCK) }
             })
         };
         assert!(short(&f).is_err());

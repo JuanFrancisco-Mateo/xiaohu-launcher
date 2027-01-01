@@ -30,7 +30,7 @@ param(
     [string]$Preview = '',
     # With -Preview: the window's size in pixels at 100 % (960x520 is a 1920x1080 screen at 200 %).
     [string]$PreviewSize = '1200x800',
-    [ValidateSet('Play', 'System', 'Saves', 'Mods', 'Trophies', 'Controller', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
+    [ValidateSet('Play', 'System', 'Saves', 'Mods', 'Trophies', 'Controller', 'Settings', 'Report', 'Support', 'Help')][string]$PreviewPage = 'Play',
     [ValidateSet('', 'medium', 'high')][string]$PreviewRenderScale = '',
     [ValidateSet('', 'on', 'off')][string]$PreviewFlipCover = '',
     # Off-screen snapshot mode: renders all tabs and Settings pages to PNGs in this folder without showing a window
@@ -107,6 +107,8 @@ $DefaultSettingsHeader = "# Saved by $($script:XiaohuBrand) F1 settings menu; ap
 $UpdateLatestApiUrl = 'https://api.github.com/repos/larpxiaohu/xiaohu-launcher/releases/latest'
 $UpdateReleasesPageUrl = 'https://github.com/larpxiaohu/xiaohu-launcher/releases'
 $UpdateLatestPageUrl = 'https://github.com/larpxiaohu/xiaohu-launcher/releases/latest'
+# The page Support opens this one address, in the browser, on a click alone.
+$SupportPageUrl = 'https://buymeacoffee.com/larpxiaohu'
 $UpdateUserAgent = 'Xiaohu-Launcher'
 # Where updates are asked for, in this order; one line is one home. Kind 'github', or 'forgejo' for Forgejo and Gitea. Https only.
 # With GitHub alone nothing is asked but what was always asked. Every further line is asked once a day at the most, and a newer
@@ -2535,14 +2537,15 @@ function Test-XessFgFilesAt([string]$Root) {
 }
 
 # Plain-words hint when XeSS is selected as frame generator in Native and its files are missing or the card lacks SM 6.4.
-function Get-XessFgFileHint([string]$FrameGenById, [string]$Root, [string]$GpuName = '') {
+function Get-XessFgFileHint([string]$FrameGenById, [string]$Root, [string]$GpuName = '', [string]$Language = '') {
     if ($FrameGenById -ine 'xess') { return '' }
     if ($GpuName -and (Get-Command Test-ShaderModel64Card -ErrorAction SilentlyContinue) -and -not (Test-ShaderModel64Card $GpuName)) {
         return 'Intel XeSS frame generation requires a graphics card with Shader Model 6.4 or newer, so another frame generator takes its place.'
     }
     if (-not $Root) { return '' }
     if (Test-XessFgFilesAt $Root) { return '' }
-    return 'Intel''s XeSS frame generation files (libxess_fg.dll and libxell.dll) are missing from the xess folder, so another frame generator takes its place. Run Get-Intel-XeSS.cmd in the Xiaohu folder to fetch them from Intel.'
+    # (PLAY asks, and fetches them on a yes: launcher-native.ps1, Invoke-NativeXessFetch.)
+    return (Get-NativeText 'xess_hint' @($NativeXessMB) $Language)
 }
 
 # A hint only (no setting changes): on a card with under 10 GB of its own memory, ray tracing on takes card memory
@@ -2589,11 +2592,14 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     ))
     $isAmdGpu = [bool]($GpuName -and (Get-Command Test-AmdCard -ErrorAction SilentlyContinue) -and (Test-AmdCard $GpuName))
     $notNvidia = $isIntelGpu -or $isAmdGpu
-    # Native offers XeSS as a frame generator only where libxess_fg.dll + libxell.dll exist and the card has Shader Model 6.4.
+    # Native offers XeSS as a frame generator where the card has Shader Model 6.4 and libxess_fg.dll + libxell.dll exist, and without the
+    # files on the cards it is meant for (Get-NativeXessKind: RTX 20 and 30, GTX 16, a Radeon before the RX 9000, Intel): there PLAY asks
+    # and fetches them from Intel.
     $isNativeEngine = $Engine -ieq 'native'
     $xessSm64 = [bool]($GpuName -and (Get-Command Test-ShaderModel64Card -ErrorAction SilentlyContinue) -and (Test-ShaderModel64Card $GpuName))
     $xessFgFiles = [bool]($XessRoot -and (Test-XessFgFilesAt $XessRoot))
-    $xessFgOffered = $isNativeEngine -and $xessSm64 -and $xessFgFiles
+    $xessFgKind = if ($xessSm64 -and (Get-Command Get-NativeXessKind -ErrorAction SilentlyContinue)) { [string](Get-NativeXessKind $GpuName) } else { '' }
+    $xessFgOffered = $isNativeEngine -and $xessSm64 -and ($xessFgFiles -or [bool]$xessFgKind)
     # On Intel's cards FSR makes 2x at most; a saved 3x or more starts as that only with this switch (MVFG makes it).
     $keepSavedX = (Get-Command Test-FgSavedX -ErrorAction SilentlyContinue) -and (Test-FgSavedX $keyMap $null)
     $intelKeepsMore = $isIntelGpu -and $keepSavedX
@@ -2645,7 +2651,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                     label_key             = $null
                     label_detail_key      = $null
                     label_detail_fallback = $null
-                    label_fallback        = 'XeSS'
+                    label_fallback        = 'Intel XeSS (2x)'
                     aliases               = @('xess', '5')
                     writes                = @([pscustomobject]@{ key = 'VICTORY_MENU_FG_TYPE'; value = 'xess' })
                 }
@@ -2795,9 +2801,12 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     }
     if ($isNativeEngine -and $itemsById.ContainsKey('frame_generator')) {
         $fgGenItem = $itemsById['frame_generator']
-        $fgGenHint = Get-XessFgFileHint ([string]$fgGenItem.CurrentId) $XessRoot $GpuName
+        $fgGenHint = Get-XessFgFileHint ([string]$fgGenItem.CurrentId) $XessRoot $GpuName ([string]$LocaleInfo.Tag)
         if ($fgGenHint) {
             $fgGenItem.Hint = $fgGenHint
+        } elseif ($xessFgKind) {
+            # What it is and whose, in one sentence, on the cards it is offered to.
+            $fgGenItem.About = "$($fgGenItem.About) $(Get-NativeText 'xess_what' @() ([string]$LocaleInfo.Tag))"
         } elseif ($xessSm64 -and $XessRoot -and -not $xessFgFiles) {
             # Plain-words note in the row description without altering default selection or showing an error banner.
             $fgGenItem.About = "$($fgGenItem.About) Intel XeSS is offered here once libxess_fg.dll and libxell.dll are in the xess folder (run Get-Intel-XeSS.cmd to fetch them from Intel)."
@@ -7310,8 +7319,9 @@ function Invoke-SelfTestHeadless {
         $savedXessEnv = @{ N = $env:XIAOHU_NATIVE_XESS_PATH; X = $env:XIAOHU_XESS_PATH; V = $env:VICTORY_XESS_PATH }
         try {
             $env:XIAOHU_NATIVE_XESS_PATH = $null; $env:XIAOHU_XESS_PATH = $null; $env:VICTORY_XESS_PATH = $null
-            & $check (((Get-XessFgFileHint 'xess' (Join-Path $xhDir 'none') 'NVIDIA GeForce RTX 4070') -match 'libxess_fg\.dll' -and (Get-XessFgFileHint 'xess' (Join-Path $xhDir 'none') 'NVIDIA GeForce RTX 4070') -match 'Get-Intel-XeSS\.cmd') -and
-                ((Get-XessFgFileHint 'xess' (Join-Path $xhDir 'full') 'NVIDIA GeForce RTX 4070') -match 'libxess_fg\.dll') -and
+            & $check (((Get-XessFgFileHint 'xess' (Join-Path $xhDir 'none') 'NVIDIA GeForce RTX 4070' 'en') -match 'PLAY asks once' -and (Get-XessFgFileHint 'xess' (Join-Path $xhDir 'none') 'NVIDIA GeForce RTX 4070' 'en') -match 'from Intel \(about 77 MB\)') -and
+                ((Get-XessFgFileHint 'xess' (Join-Path $xhDir 'full') 'NVIDIA GeForce RTX 4070' 'en') -match 'PLAY asks once') -and
+                ((Get-XessFgFileHint 'xess' (Join-Path $xhDir 'none') 'NVIDIA GeForce RTX 3060' 'de') -match 'PLAY fragt einmal') -and
                 (-not (Get-XessFgFileHint 'xess' (Join-Path $xhDir 'fg') 'NVIDIA GeForce RTX 4070')) -and
                 ((Get-XessFgFileHint 'xess' (Join-Path $xhDir 'fg') 'NVIDIA GeForce GTX 1080') -match 'Shader Model 6\.4') -and
                 (-not (Get-XessFgFileHint 'dlss' (Join-Path $xhDir 'none') 'NVIDIA GeForce RTX 4070'))) 'Get-XessFgFileHint checks libxess_fg.dll + libxell.dll and Shader Model 6.4 in plain words'
@@ -7327,6 +7337,20 @@ function Invoke-SelfTestHeadless {
                 (-not (@($natRtxNo.Choices | ForEach-Object { $_.Id }) -contains 'xess') -and $natRtxNo.About -match 'Get-Intel-XeSS\.cmd') -and
                 (-not (@($natOldOk.Choices | ForEach-Object { $_.Id }) -contains 'xess')) -and
                 (-not (@($clsRtxOk.Choices | ForEach-Object { $_.Id }) -contains 'xess'))) 'Native launcher offers XeSS generator only with SM 6.4+ and files, never by default on NVIDIA/AMD, and leaves Classic unchanged'
+            # Without the files it is in the list where it is meant for: PLAY asks and fetches them. Nowhere is it chosen by itself.
+            $xessRow = { param([string]$Card, [string]$Engine = 'native') (New-F1SettingsModel $schema $emptyEntries $locEn @{} $Card -XessRoot (Join-Path $xhDir 'none') -Engine $Engine).ItemsById['frame_generator'] }
+            $xessSaid = @(foreach ($card in 'NVIDIA GeForce RTX 3060', 'NVIDIA GeForce RTX 2070 SUPER', 'NVIDIA GeForce GTX 1660 Ti', 'AMD Radeon RX 7800 XT', 'AMD Radeon RX 6700 XT', 'Intel(R) Arc(TM) B580 Graphics',
+                    'NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 5080', 'AMD Radeon RX 9070 XT', 'NVIDIA GeForce GTX 1080') {
+                    $row = & $xessRow $card
+                    "$([int](@($row.Choices | ForEach-Object { $_.Id }) -contains 'xess'))$([int]($row.CurrentId -eq 'default'))$([int]("$($row.About)" -match 'made by Intel and fetched from Intel'))" }) -join ' '
+            $xessLabel = "$(@((& $xessRow 'NVIDIA GeForce RTX 3060').Choices | Where-Object { $_.Id -eq 'xess' })[0].Label)"
+            & $check ($xessSaid -ceq '111 111 111 111 111 111 010 010 010 010' -and $xessLabel -ceq 'Intel XeSS (2x)' -and
+                -not (@((& $xessRow 'NVIDIA GeForce RTX 3060' 'classic').Choices | ForEach-Object { $_.Id }) -contains 'xess')) "without its files Intel XeSS (2x) is offered on RTX 20/30, GTX 16, Radeon before the RX 9000 and Intel, with the sentence that says whose it is; not on RTX 40/50 and RX 9000, never by itself ($xessSaid; $xessLabel)"
+            # The question PLAY asks before anything is fetched: what it is, whose, how much. (The words alone: the box that shows them, Confirm-NativeXessFetch,
+            # is the window's, and there is none yet here.)
+            $xessOffer = Get-NativeXessOffer 'NVIDIA GeForce RTX 3060' $false $true 'en'; $xessQuestion = "$($xessOffer.What)`n`n$($xessOffer.Ask)"
+            & $check ($xessOffer.State -ceq 'fetch' -and $xessQuestion -match '\(2x\)' -and $xessQuestion -match 'made by Intel' -and $xessQuestion -match 'about 77 MB, once' -and
+                (Get-NativeXessOffer 'NVIDIA GeForce RTX 3060' $true $true 'en').Ask -ceq '') "PLAY's question about Intel's files says what it is, whose, and how much; with the files here there is none"
         } finally {
             $env:XIAOHU_NATIVE_XESS_PATH = $savedXessEnv.N
             $env:XIAOHU_XESS_PATH = $savedXessEnv.X
@@ -11209,6 +11233,7 @@ $Xaml = @'
                       <Trigger Property="Tag" Value="&#xE7FC;"><Setter Property="Data" Value="M5.2 4 H12.8 C15.3 4 16 6.8 16.7 12.1 C17 14.3 15.4 15.2 13.9 13.7 L11.8 11.5 H6.2 L4.1 13.7 C2.6 15.2 1 14.3 1.3 12.1 C2 6.8 2.7 4 5.2 4 Z M4.1 7.9 H7.1 M5.6 6.4 V9.4 M11.4 8.6 h0.1 M13.6 6.8 h0.1"/></Trigger>
                       <Trigger Property="Tag" Value="&#xE713;"><Setter Property="Data" Value="M1.8 4 H4.2 M7.6 4 H16.2 M1.8 9 H10.4 M13.8 9 H16.2 M1.8 14 H5.4 M8.8 14 H16.2 M4.2 4 A1.7 1.7 0 1 0 7.6 4 A1.7 1.7 0 1 0 4.2 4 M10.4 9 A1.7 1.7 0 1 0 13.8 9 A1.7 1.7 0 1 0 10.4 9 M5.4 14 A1.7 1.7 0 1 0 8.8 14 A1.7 1.7 0 1 0 5.4 14"/></Trigger>
                       <Trigger Property="Tag" Value="&#xE8A5;"><Setter Property="Data" Value="M4 1.5 H10.8 L15 5.7 V15 Q15 16.5 13.5 16.5 H4.5 Q3 16.5 3 15 V3 Q3 1.5 4 1.5 Z M10.5 1.7 V6 H14.8 M6.2 12.8 V11.6 M9 12.8 V8.7 M11.8 12.8 V10.4"/></Trigger>
+                      <Trigger Property="Tag" Value="&#xEB51;"><Setter Property="Data" Value="M9 15.8 C4.4 12.6 1.8 9.8 1.8 6.7 A3.7 3.7 0 0 1 9 5.1 A3.7 3.7 0 0 1 16.2 6.7 C16.2 9.8 13.6 12.6 9 15.8 Z"/></Trigger>
                       <Trigger Property="Tag" Value="&#xE897;"><Setter Property="Data" Value="M1.6 9 A7.4 7.4 0 1 0 16.4 9 A7.4 7.4 0 1 0 1.6 9 Z M6.8 6.8 C7 4 11.6 4.2 11.4 7 C11.3 8.6 9 8.6 9 10.4 M9 13 v0.1"/></Trigger>
                     </Style.Triggers>
                   </Style>
@@ -11975,8 +12000,8 @@ $Xaml = @'
               </Style>
             </Border.Resources>
             <Grid>
-              <Grid.RowDefinitions><RowDefinition Height="9*"/><RowDefinition Height="1.2*"/><RowDefinition Height="Auto"/><RowDefinition Height="5*"/></Grid.RowDefinitions>
-              <UniformGrid Columns="1" UseLayoutRounding="False" MaxHeight="423" VerticalAlignment="Stretch">
+              <Grid.RowDefinitions><RowDefinition Height="10*"/><RowDefinition Height="1.2*"/><RowDefinition Height="Auto"/><RowDefinition Height="5*"/></Grid.RowDefinitions>
+              <UniformGrid Columns="1" UseLayoutRounding="False" MaxHeight="470" VerticalAlignment="Stretch">
                 <RadioButton x:Name="NavPlay" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+1" Tag="&#xE768;" Content="_Play" IsChecked="True">
                   <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Play" FontWeight="SemiBold"/><TextBlock Text="Ctrl+1" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
                 </RadioButton>
@@ -12005,6 +12030,9 @@ $Xaml = @'
                 </RadioButton>
                 <RadioButton x:Name="NavReport" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+6" Tag="&#xE8A5;" Content="_Report">
                   <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Report" FontWeight="SemiBold"/><TextBlock Text="Ctrl+6" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
+                </RadioButton>
+                <RadioButton x:Name="NavSupport" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+0" Tag="&#xEB51;" Content="S_upport">
+                  <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Support" FontWeight="SemiBold"/><TextBlock Text="Ctrl+0" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
                 </RadioButton>
                 <RadioButton x:Name="NavHelp" Style="{StaticResource Nav}" AutomationProperties.AcceleratorKey="Ctrl+7" Tag="&#xE897;" Content="_Help">
                   <RadioButton.ToolTip><ToolTip><StackPanel><TextBlock Text="Help" FontWeight="SemiBold"/><TextBlock Text="Ctrl+7" Foreground="#C5C6CC" Margin="0,3,0,0"/></StackPanel></ToolTip></RadioButton.ToolTip>
@@ -12876,6 +12904,7 @@ $Xaml = @'
                     <StackPanel>
                       <TextBlock x:Name="ModsBrowseStatusText" Style="{StaticResource Muted}" FontSize="13.5" Foreground="#CFD1D8" TextWrapping="Wrap" Text=""/>
                       <ProgressBar x:Name="ModsBrowseProgress" Height="6" Margin="0,8,0,0" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed"/>
+                      <Button x:Name="ModsBrowseCancelBtn" Style="{StaticResource Btn}" Content="" HorizontalAlignment="Left" Padding="14,6,14,6" Margin="0,10,0,0" Visibility="Collapsed"/>
                     </StackPanel>
                   </Border>
                   <StackPanel x:Name="ModsBrowseListView">
@@ -13293,6 +13322,24 @@ $Xaml = @'
                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="19,17" AutomationProperties.Name="Report text" BorderBrush="#25FFFFFF" BorderThickness="1"/>
           </Grid>
 
+          <!-- SUPPORT: a thank-you and the owner's page. It opens on a click alone; nothing in Xiaohu depends on it. -->
+          <ScrollViewer x:Name="PageSupport" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
+            <StackPanel>
+              <TextBlock TextWrapping="Wrap" Margin="-1,0,0,0" Text="Support Xiaohu" Style="{StaticResource H1}" FontSize="46" FontFamily="Segoe UI Variable Display, Segoe UI" FontStyle="Normal" FontWeight="Bold" Foreground="#FAFAFA"/>
+              <TextBlock LineHeight="21" FontSize="14" Style="{StaticResource Muted}" Text="Xiaohu is free, and it stays free." Foreground="#BCBCBE" Margin="0,4,0,26" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI" MaxWidth="940" HorizontalAlignment="Left"/>
+              <Border Style="{StaticResource Card}" Margin="0" Padding="24,22" HorizontalAlignment="Left" MaxWidth="760">
+                <StackPanel>
+                  <TextBlock Text="I work on Xiaohu every day: new versions, fixes, and answers to your messages. If you like it and want to help, you can buy me a coffee." Foreground="#FAFAFA" FontSize="16" LineHeight="25" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                  <TextBlock Text="It is never needed. Nothing is locked, and everybody gets every update." Style="{StaticResource Muted}" Foreground="#BCBCBE" FontSize="14" LineHeight="21" Margin="0,10,0,0" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI"/>
+                  <Button x:Name="SupportCoffeeBtn" Style="{StaticResource AccentBtn}" Content="Buy me a coffee" HorizontalAlignment="Left" Margin="0,22,0,0" Padding="26,13" FontSize="16"/>
+                  <TextBlock Text="buymeacoffee.com/larpxiaohu" Style="{StaticResource Muted}" Foreground="#A6AAB6" FontSize="13" Margin="0,10,0,0" TextWrapping="Wrap"/>
+                  <TextBlock Text="Opens in your browser. Xiaohu does not see who gives or how much." Style="{StaticResource Muted}" Foreground="#A6AAB6" FontSize="13" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+              </Border>
+              <TextBlock Text="You can also help without money: send a report when something breaks, and tell your friends. Thank you!" Foreground="#BCBCBE" FontSize="14" LineHeight="21" Margin="0,22,0,0" TextWrapping="Wrap" FontFamily="Segoe UI Variable Text, Segoe UI" MaxWidth="760" HorizontalAlignment="Left"/>
+            </StackPanel>
+          </ScrollViewer>
+
           <!-- HELP -->
           <ScrollViewer x:Name="PageHelp" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="19,20,19,25" Focusable="False" Margin="-50,0">
             <StackPanel>
@@ -13696,7 +13743,7 @@ function Show-NextTip {
 # ---- Pages and layout -------------------------------------------------------------------------------------------
 
 function Show-Page([string]$Name) {
-    foreach ($p in 'PagePlay', 'PageSystem', 'PageSaves', 'PageMods', 'PageTrophies', 'PageController', 'PageSettings', 'PageReport', 'PageHelp') {
+    foreach ($p in 'PagePlay', 'PageSystem', 'PageSaves', 'PageMods', 'PageTrophies', 'PageController', 'PageSettings', 'PageReport', 'PageSupport', 'PageHelp') {
         if ($ui[$p]) { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
     }
     if ($Name -eq 'Play') { if (Get-WindowGameIni) { Update-GameIniRows }; Update-ModeConflictUi; try { Show-SixtyCard } catch { }; try { Show-PlayTexturesAhead } catch { } }
@@ -14475,7 +14522,7 @@ $script:BrowseOpenAt = $null
 $script:BrowseSyncProgress = [hashtable]::Synchronized(@{ Pct = 0; Text = '' })
 $script:BrowseProgressTimer = $null
 $script:BrowseSearchTimer = $null
-$script:BrowseTestOverrides = $null        # tests only: @{ ApiBaseUrl; WebBaseUrl; TestHosts; CatalogUrl; FfmpegRunner }
+$script:BrowseTestOverrides = $null        # tests only: @{ ApiBaseUrl; WebBaseUrl; ForgeBaseUrl; TestHosts; CatalogUrl; FfmpegRunner }
 $script:BrowseReplayFfmpegTried = $false
 
 function Get-InstalledEntryFavKey($Entry) {
@@ -15058,7 +15105,7 @@ function Show-BrowseModDetail($Mod) {
     $ui.ModsBrowseDetailActions.Children.Clear()
     [void]$ui.ModsBrowseDetailActions.Children.Add((New-BrowseStarButton ([string]$Mod.Id) $lang))
     [void]$ui.ModsBrowseDetailActions.Children.Add((New-BrowseActionButtons $Mod $status $lang $now.State))
-    $pageUrl = if ($Mod.Homepage) { [string]$Mod.Homepage } elseif ($Mod.Source.Type -eq 'link') { [string]$Mod.Source.Url } else { '' }
+    $pageUrl = if ($Mod.Homepage) { [string]$Mod.Homepage } elseif ($Mod.Source.Url) { [string]$Mod.Source.Url } else { '' }
     if ($pageUrl) {
         $linkBtn = New-Object Windows.Controls.Button
         $linkBtn.Style = $ui.RootBorder.FindResource('Btn')
@@ -15154,15 +15201,17 @@ function Start-BrowseCatalogRefresh([switch]$Manual) {
     $shippedUpdated = if ($script:BrowseCatalog -and $script:BrowseCatalog.Updated) { [string]$script:BrowseCatalog.Updated } else { '' }
     $url = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.CatalogUrl) { [string]$script:BrowseTestOverrides.CatalogUrl } else { $BrowseModsCatalogUrl }
     $testHosts = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.TestHosts) { @($script:BrowseTestOverrides.TestHosts) } else { @() }
-    $fnList = @('Test-PrivateOrLoopbackHost', 'Test-SafeHttpsUrl', 'Test-CatalogRelPath', 'Test-BrowseInstallTo', 'Resolve-ModWorksKind', 'ConvertFrom-ModsCatalog', 'Invoke-BrowseHttpFetch', 'Invoke-RefreshModsCatalog')
+    $fnList = @('Test-PrivateOrLoopbackHost', 'Test-SafeHttpsUrl', 'Test-CatalogRelPath', 'Test-BrowseInstallTo', 'Resolve-ModWorksKind', 'ConvertFrom-ModsCatalogRelease', 'ConvertFrom-ModsCatalog', 'Invoke-BrowseHttpFetch', 'Invoke-RefreshModsCatalog')
     $vars = @{
         BrowseModsCatalogUrl      = $BrowseModsCatalogUrl
         BrowseModsApprovedOriginPrefix = $BrowseModsApprovedOriginPrefix
         BrowseModsCatalogMaxBytes = $BrowseModsCatalogMaxBytes
         BrowseModsDownloadMaxBytes = $BrowseModsDownloadMaxBytes
+        BrowseModsApprovedDownloadMaxBytes = $BrowseModsApprovedDownloadMaxBytes
         BrowseModsMaxEntries      = $BrowseModsMaxEntries
         BrowseModsUserAgent       = $BrowseModsUserAgent
         BrowseModsCatalogHosts    = $BrowseModsCatalogHosts
+        BrowseModsForgeHosts      = $BrowseModsForgeHosts
         BrowseModsCategories      = $BrowseModsCategories
         BrowseModsAllowedTo       = $BrowseModsAllowedTo
     }
@@ -15199,6 +15248,7 @@ function Update-BrowseModsUi([switch]$SyncLoad) {
     $ui.ModsBrowseHideUnsureChk.Content = Get-BrowseModsText 'filter_hide_uns' @() $lang
     if ($ui.ModsBrowseFavsChk) { $ui.ModsBrowseFavsChk.Content = Get-BrowseModsText 'filter_favs' @() $lang }
     $ui.ModsBrowseRefreshBtn.Content = Get-BrowseModsText 'refresh_list' @() $lang
+    if ($ui.ModsBrowseCancelBtn) { $ui.ModsBrowseCancelBtn.Content = Get-BrowseModsText 'btn_cancel' @() $lang }
 
     $script:BrowseSyncing = $true
     try {
@@ -15226,11 +15276,13 @@ function Update-BrowseModsUi([switch]$SyncLoad) {
         } else {
             $ui.ModsBrowseEmptyText.Text = Get-BrowseModsText 'loading_list' @() $lang
             $ui.ModsBrowseEmptyText.Visibility = 'Visible'
-            $fnList = @('Test-PrivateOrLoopbackHost', 'Test-SafeHttpsUrl', 'Test-CatalogRelPath', 'Test-BrowseInstallTo', 'Resolve-ModWorksKind', 'ConvertFrom-ModsCatalog', 'Read-ModsCatalogFile', 'Get-EffectiveModsCatalog')
+            $fnList = @('Test-PrivateOrLoopbackHost', 'Test-SafeHttpsUrl', 'Test-CatalogRelPath', 'Test-BrowseInstallTo', 'Resolve-ModWorksKind', 'ConvertFrom-ModsCatalogRelease', 'ConvertFrom-ModsCatalog', 'Read-ModsCatalogFile', 'Get-EffectiveModsCatalog')
             $vars = @{
                 BrowseModsCatalogMaxBytes  = $BrowseModsCatalogMaxBytes
                 BrowseModsDownloadMaxBytes = $BrowseModsDownloadMaxBytes
+                BrowseModsApprovedDownloadMaxBytes = $BrowseModsApprovedDownloadMaxBytes
                 BrowseModsMaxEntries       = $BrowseModsMaxEntries
+                BrowseModsForgeHosts       = $BrowseModsForgeHosts
                 BrowseModsCategories       = $BrowseModsCategories
                 BrowseModsAllowedTo        = $BrowseModsAllowedTo
             }
@@ -15302,6 +15354,22 @@ function Offer-EnableModSwitches($Mod, [bool]$InstalledVise) {
     }
 }
 
+# The line under the bar while a mod is installed, in the player's language: the job in the background says how far it is in English words
+# (it has no translations) and in numbers (Stage, and Num with the mod's name and the megabytes); the words are made here from the numbers.
+function Get-BrowseProgressText($Progress, [string]$Lang) {
+    $num = $Progress['Num']
+    if ($num -and $num.Name) {
+        switch ("$($Progress['Stage'])") {
+            'resolve'  { return (Get-BrowseModsText 'downloading' @($num.Name) $Lang) }
+            'download' { return (Get-BrowseModsText 'downloading_mb' @($num.Name, $num.GotMb, $num.OfMb) $Lang) }
+            'verify'   { return (Get-BrowseModsText 'verifying' @() $Lang) }
+            'unpack'   { return (Get-BrowseModsText 'unpacking' @($num.Name) $Lang) }
+            'place'    { return (Get-BrowseModsText 'unpacking' @($num.Name) $Lang) }
+        }
+    }
+    return [string]$Progress['Text']
+}
+
 # What follows an install. (A function, and what it needs in $script:BrowseInstalling: a block made by GetNewClosure() has a $script: of its own,
 # and one called from there does not see the variables of Start-BrowseModInstall.)
 function Complete-BrowseModInstall([bool]$AllOk, $LastRes, [string]$ErrText) {
@@ -15309,7 +15377,10 @@ function Complete-BrowseModInstall([bool]$AllOk, $LastRes, [string]$ErrText) {
     $script:BrowseInstalling = $null
     $script:BrowseBusy = $false
     if ($script:BrowseProgressTimer) { $script:BrowseProgressTimer.Stop() }
-    if (-not $AllOk) {
+    if ($ui.ModsBrowseCancelBtn) { $ui.ModsBrowseCancelBtn.Visibility = 'Collapsed' }
+    if (-not $AllOk -and -not $ErrText -and $LastRes -and $LastRes.Cancelled) {
+        Set-BrowseStatus (Get-BrowseModsText 'cancelled' @() $job.Lang) 'warn'
+    } elseif (-not $AllOk) {
         $why = if ($ErrText) { $ErrText } elseif ($LastRes -and $LastRes.Error) { [string]$LastRes.Error } else { 'Unknown error.' }
         Set-BrowseStatus (Get-BrowseModsText 'install_failed' @($why) $job.Lang) 'bad'
     } else {
@@ -15376,10 +15447,12 @@ function Start-BrowseModInstall($Mod, [switch]$IsUpdate) {
     $paths = Get-BrowseCachePaths
     $apiBase = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.ApiBaseUrl) { [string]$script:BrowseTestOverrides.ApiBaseUrl } else { 'https://api.github.com' }
     $webBase = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.WebBaseUrl) { [string]$script:BrowseTestOverrides.WebBaseUrl } else { 'https://github.com' }
+    $forgeBase = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.ForgeBaseUrl) { [string]$script:BrowseTestOverrides.ForgeBaseUrl } else { '' }
     $testHosts = if ($script:BrowseTestOverrides -and $script:BrowseTestOverrides.TestHosts) { @($script:BrowseTestOverrides.TestHosts) } else { @() }
 
     $script:BrowseInstalling = @{ Mod = $Mod; Lang = $lang; IsUpdate = [bool]$IsUpdate; WithVise = $willInstallVise }
     $script:BrowseBusy = $true
+    $script:BrowseSyncProgress['Cancel'] = $false; $script:BrowseSyncProgress['Stage'] = 'resolve'; $script:BrowseSyncProgress['Num'] = $null
     Set-BrowseStatus (Get-BrowseModsText 'downloading' @($Mod.Name) $lang) 'muted' 5
 
     # In headless test mode (no visible window), run synchronously so tests finish deterministically.
@@ -15387,7 +15460,7 @@ function Start-BrowseModInstall($Mod, [switch]$IsUpdate) {
         $allOk = $true; $lastRes = $null; $errText = ''
         foreach ($item in $queue) {
             if (Test-ModsGameRunning (Get-NativeModsNow).Place) { $allOk = $false; $errText = Get-BrowseModsText 'game_running' @() $lang; break }
-            $lastRes = Install-BrowseMod -Mod $item -State (Get-NativeModsNow).State -StagingBaseDir $paths.StagingDir -ApiBaseUrl $apiBase -WebBaseUrl $webBase -TestHosts $testHosts
+            $lastRes = Install-BrowseMod -Mod $item -State (Get-NativeModsNow).State -StagingBaseDir $paths.StagingDir -ApiBaseUrl $apiBase -WebBaseUrl $webBase -TestHosts $testHosts -ForgeBaseUrl $forgeBase -ShouldStop { [bool]$script:BrowseSyncProgress['Cancel'] }
             if (-not $lastRes.Ok) { $allOk = $false; break }
         }
         Complete-BrowseModInstall $allOk $lastRes $errText
@@ -15401,15 +15474,23 @@ function Start-BrowseModInstall($Mod, [switch]$IsUpdate) {
         $script:BrowseProgressTimer.Interval = [TimeSpan]::FromMilliseconds(150)
         $script:BrowseProgressTimer.Add_Tick({
                 if ($script:BrowseBusy) {
-                    Set-BrowseStatus ([string]$script:BrowseSyncProgress['Text']) 'muted' ([int]$script:BrowseSyncProgress['Pct'])
+                    Set-BrowseStatus (Get-BrowseProgressText $script:BrowseSyncProgress "$(if ($script:BrowseInstalling) { $script:BrowseInstalling.Lang })") 'muted' ([int]$script:BrowseSyncProgress['Pct'])
+                    # (Cancel works until the mod's files are moved into its folders.)
+                    if ($ui.ModsBrowseCancelBtn) { $ui.ModsBrowseCancelBtn.IsEnabled = (-not $script:BrowseSyncProgress['Cancel']) -and ("$($script:BrowseSyncProgress['Stage'])" -in 'resolve', 'download', 'verify', 'unpack') }
                 }
             })
     }
     $script:BrowseProgressTimer.Start()
+    if ($ui.ModsBrowseCancelBtn) {
+        $ui.ModsBrowseCancelBtn.Content = Get-BrowseModsText 'btn_cancel' @() $lang
+        $ui.ModsBrowseCancelBtn.IsEnabled = $true
+        $ui.ModsBrowseCancelBtn.Visibility = 'Visible'
+    }
 
     $fnList = @(
         'Test-PrivateOrLoopbackHost', 'Test-SafeHttpsUrl', 'Test-CatalogRelPath', 'Invoke-BrowseHttpFetch',
-        'Get-FileSha256Hex', 'Resolve-ModGithubAssetUrl', 'Test-ModArchiveDigest', 'Test-BrowseZipEntrySafe',
+        'Get-FileSha256Hex', 'Resolve-ModGithubAssetUrl', 'Resolve-ModForgeAssetUrl', 'Test-ModArchiveDigest',
+        'Get-BrowseModLimits', 'Test-BrowseModRoom', 'Invoke-BrowseModDownload', 'Get-ModArchiveTotals', 'Test-BrowseZipEntrySafe',
         'Expand-ModArchiveSafely', 'ConvertTo-GlobRegex', 'Get-GlobStaticPrefix', 'Resolve-BrowseInstallTarget', 'Test-BrowseInstallTo',
         'Get-BrowseInstallPlan', 'Move-BrowseExistingToReplaced', 'Set-ModIniEntries', 'Get-BrowseManifestPath',
         'Read-InstalledBrowseMods', 'Write-InstalledBrowseMods', 'Resolve-ManifestFilePath', 'Install-BrowseMod',
@@ -15419,6 +15500,16 @@ function Start-BrowseModInstall($Mod, [switch]$IsUpdate) {
     $vars = @{
         BrowseModsUserAgent      = $BrowseModsUserAgent
         BrowseModsGithubHosts    = $BrowseModsGithubHosts
+        BrowseModsForgeHosts     = $BrowseModsForgeHosts
+        BrowseModsForgeFileHosts = $BrowseModsForgeFileHosts
+        BrowseModsDownloadMaxBytes = $BrowseModsDownloadMaxBytes
+        BrowseModsApprovedDownloadMaxBytes = $BrowseModsApprovedDownloadMaxBytes
+        BrowseModsApprovedZipMaxFiles = $BrowseModsApprovedZipMaxFiles
+        BrowseModsApprovedZipMaxBytes = $BrowseModsApprovedZipMaxBytes
+        BrowseModsRoomReserveBytes = $BrowseModsRoomReserveBytes
+        BrowseModsKeepPartBytes  = $BrowseModsKeepPartBytes
+        BrowseModsStallMs        = $BrowseModsStallMs
+        BrowseModsRetryPauseMs   = $BrowseModsRetryPauseMs
         BrowseModsZipMaxFiles    = $BrowseModsZipMaxFiles
         BrowseModsZipMaxBytes    = $BrowseModsZipMaxBytes
         BrowseModsBlockedExt     = $BrowseModsBlockedExt
@@ -15429,17 +15520,17 @@ function Start-BrowseModInstall($Mod, [switch]$IsUpdate) {
     $stateCopy = $now.State
     $queueArr = $queue.ToArray()
     Start-Background {
-        param($items, $st, $stage, $api, $web, $th, $sync)
+        param($items, $st, $stage, $api, $web, $th, $sync, $forge)
         $last = $null
         foreach ($it in $items) {
-            $last = Install-BrowseMod -Mod $it -State $st -StagingBaseDir $stage -ApiBaseUrl $api -WebBaseUrl $web -TestHosts $th -OnProgress {
-                param($s, $p, $t)
-                $sync['Pct'] = $p; $sync['Text'] = $t
+            $last = Install-BrowseMod -Mod $it -State $st -StagingBaseDir $stage -ApiBaseUrl $api -WebBaseUrl $web -TestHosts $th -ForgeBaseUrl $forge -ShouldStop { [bool]$sync['Cancel'] } -OnProgress {
+                param($s, $p, $t, $n)
+                $sync['Pct'] = $p; $sync['Text'] = $t; $sync['Num'] = $n; $sync['Stage'] = $s
             }
             if (-not $last.Ok) { return $last }
         }
         return $last
-    } @($queueArr, $stateCopy, $paths.StagingDir, $apiBase, $webBase, $testHosts, $script:BrowseSyncProgress) {
+    } @($queueArr, $stateCopy, $paths.StagingDir, $apiBase, $webBase, $testHosts, $script:BrowseSyncProgress, $forgeBase) {
         param($res, $err)
         Complete-BrowseModInstall ([bool](-not $err -and $res -and $res.Ok)) $res $err
     } $fnList $vars
@@ -21380,6 +21471,8 @@ $script:CardMBSeen = [int64]0
 $script:EngineLook = $null           # the self-test's, in place of $LookAtPc: what this PC is
 $script:NativeGiveUp = $false       # the window was closed while the game had not opened its own
 $script:EngineAsked = ''; $script:EngineAnswer = $true   # the self-test's: what was asked, and what it answers
+$script:XessAsked = ''; $script:XessAnswer = $false      # so for the question about Intel's files (Confirm-NativeXessFetch)
+$script:XessFetch = $null; $script:XessFetched = $null  # the self-test's, in place of $RunXessFetch; and what the last fetch said
 $script:ImportFor = ''               # what was answered before the import under way (Read-ImportTarget)
 $script:EngineTable = $null         # what the second engine makes of each row, read once
 $script:LaunchEnabled = $true
@@ -22114,6 +22207,7 @@ $LookAtPc = {
         return @{ Ok = $true; Stop = $said.Stop; Ask = @($said.Ask); CardMB = $(if ($said.Card) { [int64]$said.Card.MB } else { [int64]0 }); RamMB = $pc.RamMB
             Card = (Get-NativeCardToName $pc $said.Card); CardName = $(if ($said.Card) { $said.Card.Name } else { '' })
             Radeon = [bool]($said.Card -and (Test-AmdCard $said.Card.Name)); Fsr = [bool]$pc.Fsr; RadeonBeta = [bool]$pc.Radeon; CardCount = @($pc.Cards).Count
+            XessFg = [bool]$pc.XessFg; WantsXessFg = [bool]$pc.WantsXessFg
             Model = $(if ($nvidia) { Get-NativeDlssModel $said.Card.Name } else { '' })
             Size = $(if ($said.Card) { $s = Get-NativeScreen; Get-NativeFirstSize $said.Card.Name $said.Card.MB $s.W $s.H } else { '' })
             ScreenW = $(if ($said.Card) { $s.W } else { 0 }); ScreenH = $(if ($said.Card) { $s.H } else { 0 })
@@ -22270,7 +22364,9 @@ function Start-NativeGame([switch]$SkipPrepare) {
         if ($err -or -not $r.Ok) { Stop-NativeStart 'fail_start' $(if ($err) { $err } else { $r.Why }); return }
         if ($script:Nat.Stop) { Stop-NativeStart ''; return }
         if ($r.Stop) { Stop-NativeStart 'fail_start' $r.Stop; return }
-        if (-not (Confirm-NativePc @($r.Ask))) { Stop-NativeStart ''; return }
+        # (Intel's files for XeSS have a question of their own, with a fetch behind its yes: Start-NativePrepare asks it.)
+        if (-not (Confirm-NativePc @($r.Ask | Where-Object { $_.Id -ne 'xess_fg' }))) { Stop-NativeStart ''; return }
+        $script:Nat.XessAsk = [bool]($r.WantsXessFg -and -not $r.XessFg)
         $script:CardMBSeen = [int64]$r.CardMB
         $script:Nat.Radeon = [bool]$r.Radeon
         $lIniNat = Read-LauncherIni $script:SettingsDir
@@ -22383,8 +22479,51 @@ function Confirm-NativeHeap($Heap, [int]$MB) {
     return $false
 }
 
+# Intel's frame generation is the chosen maker and its files are not here: the player is asked, once a start, and on a yes they are
+# fetched from Intel before $Then goes on. $true: $Then runs later, by itself; $false: nothing was begun, go on now. The words and the
+# fetch itself are launcher-native.ps1's (Get-NativeXessOffer, Invoke-NativeXessFetch), which know no window.
+function Confirm-NativeXessFetch {
+    $lang = Get-AskLanguage
+    $offer = Get-NativeXessOffer '' $false $true $lang
+    $text = "$($offer.What)`n`n$($offer.Ask)"
+    $script:XessAsked = $text
+    if ($SelfTest) { return [bool]$script:XessAnswer }
+    return ([System.Windows.MessageBox]::Show($window, $text, $script:LauncherTitle, 'YesNo', 'Question') -eq 'Yes')
+}
+$RunXessFetch = {
+    param([string]$Scripts, [string]$Repo, $Start = $null)
+    try {
+        . (Join-Path $Scripts 'launch-checks.ps1')
+        . (Join-Path $Scripts 'launcher-native.ps1')
+        return (Invoke-NativeXessFetch $Repo $Start)
+    } catch { return @{ Ok = $false; Why = 'failed'; Said = "$($_.Exception.Message)"; Dir = '' } }
+}
+function Start-NativeXessFetch([scriptblock]$Then) {
+    if (-not (Confirm-NativeXessFetch)) { return $false }
+    $script:Nat.XessThen = $Then
+    $ui.NatStep.Text = Get-NativeText 'xess_fetch' @($NativeXessMB) (Get-AskLanguage)
+    Start-Background $(if ($SelfTest -and $script:XessFetch) { $script:XessFetch } else { $RunXessFetch }) @($scripts, $repo, $script:Nat) -Start $script:Nat {
+        param($f, $err)
+        if (-not $script:Nat) { return }
+        $script:XessFetched = $f
+        if ($err -or -not $f -or -not $f.Ok) {
+            # (Beside the bar as long as Native prepares, and above PLAY from here on. Why, for a report: in the status line.)
+            $script:Nat.CardSaid = "$($script:Nat.CardSaid) $(Get-NativeText 'xess_none' @() (Get-AskLanguage))".Trim()
+            Set-Status "Intel XeSS: $(if ($err) { $err } elseif ($f) { "$($f.Why) $($f.Said)".Trim() } else { 'nothing came back' })"
+        }
+        $then = $script:Nat.XessThen; $script:Nat.XessThen = $null
+        if ($then) { & $then }
+    }
+    return $true
+}
+
 function Start-NativePrepare {
     if ($script:Nat.Stop) { Stop-NativeStart ''; return }
+    # (Once a start: what comes back here after the fetch finds the question asked.)
+    if ($script:Nat.XessAsk) {
+        $script:Nat.XessAsk = $false
+        if (Start-NativeXessFetch { Start-NativePrepare }) { return }
+    }
     $script:Nat.Copies = $true
     Start-Background $PrepareNative @($scripts, $repo, (Get-SettingsPath), $script:Nat.Exe, $script:Nat.Game, [bool]$script:Nat.Again, (Get-AskLanguage)) -Start $script:Nat {
         param($r, $err)
@@ -22626,6 +22765,8 @@ if (Get-Command Initialize-TrophiesPage -ErrorAction SilentlyContinue) { Initial
 $ui.NavController.Add_Checked({ Show-Page 'Controller' })
 $ui.NavSettings.Add_Checked({ Show-Page 'Settings' })
 $ui.NavReport.Add_Checked({ Show-Page 'Report' })
+$ui.NavSupport.Add_Checked({ Show-Page 'Support' })
+$ui.SupportCoffeeBtn.Add_Click({ try { Open-WebAddress $SupportPageUrl } catch { Set-Status "$($_.Exception.Message)" } })
 $ui.NavHelp.Add_Checked({ Show-Page 'Help' })
 $ui.UpdateCheckBtn.Add_Click({ Start-UpdateCheck -Manual; Start-CameraSuiteCheck })
 $ui.UpdateNowBtn.Add_Click({ if ($script:BannerFor -eq 'suite') { Start-CameraSuiteUpdate } else { Start-UpdateInstall } })
@@ -23578,6 +23719,8 @@ $ui.ModsTabBrowse.Add_Click({ $script:ModsNatSubTab = 'browse'; if (Get-Command 
 $ui.ModsBrowseRefreshBtn.Add_Click({ if (Get-Command Start-BrowseCatalogRefresh -ErrorAction SilentlyContinue) { Start-BrowseCatalogRefresh -Manual } })
 $ui.ModsBrowseDetailBack.Add_Click({ if (Get-Command Close-BrowseModDetail -ErrorAction SilentlyContinue) { Close-BrowseModDetail } })
 $ui.ModsBrowseMoreBtn.Add_Click({ if (Get-Command Append-BrowseCardsBatch -ErrorAction SilentlyContinue) { Append-BrowseCardsBatch } })
+# Cancel: the install under way is told to stop, and stops at its next look (while the file comes, or is unpacked).
+$ui.ModsBrowseCancelBtn.Add_Click({ if ($script:BrowseBusy) { $script:BrowseSyncProgress['Cancel'] = $true; $ui.ModsBrowseCancelBtn.IsEnabled = $false } })
 $ui.ModsBrowseOneClickChk.Add_Click({ if (Get-Command Update-BrowseCardsList -ErrorAction SilentlyContinue) { Close-BrowseModDetail; Update-BrowseCardsList } })
 $ui.ModsBrowseHideUnsureChk.Add_Click({ if (Get-Command Update-BrowseCardsList -ErrorAction SilentlyContinue) { Close-BrowseModDetail; Update-BrowseCardsList } })
 $ui.ModsBrowseFavsChk.Add_Click({ if (Get-Command Update-BrowseCardsList -ErrorAction SilentlyContinue) { Close-BrowseModDetail; Update-BrowseCardsList } })
@@ -23629,7 +23772,7 @@ $ui.RailDrawer.Add_LostKeyboardFocus({ param($s, $e) if (-not ($e.NewFocus -is [
 $script:Pad = @{ Api = $null; Slot = -1; Starting = $false; Asked = $false; State = @{ Held = -1; Repeat = ''; At = [datetime]::MinValue } }
 $PadTimer = New-Object Windows.Threading.DispatcherTimer
 $PadTimer.Interval = [TimeSpan]::FromSeconds(3)
-$PadNav = 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavTrophies', 'NavController', 'NavSettings', 'NavReport', 'NavHelp'
+$PadNav = 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavTrophies', 'NavController', 'NavSettings', 'NavReport', 'NavSupport', 'NavHelp'
 
 function Invoke-PadAction([string]$Press) {
     $asked = $ui.PrebuildOverlay.Visibility -eq 'Visible'
@@ -23710,6 +23853,7 @@ $window.Add_PreviewKeyDown({
         elseif ($e.Key -eq $K::D5 -or $e.Key -eq $K::NumPad5) { $ui.NavSettings.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D6 -or $e.Key -eq $K::NumPad6) { $ui.NavReport.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D7 -or $e.Key -eq $K::NumPad7) { $ui.NavHelp.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D0 -or $e.Key -eq $K::NumPad0) { $ui.NavSupport.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D8 -or $e.Key -eq $K::NumPad8) { $ui.NavController.IsChecked = $true; $e.Handled = $true }
         elseif (($e.Key -eq $K::D9 -or $e.Key -eq $K::NumPad9) -and $ui.NavTrophies.Visibility -eq 'Visible') { $ui.NavTrophies.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { Start-Game; $e.Handled = $true } }
@@ -24214,7 +24358,7 @@ function Invoke-SelfTest {
         'PageSaves', 'SavesFolderLabel', 'BackupsFolderLabel', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesEnginesBox', 'SavesEnginesText', 'SavesToNativeBtn', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
         'ModsWhichBar', 'ModsShowNative', 'ModsShowNativeText', 'ModsShowClassic', 'ModsShowClassicText', 'ModsWhichText', 'ModsClassicPanel', 'ModsNativePanel', 'ModsNatAbout', 'ModsNatState', 'ModsNatToggle', 'ModsNatPlainBtn', 'ModsNatVise', 'ModsNatOffer', 'ModsNatOfferTitle', 'ModsNatOfferText', 'ModsNatOfferYes', 'ModsNatOfferNo', 'ModsNatPath', 'ModsNatOpenBtn', 'ModsNatAddBtn', 'ModsNatFromBtn', 'ModsNatRefreshBtn', 'ModsNatSaid', 'ModsNatCount', 'ModsNatListAbout', 'ModsNatEmpty', 'ModsNatList', 'ModsNatTextures', 'ModsNatKnownBox', 'ModsNatKnownTitle', 'ModsNatKnown', 'ModsNatKnownRules',
-        'NavTrophies', 'PageTrophies', 'TrophiesHost', 'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
+        'NavSupport', 'PageSupport', 'SupportCoffeeBtn', 'NavTrophies', 'PageTrophies', 'TrophiesHost', 'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
         'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'LabAmdnr', 'AmdnrNote', 'AmdnrModsWarn', 'AmdnrModsWarnText', 'AmdnrModsOn', 'AmdnrActions', 'AmdnrUse', 'AmdnrPick', 'AmdnrRemove', 'AmdnrOpen', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'ShaderFolderBox', 'ShaderFolderTitle', 'ShaderFolderText', 'ShaderFolderBtn', 'ShaderFolderUsualBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
         'VramBox', 'VramTitle', 'VramUse', 'VramBar', 'VramShowBtn', 'VramSaid', 'VramForceBtn', 'VramAsk', 'VramAskText', 'VramNoBtn', 'VramYesBtn', 'VramPanel', 'VramAbout', 'VramRows', 'VramRest', 'VramEachChk', 'VramCloseBtn', 'VramAgainBtn',
@@ -24254,6 +24398,14 @@ function Invoke-SelfTest {
     $round = @(foreach ($press in @('Next') * $PadNav.Count) { Invoke-PadAction $press; @($PadNav | Where-Object { $ui[$_].IsChecked })[0] })
     Invoke-PadAction 'Prev'
     & $check ((($round -join ',') -eq ((@($PadNav[1..($PadNav.Count - 1)]) + 'NavPlay') -join ',')) -and $ui.NavHelp.IsChecked -and $ui.PageHelp.Visibility -eq 'Visible') "controller: LB and RB go through the pages ($($round -join ','))"
+    # Support: its own page, and the button knows one address (in a test it is noted, not opened).
+    $ui.NavSupport.IsChecked = $true
+    $supportShown = $ui.PageSupport.Visibility -eq 'Visible' -and $ui.PageHelp.Visibility -eq 'Collapsed'
+    $wasNoted = $script:WebAddressesNoted; $script:WebAddressesNoted = @()
+    $ui.SupportCoffeeBtn.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+    $supportAsked = @($script:WebAddressesNoted); $script:WebAddressesNoted = $wasNoted
+    & $check ($supportShown -and $supportAsked.Count -eq 1 -and $supportAsked[0] -ceq 'https://buymeacoffee.com/larpxiaohu') "Support has a page of its own, and its button opens one address ($($supportAsked -join ', '))"
+    $ui.NavHelp.IsChecked = $true
     $ui.PrebuildOverlay.Visibility = 'Visible'
     Invoke-PadAction 'Next'
     $stays = $ui.NavHelp.IsChecked -and $ui.PrebuildOverlay.Visibility -eq 'Visible'
@@ -25675,6 +25827,11 @@ function Invoke-Snapshot {
         Show-Page 'Help'
         Update-Layout ($w - 220 - 2)
         Save-ScrollableSnapshot $root $ui.PageHelp $w $h $scale $outDir 'tab-help'
+
+        $ui.NavSupport.IsChecked = $true
+        Show-Page 'Support'
+        Update-Layout ($w - 220 - 2)
+        Save-ScrollableSnapshot $root $ui.PageSupport $w $h $scale $outDir 'tab-support'
 
         # 6. Settings tab: every F1 page (xiaohu, picture, untested) + expanded Advanced + opened dropdown popup
         $ui.NavSettings.IsChecked = $true

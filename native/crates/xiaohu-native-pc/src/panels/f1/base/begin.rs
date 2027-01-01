@@ -13,14 +13,18 @@ const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
     ("cutscene_bars", "XIAOHU_NATIVE_CUTSCENE_BARS", &[]),
     ("aniso", "XIAOHU_NATIVE_ANISO", &[]),
     ("tearing", "XIAOHU_NATIVE_NO_TEARING", &[("0", "1"), ("1", "0")]),
+    // (The row says whether there is grain, the switch whether there is none: `crate::engine::effects`.)
+    ("film_grain", "XIAOHU_NATIVE_NO_FILM_GRAIN", &[("0", "1"), ("1", "0")]),
     ("achievements", "XIAOHU_NATIVE_ACHIEVEMENTS", &[]),
     ("pause_entries", "XIAOHU_NATIVE_PAUSE_ENTRIES", &[]),
     ("phone_photos", "XIAOHU_NATIVE_PHONE_PHOTOS", &[]),
+    ("photo_mode", crate::scene::photo::SWITCH, &[]),
     ("record_guard", "XIAOHU_NATIVE_RECORD_GUARD", &[]),
     ("recording_threads", "XIAOHU_NATIVE_SUBRENDER_WORKERS", &[("title", "5")]),
     ("light_halves", crate::engine::light_halves::SWITCH, &[]),
     ("second_queue", "XIAOHU_NATIVE_SECOND_QUEUE", &[]),
     ("rt_faster", "XIAOHU_NATIVE_RT_FASTER", &[]),
+    (RAYLESS, crate::engine::parts::RAYLESS_LIGHT, &[]),
     ("eight_gb", "XIAOHU_NATIVE_EIGHT_GB_MODE", &[]),
     ("faster_rays", crate::render::faster_rays::SWITCH, &[]),
     ("leaner_objects", crate::render::leaner_objects::SWITCH, &[]),
@@ -179,7 +183,14 @@ const CHOOSE_PROGRAMS: [&str; 8] = [
 ///
 /// "Simpler far things" is one of them since 4.2.4, with "Small things sooner" (54.4 to 58.4 frames a second in a drive through the city on an RTX 4070):
 /// [`simpler_by_itself`].
-pub(crate) const BY_THEMSELVES: [&str; 5] = ["more_shaders", "faster_rays", "shorter_waits", "light_halves", SIMPLER];
+///
+/// "Better light without ray tracing" is with them so that either choice of the player's is kept, and is on by itself once
+/// `crate::engine::parts::RAYLESS_LIGHT_BY_ITSELF` says so: not yet.
+pub(crate) const BY_THEMSELVES: [&str; 6] = ["more_shaders", "faster_rays", "shorter_waits", "light_halves", SIMPLER, RAYLESS];
+
+/// The row "Better light without ray tracing": four parts of the light estimate together (`crate::engine::parts`, `RAYLESS_LIGHT`). With ray tracing on it
+/// does nothing, chosen or not, so it does not change with the row for rays.
+pub(crate) const RAYLESS: &str = "rayless_light";
 
 /// The row "Simpler far things".
 pub(crate) const SIMPLER: &str = "optimised";
@@ -216,6 +227,7 @@ fn is_by_itself(row: &str, here: Here) -> bool {
         "faster_rays" => here.nvidia,
         "shorter_waits" => !here.radeon && !here.wine,
         "light_halves" => crate::engine::light_halves::BY_ITSELF,
+        RAYLESS => crate::engine::parts::RAYLESS_LIGHT_BY_ITSELF,
         SIMPLER => SIMPLER_HERE.load(Relaxed),
         _ => false,
     }
@@ -254,8 +266,145 @@ pub(crate) fn before_compiling(settings: &Path) {
             None => {}
         }
     }
+    if xiaohu_native_core::switch::on(NORMALS_AHEAD) {
+        let there = crate::settings::before_load(settings, |_| false);
+        let card = there.card.as_deref();
+        let budget = std::env::var("XIAOHU_NATIVE_CARD_BUDGET_MB").ok();
+        // (The player's limit as the menu keeps it, the row "card_budget": the game's `limit.rs` goes by it, and nobody says it to this process. A variable
+        // goes before the row, as in `at_once.rs`.)
+        let kept_budget = super::super::menu_value(settings, "card_budget");
+        let start = Start {
+            card_set: own_word(CARD_SET),
+            sixty: sixty_will_count(settings),
+            pack: crate::render::limit::eight_gb_pack_word(),
+            card,
+            limited: effective_card_memory(there.memory, budget.as_deref()),
+            held: effective_card_memory(there.memory, budget.as_deref().filter(|said| !said.is_empty()).or(kept_budget.as_deref())),
+            generates: there.generates,
+            fills: fills_the_card(card, there.memory, there.output, there.scale, there.rays),
+            // (Where the game itself started this process the row's word is in the variable already, and no word of somebody's: it says the same.)
+            mode: own_word(MODE).unwrap_or_else(|| super::super::menu_value(settings, "eight_gb").is_some_and(|value| value == "1")),
+        };
+        if sets_keep_normals(start) {
+            give(NORMALS, "1", "a set for full cards will be on in the game, and the rays keep normals with it");
+        } else {
+            tracing::info!("menu: {NORMALS_AHEAD}=1: no set for full cards will be on in the game, so nothing is said of {NORMALS}");
+        }
+    }
+    if xiaohu_native_core::switch::on(WIDER) {
+        let there = crate::settings::before_load(settings, |_| false);
+        let limited = effective_card_memory(there.memory, std::env::var("XIAOHU_NATIVE_CARD_BUDGET_MB").ok().as_deref());
+        if saves_wider(own_word(CARD_SET), there.card.as_deref(), limited) {
+            give(NORMALS, "1", WIDER_WHY);
+        }
+    }
     if !crate::settings::has_rays(settings) || sixty_takes_the_rays(settings) {
         crate::render::faster_rays::without_rays();
+    }
+}
+
+/// `XIAOHU_NATIVE_SAVINGS_WIDER=1` (off by itself): [`WIDER_ONES`] on every card of NVIDIA's that can run full, so one sold with 12 GB or less or held to as
+/// much, also with "60 fps", with generated pictures and without rays, where the sets for full cards are not on or have fewer of them.
+const WIDER: &str = "XIAOHU_NATIVE_SAVINGS_WIDER";
+/// Those of both sets that are chosen once at the start and look at neither the card's size nor how full it is. Nothing goes back to the card while the
+/// game runs but heaps for buffers with nothing in them, by the way they always go. (One of them chooses six programs, [`NORMALS`]: the process that only
+/// compiles is told of it, [`before_compiling`].)
+const WIDER_ONES: [&str; 4] = ["XIAOHU_NATIVE_FIXED_ROOM_SMALL", NORMALS, "XIAOHU_NATIVE_RAY_LIST_SHORT", "XIAOHU_NATIVE_LAZY_COPIES"];
+const WIDER_WHY: &str = "savings on a card of NVIDIA's that can run full";
+
+/// Whether they are for this start. `set`: what somebody says of `XIAOHU_NATIVE_CARD_SET` outside, whose "off" means none of these; `limited`: the card's
+/// bytes or those of the player's limit. (Not on larger cards: how small the rooms set aside for good may be was read from logs of an RTX 4070 at up to
+/// 3440x1440, and a card of 16 GB or more has no use for 130 MiB.)
+fn saves_wider(set: Option<bool>, card: Option<&str>, limited: u64) -> bool {
+    let nvidias = card.is_some_and(|name| ["NVIDIA", "GeForce"].iter().any(|word| name.contains(word)));
+    nvidias && limited != 0 && limited < SETS_BELOW && set != Some(false)
+}
+
+/// `XIAOHU_NATIVE_NORMALS_AHEAD=1` (off by itself until a start has shown it): the process that only compiles is told of [`NORMALS`] where the game will have
+/// it without a word of anybody's. The sets for full cards turn it on ([`before_settings`], and `crate::render`'s `limit.rs` by itself with generated
+/// pictures or the row "8 GB mode"), and it chooses six programs of the reflections: without this they were compiled in their other form before play, and in
+/// the right one during it.
+const NORMALS_AHEAD: &str = "XIAOHU_NATIVE_NORMALS_AHEAD";
+const NORMALS: &str = "XIAOHU_NATIVE_RAY_NORMALS";
+const CARD_SET: &str = "XIAOHU_NATIVE_CARD_SET";
+const MODE: &str = "XIAOHU_NATIVE_EIGHT_GB_MODE";
+/// Cards sold with 12 GB show less than this: the sets are for those and smaller ones (`limit.rs`, `ALL_BELOW`).
+const SETS_BELOW: u64 = 25 << 29;
+
+/// What somebody says of a switch outside, if anything: what the menu gave it is not a word of theirs.
+fn own_word(switch: &str) -> Option<bool> {
+    (std::env::var_os(switch).is_some_and(|v| !v.is_empty()) && !super::super::by_menu(switch)).then(|| xiaohu_native_core::switch::on(switch))
+}
+
+/// Whether "60 fps" will count in the game, as far as that is known without writing anything: as [`before_settings`] finds it, but for the one start behind a
+/// card lost with it, which has it off.
+fn sixty_will_count(settings: &Path) -> bool {
+    let outside = std::env::var("XIAOHU_NATIVE_FPS60").ok();
+    if !is_sixty(outside.as_deref(), super::super::menu_value(settings, "fps60").as_deref()) {
+        return false;
+    }
+    if super::sixty::is_clever() { super::sixty::find(settings).is_some() } else { fits(crate::settings::before_load(settings, |_| false).card.as_deref(), false) }
+}
+
+/// What the process that only compiles knows of the start the game will have.
+#[derive(Clone, Copy, Debug)]
+struct Start<'a> {
+    /// What the variable `XIAOHU_NATIVE_CARD_SET` says here, and `XIAOHU_NATIVE_EIGHT_GB_PACK`: somebody's word outside, or, where the game itself started this
+    /// process, what the game's start gave it (a process started by the game has the game's variables, and does not know which of them the menu gave).
+    card_set: Option<bool>,
+    pack: Option<bool>,
+    sixty: bool,
+    card: Option<&'a str>,
+    /// The card's bytes, or those of the limit a variable says ([`effective_card_memory`]): what [`before_settings`] goes by.
+    limited: u64,
+    /// The same with the limit the menu keeps, where no variable says one: what `limit.rs` goes by in the game (`there_is`). This process has neither
+    /// limit in `limit.rs`, for nobody reads the rows here.
+    held: u64,
+    generates: bool,
+    /// [`fills_the_card`].
+    fills: bool,
+    /// The row "8 GB mode" is on, or its switch says so.
+    mode: bool,
+}
+
+/// Whether a set for full cards will be on in the game, on a card small enough for its parts: all of them have the rays keep normals. As `limit.rs` finds
+/// it there (`all`): by the set's own word, which the game's start says itself with the package for 8 GB and with what a full card of 10 to 12 GB gets;
+/// else by the mode, by the package's word, or by itself with generated pictures. (Said here also where a word outside asks for the set: `limit.rs` hears
+/// that word in this process too, but knows no limit of the player's here.)
+fn sets_keep_normals(s: Start) -> bool {
+    // (`limit.rs`, `parts_for`: the parts for every size below this have the normals among them.)
+    let has_parts = s.held != 0 && s.held < SETS_BELOW;
+    let given = !s.sixty && matches!(pack_for(s.pack, s.generates, eight_gb_pack_fits(s.card, s.limited), s.fills), Pack::Eight | Pack::Full);
+    match s.card_set.or(given.then_some(true)) {
+        Some(on) => on && has_parts,
+        None => {
+            // (`limit.rs`, `by_itself` and `eight_gb_pack_for`: NVIDIA's with less than 9 GiB, whatever "60 fps" says.)
+            let small = eight_gb_pack_fits(s.card, s.held);
+            s.mode && has_parts || small && (s.pack == Some(true) || s.generates)
+        }
+    }
+}
+
+/// What the sets for full cards do at a start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pack {
+    None,
+    /// The package for cards of 8 GB.
+    Eight,
+    /// That one is asked for by a word, on a card it is not for: nothing is on, and the log says so.
+    EightNotHere,
+    /// What a card of 10 to 12 GB gets that is about to be full.
+    Full,
+}
+
+/// Which of them a start has. `word`: what somebody says of `XIAOHU_NATIVE_EIGHT_GB_PACK`; `fits`: [`eight_gb_pack_fits`]; `fills`: [`fills_the_card`].
+fn pack_for(word: Option<bool>, generates: bool, fits: bool, fills: bool) -> Pack {
+    if eight_gb_pack_on(word, generates) && (fits || word.is_some()) {
+        if fits { Pack::Eight } else { Pack::EightNotHere }
+    } else if fills {
+        Pack::Full
+    } else {
+        Pack::None
     }
 }
 
@@ -416,8 +565,10 @@ pub(crate) fn before_settings(settings: &Path) {
         let eff_mem = effective_card_memory(there.memory, budget_env.as_deref());
         let word = crate::render::limit::eight_gb_pack_word();
         let fits = eight_gb_pack_fits(there.card.as_deref(), eff_mem);
-        if eight_gb_pack_on(word, there.generates) && (fits || word.is_some()) {
-            if fits {
+        let fills = fills_the_card(there.card.as_deref(), there.memory, there.output, there.scale, there.rays);
+        // (The process that only compiles goes by the same: `sets_keep_normals`.)
+        match pack_for(word, there.generates, fits, fills) {
+            Pack::Eight => {
                 tracing::info!(
                     "menu: what gives memory of a card of 8 GB back is on, on {} MiB ({}=0: not)",
                     eff_mem >> 20,
@@ -427,7 +578,8 @@ pub(crate) fn before_settings(settings: &Path) {
                     give(variable, value, "a card of 8 GB");
                 }
                 SMALL_ONES.iter().for_each(|&variable| give(variable, "1", "a card of 8 GB"));
-            } else {
+            }
+            Pack::EightNotHere => {
                 tracing::info!(
                     "menu: {}=1 stayed off on {} ({} MiB effective; requires NVIDIA < 9 GiB)",
                     crate::render::limit::EIGHT_GB_PACK,
@@ -435,8 +587,31 @@ pub(crate) fn before_settings(settings: &Path) {
                     eff_mem >> 20
                 );
             }
-        } else if fills_the_card(there.card.as_deref(), there.memory, there.output, there.scale, there.rays) {
-            FULL_CARD.iter().chain(&SMALL_ONES).for_each(|&variable| give(variable, "1", "a card of 10 to 12 GB is about to be full"));
+            Pack::Full => FULL_CARD.iter().chain(&SMALL_ONES).for_each(|&variable| give(variable, "1", "a card of 10 to 12 GB is about to be full")),
+            Pack::None => {}
+        }
+    }
+    // (Behind the sets, which may have said the same; with "60 fps" as well. Not in tests, as above.)
+    if !cfg!(test) && xiaohu_native_core::switch::on(WIDER) {
+        let there = crate::settings::before_load(settings, |_| false);
+        let limited = effective_card_memory(there.memory, std::env::var("XIAOHU_NATIVE_CARD_BUDGET_MB").ok().as_deref());
+        if saves_wider(own_word(CARD_SET), there.card.as_deref(), limited) {
+            // (What somebody said outside stays, and what a set gave is not said twice.)
+            for variable in WIDER_ONES.into_iter().filter(|variable| !std::env::var_os(variable).is_some_and(|said| !said.is_empty())) {
+                give(variable, "1", WIDER_WHY);
+            }
+        } else {
+            tracing::info!(
+                "menu: {WIDER}=1 does nothing on {} ({} MiB): it is for NVIDIA's cards of 12 GB or less, and not with XIAOHU_NATIVE_CARD_SET=0",
+                there.card.as_deref().unwrap_or("a card nobody knows"),
+                limited >> 20
+            );
+        }
+    }
+    // (A Radeon's own, with "60 fps" as well, and nothing without its switch: `radeon_saves.rs`. Not in tests, as above.)
+    if !cfg!(test) {
+        for (variable, value) in super::radeon_saves::at_the_start(settings) {
+            give(variable, value, super::radeon_saves::WHY);
         }
     }
     if let Some(value) = kept("crisp_shadows").as_deref().and_then(|value| early("crisp_shadows", value)) {
@@ -658,6 +833,17 @@ mod tests {
         assert_eq!([tears(None, None), tears(Some(" "), None), tears(Some("0"), Some("0"))], [None; 3]);
     }
 
+    /// The row says whether the game's grain is there; the engine's switch says whether it is left out. So the row's Off is the switch's 1, its On
+    /// the switch's 0, and a file without the row gives the switch nothing: the grain stays, as the game has it.
+    #[test]
+    fn the_film_grain_rows_off_is_the_switchs_one() {
+        let row = ROWS.iter().position(|r| r.0 == "film_grain").expect("the row");
+        assert_eq!(ROWS[row].1, "XIAOHU_NATIVE_NO_FILM_GRAIN");
+        assert_eq!([said(row, "0"), said(row, "1")], ["1", "0"]);
+        assert!(has("film_grain") && !by_itself("film_grain"));
+        assert_eq!(variable_of("film_grain"), Some("XIAOHU_NATIVE_NO_FILM_GRAIN"));
+    }
+
     #[test]
     fn sixty_is_off_by_itself_and_names_what_the_menu_and_the_settings_have() {
         assert!(!is_sixty(None, None) && !is_sixty(Some(" "), None) && !is_sixty(None, Some("0")));
@@ -836,6 +1022,8 @@ mod tests {
         assert_eq!([of(Here { little_memory: true, ..nvidia }), of(Here { wine: true, ..nvidia })], [[false, true, true], [true, true, false]]);
         for here in [nvidia, radeon, intel] {
             assert_eq!(is_by_itself("light_halves", here), crate::engine::light_halves::BY_ITSELF);
+            // (With every card: what it brings runs only where ray tracing is off.)
+            assert_eq!(is_by_itself(RAYLESS, here), crate::engine::parts::RAYLESS_LIGHT_BY_ITSELF);
             assert!(["second_queue", "far_detail", "leaner_objects", "rt_faster"].iter().all(|row| !is_by_itself(row, here)));
         }
         // Their rows are Off and On, and name what the parts read.
@@ -879,6 +1067,61 @@ mod tests {
         for mib in [0, 8_188, 16_303] {
             assert!(!on(rtx, mib, wide, whole, true), "{mib}");
         }
+    }
+
+    #[test]
+    fn the_wider_savings_are_for_nvidias_cards_that_can_run_full() {
+        const MIB: u64 = 1 << 20;
+        let (rtx, amd) = (Some("NVIDIA GeForce RTX 4070"), Some("AMD Radeon RX 7700 XT"));
+        // Cards of 6, 8, 10 and 12 GB, with or without the set's own word for it.
+        assert!([6_141, 7_891, 10_053, 12_010].iter().all(|&mib| saves_wider(None, rtx, mib * MIB) && saves_wider(Some(true), rtx, mib * MIB)));
+        assert!(!saves_wider(Some(false), rtx, 7_891 * MIB) && !saves_wider(None, amd, 7_891 * MIB) && !saves_wider(None, None, 7_891 * MIB));
+        // Not one of 16 or 24 GB, nor one nobody knows the size of.
+        assert!(!saves_wider(None, rtx, 16_303 * MIB) && !saves_wider(None, rtx, 24_564 * MIB) && !saves_wider(None, rtx, 0));
+        // Nothing that gives targets back, keeps fewer textures or makes them coarser.
+        for other in ["FREE_DEAD_TARGETS", "DEAD_BY_PAGES", "VRAM_HEADROOM", "KEPT_BY_ROOM", "VRAM_PRESSURE", "CARD_LINE", "VRAM_RESERVE"] {
+            assert!(WIDER_ONES.iter().all(|name| !name.ends_with(other)), "{other}");
+        }
+        // The one that chooses programs is the one the process that only compiles is told of.
+        assert!(WIDER_ONES.contains(&NORMALS));
+    }
+
+    /// The process that only compiles hears of the normals wherever the game's start turns a set for full cards on by itself, and nowhere else.
+    #[test]
+    fn who_only_compiles_knows_which_sets_the_game_will_have() {
+        const MIB: u64 = 1 << 20;
+        let (rtx, amd) = (Some("NVIDIA GeForce RTX 4060"), Some("AMD Radeon RX 7600"));
+        let eight = Start { card_set: None, pack: None, sixty: false, card: rtx, limited: 7_891 * MIB, held: 7_891 * MIB, generates: false, fills: false, mode: false };
+        // The package for 8 GB, by itself since 4.2.4; with generated pictures the older set, also with "60 fps".
+        assert!(sets_keep_normals(eight));
+        assert!(sets_keep_normals(Start { generates: true, ..eight }) && sets_keep_normals(Start { generates: true, sixty: true, ..eight }));
+        // With "60 fps" the package stays away, with a word against it too, and on another maker's card. Asked for by its word it is there with "60 fps" too.
+        assert!(!sets_keep_normals(Start { sixty: true, ..eight }) && !sets_keep_normals(Start { pack: Some(false), ..eight }));
+        assert!(!sets_keep_normals(Start { card: amd, ..eight }) && !sets_keep_normals(Start { card: None, ..eight }));
+        assert!(sets_keep_normals(Start { pack: Some(true), sixty: true, ..eight }));
+        // The set's own word, somebody's or the one the game's start gave before it started this process: off is off, on is as the card's size has it.
+        assert!(!sets_keep_normals(Start { card_set: Some(false), ..eight }) && sets_keep_normals(Start { card_set: Some(true), ..eight }));
+        assert!(sets_keep_normals(Start { card_set: Some(true), sixty: true, card: amd, ..eight }));
+        // A card of 12 GB: only where it is about to be full, or with the row "8 GB mode"; one of 16 never.
+        let twelve = Start { limited: 12_010 * MIB, held: 12_010 * MIB, ..eight };
+        assert!(!sets_keep_normals(twelve) && sets_keep_normals(Start { fills: true, ..twelve }) && sets_keep_normals(Start { mode: true, ..twelve }));
+        assert!(!sets_keep_normals(Start { fills: true, sixty: true, ..twelve }) && !sets_keep_normals(Start { generates: true, ..twelve }));
+        // (Asked for by a word on a card it is not for, the package is not on, and what a full card of 12 GB gets is not either: as the game has it.)
+        assert!(!sets_keep_normals(Start { pack: Some(true), fills: true, ..twelve }));
+        let sixteen = Start { limited: 16_303 * MIB, held: 16_303 * MIB, ..eight };
+        assert!(!sets_keep_normals(Start { mode: true, generates: true, ..sixteen }) && !sets_keep_normals(Start { mode: true, limited: 0, held: 0, ..eight }));
+        assert!(!sets_keep_normals(Start { card_set: Some(true), ..sixteen }));
+        // Held to 8 GB by the limit the menu keeps, which only `limit.rs` in the game knows: such a card is one of 8 GB there, with generated pictures, with
+        // the mode and with the set's word. (Not for the package, which the game's start decides before it knows that limit.)
+        let held = 8_192 * MIB;
+        assert!(sets_keep_normals(Start { generates: true, held, ..twelve }) && sets_keep_normals(Start { generates: true, held, ..sixteen }));
+        assert!(sets_keep_normals(Start { mode: true, held, ..sixteen }) && sets_keep_normals(Start { card_set: Some(true), held, ..sixteen }));
+        assert!(!sets_keep_normals(Start { held, ..twelve }) && !sets_keep_normals(Start { held, ..sixteen }));
+        // The game's start goes by the same function.
+        assert_eq!([pack_for(None, false, true, false), pack_for(None, true, true, false), pack_for(None, true, false, true)], [Pack::Eight, Pack::None, Pack::Full]);
+        assert_eq!([pack_for(Some(true), true, true, true), pack_for(Some(true), false, false, true), pack_for(Some(false), false, true, true)], [Pack::Eight, Pack::EightNotHere, Pack::Full]);
+        // All that the sets turn on has the normals among it, on every size they are for.
+        assert!(SETS_BELOW == 25 << 29 && [NORMALS, CARD_SET, MODE].iter().all(|name| name.starts_with("XIAOHU_NATIVE_")));
     }
 
     /// The process that only compiles reads the same row and knows its parts.

@@ -14,6 +14,7 @@ use std::time::Instant;
 use xiaohu_native_opus::Decoder;
 
 use crate::counts::{add, time};
+use crate::once::{self, Stand, Taken};
 use crate::{Sound, guard, lock, memory, program, sound};
 
 const STREAMS: usize = 256;
@@ -92,12 +93,16 @@ struct Packet {
     drop: usize,
     channels: usize,
     given: Instant,
+    /// A thread has left it once already for another that decodes the same ([`once`]).
+    put_off: bool,
 }
 
 #[derive(Default)]
 struct Decoding {
     decoder: Option<Decoder>,
     packet: Option<Packet>,
+    /// Where the decoder stands ([`once`]), if that is known.
+    stands: Option<Stand>,
 }
 
 // SAFETY: the slot of a packet on its way is touched by nobody but the thread that has the stream's lock.
@@ -168,7 +173,7 @@ impl Sound {
             data.copy_from_nonoverlapping(request.packet.add(HEAD), bytes);
             let samples = block.add(SLOTS * PACKET + slot * SAMPLES).cast();
             let (drop, channels) = ((request.drop as usize).min(FRAMES), request.channels.clamp(1, 2) as usize);
-            lock(&stream.decoding).packet = Some(Packet { data, bytes, samples, drop, channels, given: Instant::now() });
+            lock(&stream.decoding).packet = Some(Packet { data, bytes, samples, drop, channels, given: Instant::now(), put_off: false });
         }
         stream.way.store(ON_ITS_WAY, Release);
         self.send_packet(at);
@@ -178,8 +183,8 @@ impl Sound {
     pub fn decode_packet(&self, at: usize) {
         let stream = &self.streams.0[at];
         let mut decoding = lock(&stream.decoding);
-        let Decoding { decoder, packet } = &mut *decoding;
-        let Some(Packet { data, bytes, samples, drop, channels, given }) = *packet else {
+        let Decoding { decoder, packet, stands } = &mut *decoding;
+        let Some(Packet { data, bytes, samples, drop, channels, given, put_off }) = *packet else {
             return;
         };
         let begun = Instant::now();
@@ -188,11 +193,43 @@ impl Sound {
         let anew = stream.anew.swap(false, Relaxed);
         if decoder.as_ref().is_none_or(|decoder| decoder.channels() != channels) {
             *decoder = Decoder::new(RATE, channels).ok();
-        } else if anew && decoder.as_mut().is_some_and(|decoder| decoder.reset_state().is_err()) {
-            *decoder = None;
+            *stands = Some(once::begun(channels));
+        } else if anew {
+            *stands = Some(once::begun(channels));
+            if decoder.as_mut().is_some_and(|decoder| decoder.reset_state().is_err()) {
+                *decoder = None;
+            }
+        }
+        // Has another stream that stood where this one does just had the same packet ([`once`])? (An empty one is none.)
+        let taken = match (*stands, decoder.as_mut()) {
+            (Some(stood), Some(decoder)) if self.once.on && bytes > 0 => Some(self.once.take(stood, data, decoder, samples, put_off, &self.counts)),
+            _ => None,
+        };
+        if taken == Some(Taken::Soon) {
+            // Another thread is at the same: once more behind all other orders, and no waiting. (The stream's lock is given back first.)
+            if let Some(packet) = packet.as_mut() {
+                packet.put_off = true;
+            }
+            std::mem::drop(decoding);
+            add(&self.counts.put_off, 1);
+            self.send_packet(at);
+            return;
         }
         // (An empty packet would be taken for a lost one and made up for; it is a bad one.)
-        let decoded = decoder.as_mut().filter(|_| bytes > 0).and_then(|decoder| decoder.decode(data, FRAMES, samples).ok());
+        let decoded = match taken {
+            Some(Taken::Had(frames, _)) => Some(frames),
+            _ => decoder.as_mut().filter(|_| bytes > 0).and_then(|decoder| decoder.decode(data, FRAMES, samples).ok()),
+        };
+        // Where the decoder stands now. (With the switch off nobody asks; after a bad packet nobody knows.)
+        *stands = match (decoded, taken, decoder.as_ref()) {
+            (Some(_), Some(Taken::Had(_, after)), _) => Some(after),
+            (Some(frames), Some(Taken::Decode(ticket)), Some(decoder)) => Some(self.once.keep(ticket, decoder, &samples[..frames * channels])),
+            (None, Some(Taken::Decode(ticket)), _) => {
+                self.once.leave(ticket);
+                None
+            }
+            _ => None,
+        };
         let frames = match decoded {
             Some(frames) => {
                 samples.copy_within(drop.min(frames) * channels..frames * channels, 0);
@@ -611,6 +648,78 @@ mod tests {
         assert!(samples(stream).unwrap() == vec![0.0; 900 * 2]);
         work(&sound);
         assert_eq!(state(stream), READY);
+    }
+
+    /// Two streams begun together with the same packets, and a third that begins ten packets later with the eleventh. The second takes what the first
+    /// one's decoder made; the third is decoded by itself. Each hears what a decoder of its own makes, to the bit.
+    #[test]
+    fn a_packet_two_streams_have_from_the_same_beginning_is_decoded_once() {
+        let (mut sound, table) = (Sound::new(None), table());
+        sound.once = once::Once::new(true, true);
+        let packets = packets(30, 2, 4);
+        let (whole, later) = (linear(&packets, 2), linear(&packets[10..], 2));
+        let streams = [begin(&sound, &table), begin(&sound, &table), begin(&sound, &table)];
+        results(&sound, &table);
+        for (n, packet) in packets.iter().enumerate() {
+            for (which, from) in [0, 0, 10].into_iter().enumerate().filter(|(_, from)| n >= *from) {
+                // (What a stream does not want of the beginning is its own affair.)
+                let drop = if (which, n) == (1, 5) { 100 } else { 0 };
+                give(&sound, &table, streams[which], packet, drop as u32, 2);
+                work(&sound);
+                results(&sound, &table);
+                let expected = if which == 2 { &later[n - 10] } else { &whole[n] };
+                assert!(samples(streams[which]).unwrap() == expected[drop * 2..], "packet {n} of stream {which}");
+            }
+        }
+        let of = |count: &std::sync::atomic::AtomicU64| count.load(Relaxed);
+        let counts = &sound.counts;
+        assert_eq!((of(&counts.again), of(&counts.spared), of(&counts.elsewhere), of(&counts.put_off), of(&counts.packets)), (30, 30, 20, 0, 80));
+        // Begun anew, the second goes after the first again from the first packet on; after a bad packet it is by itself until it begins anew.
+        // SAFETY: the tests' own.
+        unsafe { set(streams[1], RESETTING) };
+        results(&sound, &table);
+        for (n, packet) in [&packets[0], &packets[1], &vec![1, 2, 0xFF], &packets[2]].into_iter().enumerate() {
+            give(&sound, &table, streams[1], packet, 0, 2);
+            work(&sound);
+            results(&sound, &table);
+            assert_eq!(samples(streams[1]).unwrap().len(), 1920, "{n}");
+        }
+        assert_eq!((of(&counts.again), of(&counts.spared), of(&counts.bad_packets)), (32, 32, 1));
+    }
+
+    /// A packet another thread is at just now is left behind the other orders once; then it is taken, or decoded after all.
+    #[test]
+    fn a_packet_another_thread_has_in_hand_is_come_back_for_once() {
+        let (mut sound, table) = (Sound::new(None), table());
+        sound.once = once::Once::new(true, true);
+        let packets = packets(2, 2, 6);
+        let whole = linear(&packets, 2);
+        let stream = begin(&sound, &table);
+        results(&sound, &table);
+        // The other thread: a decoder of the test's own, which has the packet first.
+        let (mut other, mut made, mut stood) = (Decoder::new(RATE, 2).unwrap(), vec![0.0; FRAMES * 2], once::begun(2));
+        for (n, packet) in packets.iter().enumerate() {
+            let Taken::Decode(ticket) = sound.once.take(stood, &packet[HEAD..], &mut other, &mut made, false, &sound.counts) else {
+                panic!("nobody had packet {n}");
+            };
+            give(&sound, &table, stream, packet, 0, 2);
+            sound.work(sound.crew.take().unwrap());
+            results(&sound, &table);
+            // Nothing is there, and the order is in the list once more.
+            assert!(samples(stream).is_none() && state(stream) == READY);
+            assert_eq!(other.decode(&packet[HEAD..], FRAMES, &mut made), Ok(FRAMES));
+            if n == 0 {
+                // The other is through by the time the order's turn comes: its samples are taken.
+                stood = sound.once.keep(ticket, &other, &made);
+            }
+            sound.work(sound.crew.take().unwrap());
+            assert_eq!(sound.crew.take(), None);
+            results(&sound, &table);
+            assert!(samples(stream).unwrap() == whole[n], "packet {n}");
+        }
+        let of = |count: &std::sync::atomic::AtomicU64| count.load(Relaxed);
+        let counts = &sound.counts;
+        assert_eq!((of(&counts.put_off), of(&counts.again), of(&counts.spared), of(&counts.packets)), (2, 2, 1, 2));
     }
 
     #[test]

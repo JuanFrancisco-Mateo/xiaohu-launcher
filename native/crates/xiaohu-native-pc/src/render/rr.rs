@@ -244,8 +244,145 @@ pub(super) fn makes() -> bool {
     on() && !ELSEWHERE.load(Relaxed)
 }
 
-pub(super) use filters::{frame, off as filters_off};
+pub(super) use filters::off as filters_off;
 use filters::{BACK, OFF, STAY};
+
+/// The engine ended a frame.
+pub(super) fn frame() {
+    filters::frame();
+    if guides_go() {
+        let now = Instant::now();
+        rests(&GUIDES_REST, now, "guides", leave, go);
+        rests(&LIGHT_REST, now, "pictures without sparks", light::leave, light::go);
+    }
+}
+
+// ---- What goes when it makes no pictures ---------------------------------------------------------------------------------------------------
+
+/// `XIAOHU_NATIVE_RR_GUIDES_GO=1` (off by itself until a run has shown it): what we make for it, four guides, two more with glass and mirrored movement, and
+/// two pictures for raw reflections, leaves the card when it makes no pictures any more: 26 to 43 bytes for each point drawn, 40 MiB at 1707x960 and 220 at
+/// 3440x1440. Without it they stay until the game ends, for only a picture of another size lets them go ([`guides`]).
+///
+/// What guarantees that no list reads them then: nobody made a picture with them in [`UNUSED_FRAMES`] frames, they join `left` only while no recorder
+/// has their lock, and they stay there for the five seconds every old size of them has always stayed, for lists on their way.
+const GO: &str = "XIAOHU_NATIVE_RR_GUIDES_GO";
+
+fn guides_go() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(GO);
+        if on {
+            tracing::info!("Ray Reconstruction: what is made for it leaves the card when it makes no pictures ({GO}=1)");
+        }
+        on
+    })
+}
+
+/// So many frames, and so long, without a picture before what was made for it counts as unused.
+const UNUSED_FRAMES: u32 = 30;
+const UNUSED_FOR: Duration = Duration::from_secs(1);
+/// So long a list on its way may still use what was made for it: what `left` has always gone by.
+const LEFT_FOR: Duration = Duration::from_secs(5);
+
+/// What becomes of the pictures of one kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rest {
+    /// None is on the card, or only what [`guides`] lets go itself.
+    Gone,
+    /// They are used; or were not in so many frames, since then.
+    Kept { frames: u32, since: Option<Instant> },
+    /// With those that lists on their way may still use, since then.
+    Left(Instant),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Due {
+    Nothing,
+    /// They join those that lists on their way may still use.
+    Leave,
+    /// Those of them go that no list can use any more.
+    Go,
+}
+
+impl Rest {
+    /// A frame ended; `used`: a picture was made with them in it. What is due stays due until [`Rest::done`] says that it was done.
+    fn frame(&mut self, used: bool, now: Instant) -> Due {
+        if used {
+            *self = Rest::Kept { frames: 0, since: None };
+            return Due::Nothing;
+        }
+        match *self {
+            Rest::Gone => Due::Nothing,
+            Rest::Kept { frames, since } => {
+                let (frames, since) = (frames.saturating_add(1), since.unwrap_or(now));
+                *self = Rest::Kept { frames, since: Some(since) };
+                if frames >= UNUSED_FRAMES && now.saturating_duration_since(since) >= UNUSED_FOR { Due::Leave } else { Due::Nothing }
+            }
+            Rest::Left(since) if now.saturating_duration_since(since) >= LEFT_FOR => Due::Go,
+            Rest::Left(_) => Due::Nothing,
+        }
+    }
+
+    fn done(&mut self, due: Due, now: Instant) {
+        match due {
+            Due::Leave => *self = Rest::Left(now),
+            Due::Go => *self = Rest::Gone,
+            Due::Nothing => {}
+        }
+    }
+}
+
+/// One kind of them: whether a recorder made a picture with them since the last frame ended, and what becomes of them.
+struct Kind {
+    used: AtomicBool,
+    rest: Mutex<Rest>,
+}
+
+static GUIDES_REST: Kind = Kind { used: AtomicBool::new(false), rest: Mutex::new(Rest::Gone) };
+static LIGHT_REST: Kind = Kind { used: AtomicBool::new(false), rest: Mutex::new(Rest::Gone) };
+
+/// A frame ended, for one kind. Neither `leave` nor `go` waits for the lock of what it takes: where a recorder has it they say nothing, and the next frame
+/// asks again.
+fn rests(kind: &'static Kind, now: Instant, what: &str, leave: fn(Instant) -> Option<()>, go: fn(Instant) -> Option<Vec<ID3D12Resource>>) {
+    let used = kind.used.swap(false, Relaxed);
+    let mut rest = held(&kind.rest);
+    let due = rest.frame(used, now);
+    let old = match due {
+        Due::Nothing => return,
+        Due::Leave => leave(now).map(|()| Vec::new()),
+        Due::Go => go(now),
+    };
+    let Some(old) = old else { return };
+    rest.done(due, now);
+    drop(rest);
+    if !old.is_empty() {
+        let mib = |all: Option<[u64; 2]>| all.map_or(0, |[used, _]| used >> 20);
+        let (before, pictures) = (super::card::memory_used(), old.len());
+        drop(old);
+        tracing::info!("Ray Reconstruction: it makes no pictures, so {pictures} of its {what} went: {} -> {} MiB on the card ({GO}=1)", mib(before), mib(super::card::memory_used()));
+    }
+}
+
+/// The guides join those that lists on their way may still use. Nothing: a recorder has them just now.
+fn leave(now: Instant) -> Option<()> {
+    super::reset::at_once(&MADE, |all| {
+        let Some(all) = all else { return };
+        let old: Vec<ID3D12Resource> = all.guides.take().into_iter().flat_map(|g| g.1).chain(all.reflector.take()).chain(all.motion.take()).collect();
+        if !old.is_empty() {
+            all.left.push((now, old));
+        }
+    })
+}
+
+/// Of those, the ones that no list can use any more, to be let go of outside the lock.
+fn go(now: Instant) -> Option<Vec<ID3D12Resource>> {
+    super::reset::at_once(&MADE, |all| {
+        let Some(all) = all else { return Vec::new() };
+        let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut all.left).into_iter().partition(|(since, _)| now.saturating_duration_since(*since) >= LEFT_FOR);
+        all.left = stay;
+        gone.into_iter().flat_map(|(_, old)| old).collect()
+    })
+}
 
 // ---- What it does now ----------------------------------------------------------------------------------------------------------------------
 
@@ -792,6 +929,8 @@ pub(super) struct Before<'a> {
 /// mirrored moves, if that is to be had.
 pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found, render: [u32; 2], before: &Before) -> Result<(Guides, Option<ID3D12Resource>), String> {
     let mut all = held(&MADE);
+    // (Behind the lock: who takes them away for want of use has the lock, too, and sees this at the next frame's end.)
+    GUIDES_REST.used.store(true, Relaxed);
     let all = all.get_or_insert_default();
     all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
     if all.guides.as_ref().is_some_and(|g| g.0 != render) {
@@ -895,6 +1034,53 @@ fn moves(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found
 #[cfg(test)]
 #[path = "rr_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod rest_tests {
+    use super::*;
+
+    #[test]
+    fn what_is_made_for_it_goes_five_seconds_after_it_left_and_never_while_it_is_used() {
+        let began = Instant::now();
+        let ms = |n: u64| began + Duration::from_millis(n);
+        if std::env::var_os(GO).is_none() {
+            assert!(!guides_go(), "off by itself");
+        }
+        // Never used: nothing is ever due, and nobody's lock is asked for.
+        let mut rest = Rest::Gone;
+        assert_eq!((rest.frame(false, began), rest), (Due::Nothing, Rest::Gone));
+        // Used, then not: it leaves after thirty frames and a second, not before either.
+        assert_eq!(rest.frame(true, began), Due::Nothing);
+        for frame in 1..UNUSED_FRAMES {
+            assert_eq!(rest.frame(false, ms(u64::from(frame) * 10)), Due::Nothing, "{frame}");
+        }
+        assert_eq!(rest.frame(false, ms(300)), Due::Nothing, "thirty frames in a third of a second");
+        assert_eq!(rest.frame(false, ms(1_010)), Due::Leave);
+        // A recorder had the lock: it is due again, and nothing changed.
+        assert_eq!(rest.frame(false, ms(1_020)), Due::Leave);
+        rest.done(Due::Leave, ms(1_020));
+        assert_eq!(rest, Rest::Left(ms(1_020)));
+        // Five seconds for lists on their way, from when it left.
+        assert_eq!(rest.frame(false, ms(6_010)), Due::Nothing);
+        assert_eq!([rest.frame(false, ms(6_020)), rest.frame(false, ms(6_030))], [Due::Go, Due::Go]);
+        rest.done(Due::Go, ms(6_030));
+        assert_eq!((rest, rest.frame(false, ms(60_000))), (Rest::Gone, Due::Nothing));
+
+        // Used again while it waits to go: kept, and counted anew. (What left is let go by `guides` itself then.)
+        let mut rest = Rest::Left(began);
+        assert_eq!(rest.frame(true, ms(4_000)), Due::Nothing);
+        assert_eq!(rest, Rest::Kept { frames: 0, since: None });
+        // A picture in every other frame keeps it for good.
+        for frame in 0..400u64 {
+            assert_eq!(rest.frame(frame % 2 == 0, ms(4_000 + frame * 16)), Due::Nothing, "{frame}");
+        }
+        // Two frames that are eight seconds apart are not thirty frames.
+        let mut rest = Rest::Kept { frames: 0, since: None };
+        assert_eq!([rest.frame(false, began), rest.frame(false, ms(8_000))], [Due::Nothing, Due::Nothing]);
+        // No sooner than the old sizes of them have always gone.
+        assert_eq!(LEFT_FOR, Duration::from_secs(5));
+    }
+}
 
 #[cfg(test)]
 mod soft_mask_tests {

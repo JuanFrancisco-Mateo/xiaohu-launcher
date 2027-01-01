@@ -592,6 +592,18 @@ pub(super) fn fg_room_unallocated() -> u64 {
     if FG_LIVE.load(Relaxed) { 0 } else { fg_room_reserved() }
 }
 
+/// Free bytes below which the card is short of memory. `line` is the usual one ([`super::card::SHORT`], or the smaller one of a 4 GB or 6 GB card). With
+/// `fg_room` on it is that and what frame generation has yet to take of the budget `room`, so that what is only kept goes back before it takes it: never
+/// more than half the budget, never less than `line`. Without `fg_room`, and once frame generation holds its memory, it is `line`. (The card's own look
+/// and the file textures' go by the same line. After pull request 25 by JuanFrancisco-Mateo.)
+pub(super) fn short_line(line: u64, room: u64) -> u64 {
+    short_line_with(line, room, fg_room_unallocated())
+}
+
+fn short_line_with(line: u64, room: u64, unallocated: u64) -> u64 {
+    line.max(line.saturating_add(unallocated).min(room / 2))
+}
+
 /// Called when the player confirms `frame_generation` in F1 (`count == 0`: off, `> 0`: 2x..6x).
 pub(super) fn player_chose_fg(count: u32) {
     if KEEP_FULL.load(Relaxed) {
@@ -1078,6 +1090,22 @@ mod tests {
         assert_eq!(soft_reserve(4_096 * MIB), 1_024 * MIB);
         assert_eq!(soft_reserve(7_083 * MIB), 7_083 * MIB / 6);
         assert_eq!(soft_reserve(14_913 * MIB), 14_913 * MIB / 6);
+    }
+
+    #[test]
+    fn a_short_card_counts_the_room_frame_generation_has_not_taken_yet() {
+        let short = super::super::card::SHORT;
+        // Nothing held (`fg_room` off, or frame generation has its memory): the line as it was.
+        assert_eq!(short_line_with(short, 11_132 * MIB, 0), short);
+        // 2560x1440, DLSS 2x: 531 MiB are held free and count as gone already.
+        assert_eq!(short_line_with(short, 11_132 * MIB, 531 * MIB), short + 531 * MIB);
+        // 800 MiB free of a 12 GB card: short with the room held, not short without.
+        assert!(is_short(800 * MIB, short_line_with(short, 11_132 * MIB, 531 * MIB), false) && !is_short(800 * MIB, short, false));
+        // Never more than half the budget, and never less than the usual line.
+        assert_eq!(short_line_with(short, 2_000 * MIB, 918 * MIB), 1_000 * MIB);
+        assert_eq!(short_line_with(short, 1_024 * MIB, 918 * MIB), short);
+        // The smaller line of a 4 GB card is raised in the same way.
+        assert_eq!(short_line_with(384 * MIB, 3_600 * MIB, 262 * MIB), 646 * MIB);
     }
 
     #[test]

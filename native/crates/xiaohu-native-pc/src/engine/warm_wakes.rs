@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 use windows::Win32::System::Threading::{WaitOnAddress, WakeByAddressSingle};
 
 /// `SysDependency::WakeWorkers(pool, count)`.
-const SYSDEP_WAKE: usize = 0x4DA_4240;
-const SYSDEP_WAKE_ENTRY: [u8; 16] =
+pub(super) const SYSDEP_WAKE: usize = 0x4DA_4240;
+pub(super) const SYSDEP_WAKE_ENTRY: [u8; 16] =
     [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6];
 /// Worker sleep site: `mov rcx, [rsi+18h]; call 0x1784d0`.
 const SYSDEP_WAIT: usize = 0x221_C3B9;

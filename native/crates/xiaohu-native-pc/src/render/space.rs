@@ -45,7 +45,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Memory::*;
 use windows::core::{HSTRING, Interface};
 
-use super::cached::Cached;
+use super::cached::{Cached, PART};
 use super::card;
 use super::careful;
 use super::cvv;
@@ -100,6 +100,49 @@ fn tight_heaps() -> bool {
         on
     })
 }
+/// `XIAOHU_NATIVE_SPARSE_FRAMES_COPY=1` (off by itself until a run has shown it): the card's copy of the part of the frames' data the processor reads too
+/// (100 MiB) gets memory in parts of 1 MiB, each when the engine is first done with bytes in it or the card is to write there itself, and keeps it. The job
+/// of a frame sends the lasting data and what a frame took of its three heaps from below, some 17 MiB: the rest of the heaps is asked for by nobody.
+fn sparse_copy() -> bool {
+    #[cfg(test)]
+    if tests::SPARSE_COPY_ON.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_SPARSE_FRAMES_COPY"))
+}
+
+/// Why that copy is made whole all the same. `copies`: the processor does not write the card's memory in place (the copy is ordinary memory then, and what
+/// the card writes goes by another way); `compared`: `XIAOHU_NATIVE_CACHED_LASTING_DIFF` writes to the copy as one piece; `stays`: [`keeps_heaps`].
+fn whole_copy_why(copies: bool, compared: bool, stays: bool) -> Option<&'static str> {
+    if copies {
+        Some("the processor does not write the card's memory in place here")
+    } else if compared {
+        Some("XIAOHU_NATIVE_CACHED_LASTING_DIFF compares it in one piece")
+    } else if stays {
+        Some("on a Radeon nothing the card may read is left without memory (XIAOHU_NATIVE_RADEON_KEEPS_HEAPS=0: not so)")
+    } else {
+        None
+    }
+}
+
+/// `XIAOHU_NATIVE_SPACE_AHEAD_GO_BACK=1` (off by itself until a run has shown it): a heap that was made ahead of need stands in the row of the empty ones
+/// from the start ([`Backing::empty`]), and goes back to the card as they do if nobody took a granule of it. Else only a heap whose last granule went is
+/// in that row, and one that never had any stays for good: it counts as empty, so the reserve is right as long as it is larger than what is made ahead
+/// (48 MiB against 32), but where the holes in other heaps are the reserve (`SPACE_TIGHT_HEAPS`, `FIXED_ROOM_SMALL`) 4 or 8 MiB are to stay and up to 16
+/// or 32 do: 12 to 17 MiB in today's logs of the 8 GB set.
+fn ahead_go_back() -> bool {
+    #[cfg(test)]
+    if tests::AHEAD_GO_BACK_ON.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_SPACE_AHEAD_GO_BACK"))
+}
+
+/// After the card had no memory for a part of that copy, nobody asks again for so long: thousands of stretches a frame would, each with a heap.
+const PARTS_AGAIN: Duration = Duration::from_secs(1);
+
 /// Pacing interval between freeing empty GPU heaps (`XIAOHU_NATIVE_SPACE_PACED_FREE=1`, off by default):
 /// Windows takes ~0.25 ms/MiB to release heaps and blocks card-memory operations meanwhile; freeing one at a time
 /// with a short pause avoids long hitches after fast driving when dozens of heaps empty at once.
@@ -439,7 +482,7 @@ struct Backing {
     heaps: Vec<Tiles>,
     /// Numbers of heaps that are gone.
     vacant: BTreeSet<u32>,
-    /// Heaps whose last granule went, in which frame and when.
+    /// Heaps whose last granule went, in which frame and when. (With [`ahead_go_back`] also those made ahead, from when they were made.)
     empty: VecDeque<(u64, u32, Instant)>,
     /// Heaps nothing leads to any more once the queue has come so far.
     gone: VecDeque<(u64, Heap)>,
@@ -670,6 +713,8 @@ pub(crate) struct Space {
     second_from: u64,
     frame: AtomicU64,
     arena: OnceLock<Arena>,
+    /// Whoever gives parts of the copy of the frames' data their memory, one after the other ([`Space::parts_for`]); and when the card had none for one.
+    parting: Mutex<Option<Instant>>,
     pub(crate) counts: Counts,
 }
 
@@ -723,6 +768,12 @@ pub(crate) struct Counts {
     pub(crate) tight_saved: AtomicU64,
     /// Granules seen from a window that begins earlier.
     pub(crate) earlier: AtomicU64,
+    /// Parts of the copy of the frames' data that got memory late ([`sparse_copy`]); those of them the card had no memory of its own for, which lie beside
+    /// it; how often the card was to write where the copy had none yet; and how often there was no memory at all.
+    pub(crate) copy_parts: AtomicU64,
+    pub(crate) copy_beside: AtomicU64,
+    pub(crate) copy_for_card: AtomicU64,
+    pub(crate) copy_refused: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is atomics and a mutex.
@@ -1003,6 +1054,7 @@ impl Space {
             called: Condvar::new(),
             frame: AtomicU64::new(0),
             arena: OnceLock::new(),
+            parting: Mutex::new(None),
             counts: Counts::default(),
         })
     }
@@ -1290,8 +1342,143 @@ impl Space {
     /// # Safety
     /// See there.
     pub(crate) unsafe fn written_back(&self, at: usize, bytes: usize) -> bool {
+        let Some(c) = self.cached() else { return false };
+        self.copy_there(c, at, bytes);
         // SAFETY: the caller's.
-        self.arena.get().and_then(|b| b.cached.as_ref()).is_some_and(|c| unsafe { c.written_back(at, bytes) })
+        unsafe { c.written_back(at, bytes) }
+    }
+
+    /// With [`sparse_copy`]: whatever part of the card's copy a stretch reaches into has memory from now on, for good. (Else one look.)
+    #[inline]
+    fn copy_there(&self, c: &Cached, at: usize, bytes: usize) {
+        if c.lacks(at, bytes) {
+            self.parts_for(c, at, bytes);
+        }
+    }
+
+    /// The card is to write bytes at a title address itself: a copy, an update, a result of a query or a clock, rows of a texture, an unordered view. In
+    /// the copy of the frames' data nobody may have been done with bytes there before, so with [`sparse_copy`] the place gets its memory now: what is
+    /// written where there is none is lost. (No buffer of the engine's lay in the frames' data in any log, but a view may be placed anywhere.)
+    #[inline]
+    pub(crate) fn card_writes(&self, address: u64, len: u64) {
+        if let Some(a) = self.arena.get()
+            && let Some(c) = &a.cached
+        {
+            let (from, to) = (address.max(a.address), address.saturating_add(len).min(a.address + a.len));
+            if from < to {
+                let (at, bytes) = ((a.cpu + (from - a.address)) as usize, (to - from) as usize);
+                if c.lacks(at, bytes) {
+                    self.counts.copy_for_card.fetch_add(1, Relaxed);
+                    self.parts_for(c, at, bytes);
+                }
+            }
+        }
+    }
+
+    /// Gives the parts of the copy that a stretch reaches into and that have no memory theirs, all in one go.
+    #[cold]
+    fn parts_for(&self, c: &Cached, at: usize, bytes: usize) {
+        let mut refused = self.parting.lock().unwrap_or_else(|e| e.into_inner());
+        // (None: somebody was here first.)
+        let wanting = c.wanting(at, bytes, GRANULE as usize);
+        if wanting.is_empty() || refused.is_some_and(|when| when.elapsed() < PARTS_AGAIN) {
+            return;
+        }
+        *refused = match self.parts_of_copy(c, &wanting) {
+            Ok(()) => None,
+            Err(why) => {
+                // (The frame's job sends its stretches again with every frame: what is lost meanwhile comes with the first one that finds memory.)
+                if self.counts.copy_refused.fetch_add(1, Relaxed) < 8 {
+                    tracing::error!(why, parts = wanting.len(), "PC renderer: no memory for parts of the frames' data on the card: it reads noughts there for now");
+                }
+                Some(Instant::now())
+            }
+        };
+    }
+
+    /// Puts memory behind parts of the copy (each with its granules): rows of granules out of the heaps made ahead for buffers, which never go back, as the
+    /// copy in one piece never does. A part is told of only when the card has its memory in every window that shows it: the lists that read it may be
+    /// with a queue already, behind the count the frame's job writes after its copies, and no queue waits for the mapper on their behalf.
+    fn parts_of_copy(&self, c: &Cached, wanting: &[(usize, usize)]) -> Result<(), String> {
+        let arena = self.arena.get().ok_or("no arena")?;
+        // (The copy is of the block's last granules.)
+        let first = arena.address / GRANULE + arena.len.div_ceil(GRANULE) - c.len() as u64 / GRANULE;
+        let begins_in = arena.address / STEP;
+        let mut b = self.lock();
+        let (mut found, mut runs, mut why) = (Vec::with_capacity(wanting.len()), Runs::default(), None);
+        for &(part, count) in wanting {
+            let from = first + (part * PART) as u64 / GRANULE;
+            // (It has a row already if its mapping failed.)
+            let had = b.places.get(&from).copied();
+            let row = match had {
+                Some(row) => row,
+                None => match self.row_for_copy(&mut b, count) {
+                    Ok(row) => row,
+                    Err(e) => {
+                        why = Some(e);
+                        break;
+                    }
+                },
+            };
+            let cpu = b.heaps[row.0 as usize].there().cpu + row.1 as usize * GRANULE as usize;
+            // SAFETY: granules nobody else has, of a heap that is mapped for good. (A heap whose granules are dealt out is not made nought.)
+            unsafe { zero_copy_heap(cpu, count * GRANULE as usize) };
+            for (g, place) in (0..count as u32).map(|t| (from + u64::from(t), (row.0, row.1 + t))) {
+                b.places.insert(g, place);
+                // (In the window the block begins in, in its own if that is another, and wherever else somebody looked at it before.)
+                runs.add(begins_in, 0, (g - begins_in * PER) as u32, place);
+                if g / PER != begins_in {
+                    runs.add(g / PER, 0, (g % PER) as u32, place);
+                }
+                for &(n, _) in b.second.as_ref().and_then(|s| s.at.get(&g)).into_iter().flatten() {
+                    runs.add(self.second_from / STEP, 0, (self.second_from % STEP / GRANULE) as u32 + n, place);
+                }
+                for (step, earlier, to) in self.seen_earlier(g) {
+                    runs.add(step, earlier, to, place);
+                }
+            }
+            found.push((part, cpu));
+        }
+        let mapped = self.map(&mut b, runs.0);
+        if b.free.len() < low() && self.worker.load(Acquire) {
+            self.called.notify_one();
+        }
+        drop(b);
+        mapped?;
+        self.mapper.settle();
+        for &(part, cpu) in &found {
+            c.part_is_at(part, cpu);
+        }
+        self.counts.copy_parts.fetch_add(found.len() as u64, Relaxed);
+        why.map_or(Ok(()), Err)
+    }
+
+    /// A row of `count` granules for a part of that copy, counted as taken: out of a heap whose granules are dealt out, a new one if none has such a row
+    /// free, and if the card has no heap left, ordinary memory, which it reads over the bus.
+    fn row_for_copy(&self, b: &mut Backing, count: usize) -> Result<(u32, u32), String> {
+        let bytes = count as u64 * GRANULE;
+        let mut row = b.take_contiguous(count);
+        if row.is_none()
+            && bytes <= self.dealt
+            && let Ok(heap) = self.heap_to_deal()
+        {
+            self.deal(b, heap);
+            self.counts.at_once.fetch_add(1, Relaxed);
+            row = b.take_contiguous(count);
+        }
+        let row = match row {
+            Some(row) => row,
+            None => {
+                let heap = self.heap_of(bytes, cvv::ORDINARY, D3D12_HEAP_FLAG_NONE)?;
+                self.counts.beside.fetch_add(bytes, Relaxed);
+                self.counts.copy_beside.fetch_add(1, Relaxed);
+                b.heaps.push(Tiles::whole(heap));
+                (b.heaps.len() as u32 - 1, 0)
+            }
+        };
+        b.heaps[row.0 as usize].used += count as u32;
+        self.counts.backed.fetch_add(bytes, Relaxed);
+        Ok(row)
     }
 
     /// The same for a large stretch in which others may be at work ([`Cached::written_back_whole`]).
@@ -1300,6 +1487,7 @@ impl Space {
     /// See there.
     pub(crate) unsafe fn written_back_whole(&self, at: usize, bytes: usize) {
         if let Some(c) = self.cached() {
+            self.copy_there(c, at, bytes);
             // SAFETY: the caller's.
             unsafe { c.written_back_whole(at, bytes) };
         }
@@ -1311,6 +1499,7 @@ impl Space {
     /// See there.
     pub(crate) unsafe fn written_back_lasting(&self, at: usize, bytes: usize) {
         if let Some(c) = self.cached() {
+            self.copy_there(c, at, bytes);
             // SAFETY: the caller's.
             unsafe { c.written_back_lasting(at, bytes) };
         }
@@ -1593,19 +1782,48 @@ impl Space {
     fn show_locked(&self, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
         let end = address + len.max(1);
         let blocks = self.counts.shows.load(Relaxed) as usize;
+        // A heap in parts says through which of its blocks these bytes are shown ([`pieces::block`]): that one and no other, however many have them.
+        let part = pieces::block(address as usize, end as usize);
+        let is_it = |s: &Shown| match &part {
+            Some(part) => (s.from, s.to) == (part.from as u64, part.to as u64),
+            None => s.from <= address && end <= s.to,
+        };
         // (Opened already, while the card had memory of its own for these bytes.)
-        if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
-            self.lies_in(n, address, end);
-            return Ok(());
+        let n = match self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| is_it(s))) {
+            Some(n) => n,
+            None => {
+                let cell = self.shown.get(blocks).ok_or("too many blocks of the title's memory")?;
+                let made = self.open(address, end, asks, part.as_ref())?;
+                let (from, to) = (made.from, made.to);
+                let _ = cell.set(made);
+                self.counts.shows.fetch_add(1, Relaxed);
+                self.counts.shown.fetch_add(to - from, Relaxed);
+                blocks
+            }
+        };
+        if let Some(part) = &part {
+            if part.news {
+                self.takes_over(n, part.from as u64, part.to as u64);
+            }
+            pieces::stands(part, address as usize, end as usize);
         }
-        let cell = self.shown.get(blocks).ok_or("too many blocks of the title's memory")?;
-        let made = self.open(address, end, asks)?;
-        let (from, to) = (made.from, made.to);
-        let _ = cell.set(made);
-        self.counts.shows.fetch_add(1, Relaxed);
-        self.counts.shown.fetch_add(to - from, Relaxed);
-        self.lies_in(blocks, address, end);
+        self.lies_in(n, address, end);
         Ok(())
+    }
+
+    /// Block `n` covers narrower blocks of the same memory, parts of a heap ([`pieces`]): what was shown through those between `from` and `to` is
+    /// shown through it from now on. Whatever lay in one of them lies in this one, at the same bytes; so an address there leads to all of what it
+    /// names as before, and what lies in two of them now has one block ([`Self::backed`] asks whether its bytes end in the block of the first). The
+    /// narrower ones stay open: who has the card's address of something in them still has the same memory. (Under the lock, as all that changes it.)
+    fn takes_over(&self, n: usize, from: u64, to: u64) {
+        for g in from / GRANULE..to.div_ceil(GRANULE) {
+            let Some(p) = self.part(g / PER) else { continue };
+            let at = &p.shown_at[(g % PER) as usize];
+            let now = at.load(Relaxed);
+            if now & BLOCK != 0 && now & BLOCK != n as u16 + 1 {
+                at.store(now & !BLOCK | (n as u16 + 1), Release);
+            }
+        }
     }
 
     /// These bytes are those of block `n` of the title's memory from now on, but for the granules the card has memory of its own for. As far as
@@ -1622,10 +1840,15 @@ impl Space {
         }
     }
 
-    /// Opens the title's memory with these bytes in it for the card.
-    fn open(&self, address: u64, end: u64, asks: &dyn std::fmt::Debug) -> Result<Shown, String> {
+    /// Opens the title's memory with these bytes in it for the card. `part`: the block of a heap in parts they are shown through, which is a piece
+    /// as any other here: opened when it was new, and let go until now.
+    fn open(&self, address: u64, end: u64, asks: &dyn std::fmt::Debug, part: Option<&pieces::Shows>) -> Result<Shown, String> {
         let device: ID3D12Device13 = self.device.cast().map_err(err("a device that opens memory in place"))?;
-        let (from, to, heap, opened) = match pieces::around(address as usize) {
+        let piece = match part {
+            Some(part) => Some(pieces::Piece { from: part.from, to: part.to, heap: Some(part.heap.clone()) }),
+            None => pieces::around(address as usize),
+        };
+        let (from, to, heap, opened) = match piece {
             Some(piece) if end > piece.to as u64 => return Err(format!("bytes in two pieces of the title's memory at {address:#x}, {} bytes", end - address)),
             Some(pieces::Piece { from, to, heap: Some(heap) }) => {
                 // (It was opened when it was new, and let go until somebody wants to see it.)
@@ -1929,7 +2152,12 @@ impl Space {
         if more {
             let heap = promise::again_in_words(|| self.heap_to_deal(), || ())?;
             self.counts.ahead.fetch_add(1, Relaxed);
-            self.deal(&mut self.lock(), heap);
+            let mut b = self.lock();
+            let n = self.deal(&mut b, heap);
+            if ahead_go_back() {
+                // (As one whose last granule went just now. Under the lock: the frames in that row go up from first to last.)
+                b.empty.push_back((self.frame.load(Relaxed), n, Instant::now()));
+            }
         }
         Ok(true)
     }
@@ -2237,7 +2465,20 @@ impl Space {
         let cpu = heaps[0].1.cpu;
         // (All of it the card's: nothing is left that would need a copy there.)
         let (card, own) = if on_card == tiles * GRANULE { (tiles, 0) } else { (card, own) };
-        let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
+        // (Its memory may come as it is needed: [`Self::parts_of_copy`].)
+        let sparse = own != 0
+            && sparse_copy()
+            && match whole_copy_why(self.copies, super::cached::lasting_diff_mode() != 0, keeps_heaps())
+                // (A part is one row of granules in a heap of the buffers': where those are smaller than a part, every part would lie in ordinary memory.)
+                .or_else(|| (self.dealt < PART as u64).then_some("a heap for buffers is smaller than a part of it (XIAOHU_NATIVE_PC_RENDER_BUFFER_HEAP)"))
+            {
+                None => true,
+                Some(why) => {
+                    tracing::info!("PC renderer: the card's copy of the frames' data is made whole: {why} (XIAOHU_NATIVE_SPARSE_FRAMES_COPY=1)");
+                    false
+                }
+            };
+        let copy = (own != 0 && !sparse).then(|| self.heap(own * GRANULE)).transpose()?;
         // (A new heap is to be nought, but now and then the driver gives one with what lay in another of this process's before. The copy goes to the card
         // in whole lines, with what the engine said nothing of.)
         if zero_copy_heap_on()
@@ -2249,9 +2490,16 @@ impl Space {
         let want_watch = watch_off.is_none() && watched_why.is_none();
         // SAFETY: two mappings that stay (below), on 64 KiB each; the copy is nought, and the engine's own is what it is from the start.
         let cached = copy.as_ref().map(|c| unsafe { Cached::new_with_watch(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize, want_watch) });
+        // SAFETY: as above; the copy has no place yet, and nothing goes to a part of it before that has one.
+        let in_parts = || unsafe { Cached::new_with_watch(cpu + (card * GRANULE) as usize, 0, (own * GRANULE) as usize, want_watch) }.in_parts();
+        let cached = cached.or_else(|| sparse.then(in_parts));
+        if sparse {
+            tracing::info!("PC renderer: the card's copy of the frames' data ({} MiB) gets its memory part by part (XIAOHU_NATIVE_SPARSE_FRAMES_COPY=1)", (own * GRANULE) >> 20);
+        }
         if let Some(c) = &cached {
             let mib = (own * GRANULE) >> 20;
             if c.write_watch_active() {
+                crate::engine::parts::LASTING_WATCH.is_there("of the lasting data only the pages somebody wrote to go to the card");
                 tracing::info!("PC renderer: lasting data uses MEM_WRITE_WATCH ({mib} MiB; XIAOHU_NATIVE_CACHED_LASTING_WATCH=1)");
             } else {
                 let why = watch_off.or(watched_why).unwrap_or("ResetWriteWatch failed");
@@ -2264,8 +2512,16 @@ impl Space {
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
         let begins_in = address / STEP;
+        if sparse {
+            // (Nothing of a copy in parts is mapped here, and mapping is what makes a window. Behind a seam the copy's own window is asked for at once all
+            // the same: [`Self::va`] and [`Self::place`] say nothing where there is none, and memory is said to stand behind these bytes.)
+            for step in begins_in..=(address + len - 1) / STEP {
+                self.window_from(step, 0)?;
+            }
+        }
         let mut over_seam = Runs::default();
-        for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
+        // (A copy in parts has no memory yet, so no place in the books and nothing in the windows: there the card reads noughts, as in a new copy.)
+        for (heap, tile, count) in [(first, 0, card), (second, card, if sparse { 0 } else { own })].into_iter().filter(|(.., count)| *count != 0) {
             runs.push(Run { window: begins_in, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: 0, tiles: count as u32 });
             for t in 0..count {
                 let (g, place) = (from + tile + t, (heap, t as u32));
@@ -2978,7 +3234,13 @@ impl Space {
             c.earlier.load(Relaxed)
         )
             + &self.arena.get().map_or(String::new(), |b| {
-                let cached = b.cached.as_ref().map_or(String::new(), |c| format!(", the last {} MiB with a copy on the card: {}", c.len() >> 20, c.line()));
+                let late = match [&c.copy_parts, &c.copy_beside, &c.copy_for_card, &c.copy_refused].map(|n| n.load(Relaxed)) {
+                    [0, _, _, 0] => String::new(),
+                    [parts, beside, for_card, refused] => format!(
+                        " ({parts} parts got memory late, {beside} of them beside the card; the card was to write {for_card} times where there was none yet; {refused} times none was to be had)"
+                    ),
+                };
+                let cached = b.cached.as_ref().map_or(String::new(), |c| format!(", the last {} MiB with a copy on the card: {}{late}", c.len() >> 20, c.line()));
                 format!("; the frames' data: {} MiB of the card's and {} MiB of ordinary memory{cached}", b.on_card >> 20, (b.len - b.on_card) >> 20)
             })
             + "; "
@@ -4571,6 +4833,56 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
+    /// A heap of the engine's in parts (`XIAOHU_NATIVE_PC_HEAP_PARTS`, [`pieces`]): the card is shown the part something lies in and no more; what lies
+    /// in two parts is shown through both as one block, which takes over what either had; what no pair has room for, through the whole heap. Whatever
+    /// address of the card's somebody had before still shows the same memory. (It also says whether this card opens the same memory several times.)
+    #[test]
+    fn a_heap_in_parts_is_shown_part_by_part_and_what_lies_in_two_through_a_wider_block() {
+        const PART: u64 = pieces::PART as u64;
+        let Some(gpu) = Gpu::get() else { return };
+        pieces::open_with(&gpu.device).expect("a device that opens memory");
+        let space = Space::new(&gpu.device).expect("the space");
+        let bytes = 5 * PART + (4 << 20);
+        let heap = pieces::in_parts(bytes as usize).expect("a heap") as u64;
+        assert!(pieces::block(heap as usize, heap as usize + 8).is_some(), "this card does not open the same memory more than once: the heap is one piece");
+        let show = |address, len| space.show(address, len, Wants::Always("a test"));
+        // The card writes a word at one of its addresses, and the processor finds it in the heap.
+        let written = |va: u64, address: u64, value: u32| {
+            // SAFETY: a write into a live buffer over memory of this test's, which is read then.
+            unsafe {
+                gpu.run(|l| l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va, Value: value }, None));
+                (address as *const u32).read_volatile() == value
+            }
+        };
+        // Something in the second part: that part alone, up to its end.
+        let alone = heap + PART + 4096;
+        assert_eq!((show(alone, 256), space.room(alone), space.is_shown(heap), space.is_shown(heap + 2 * PART)), (Ok(true), PART - 4096, false, false));
+        let va_alone = space.va(alone);
+        assert!(written(va_alone, alone, 0x1111_0001));
+        // Something that begins in the second part and ends in the third: the two as one block, which has what the second had.
+        let across = heap + 2 * PART - 512;
+        assert!(!space.backed(across, 1024));
+        assert_eq!((show(across, 1024), space.room(across), space.room(alone)), (Ok(true), PART + 512, 2 * PART - 4096));
+        assert!(space.backed(across, 1024));
+        let va_across = space.va(across);
+        assert!(written(va_across, across, 0x2222_0002) && written(va_across + 512, across + 512, 0x2222_0003));
+        // The address the card had of the part still shows the same memory, and so does the one it gets now.
+        assert!(space.va(alone) != va_alone && written(va_alone, alone, 0x1111_0004) && written(space.va(alone), alone, 0x1111_0005));
+        // What comes to either of the two later is shown through the pair; another part and the last, short one through themselves.
+        let later = heap + 3 * PART - 64;
+        assert_eq!((show(later, 64), space.room(later)), (Ok(true), 64));
+        assert_eq!((show(heap + 4 * PART + 256, 8), space.room(heap + 4 * PART + 256)), (Ok(true), PART - 256));
+        assert_eq!((show(heap + 5 * PART + 8, 8), space.room(heap + 5 * PART + 8)), (Ok(true), (4 << 20) - 8));
+        assert_eq!(space.counts.shows.load(Relaxed), 4, "one part, the pair, two parts");
+        // Something that begins in the pair and ends behind it: no pair has room for that, so the whole heap, for everything from now on.
+        let wide = heap + 3 * PART - 128;
+        assert_eq!((show(wide, 256), space.room(wide), space.room(alone), space.room(later)), (Ok(true), bytes - (3 * PART - 128), bytes - (PART + 4096), bytes - (3 * PART - 64)));
+        assert!(written(space.va(wide) + 128, wide + 128, 0x3333_0006) && written(va_across, across, 0x2222_0007) && written(va_alone, alone, 0x1111_0008));
+        assert_eq!((show(heap + 8, 8), space.room(heap + 8), space.counts.shows.load(Relaxed)), (Ok(true), bytes - 8, 5));
+        assert_eq!(space.counts.by_address.load(Relaxed), 0);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     /// Others are at work in the title's memory while it is opened for the card. (By its address it would lose some of what they write to the
     /// first bytes of its pages just then: a hundred and more of these counts for each block.)
     #[test]
@@ -4792,6 +5104,145 @@ mod tests {
         // SAFETY: writable test buffer of exact length.
         unsafe { zero_copy_heap(buf.as_mut_ptr() as usize, buf.len()) };
         assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    thread_local! {
+        pub(super) static AHEAD_GO_BACK_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Heaps made ahead that nobody took a granule of: without the switch they stay whatever the reserve is; with it they go as those that ran empty do.
+    #[test]
+    fn heaps_made_ahead_that_were_never_used_go_back_when_asked() {
+        if std::env::var_os("XIAOHU_NATIVE_SPACE_AHEAD_GO_BACK").is_none() {
+            assert!(!ahead_go_back());
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        // (What is made ahead, how many are in the row of the empty ones, and how many went.)
+        let run = |on: bool, tight: bool| {
+            let was = (AHEAD_GO_BACK_ON.replace(on), TIGHT_HEAPS_ON.replace(tight));
+            let space = Space::new(&gpu.device).expect("the space");
+            space.worker.store(true, Release);
+            let work = || while space.round(false).expect("a round") {};
+            let frames = |n: u64| (0..n).for_each(|_| space.frame());
+            work();
+            let ahead = (low() as u64 * GRANULE).div_ceil(HEAP);
+            if tight {
+                // All that was made ahead is taken and four more, and as many are made ahead again. Then of sixteen heaps all but a granule is let go:
+                // 15 MiB of holes, beside which 4 MiB of empty heaps are to stay.
+                let (a, taken) = (3u64 << 30, ahead + 4);
+                space.hold(a, taken * HEAP).expect("held");
+                work();
+                (4..taken).for_each(|heap| space.let_go(a + heap * HEAP + GRANULE, HEAP - GRANULE));
+            }
+            // (Long enough for one that was spared once to have its turn again, and for the queue to have come by.)
+            frames(FRAMES + 3 * KEPT);
+            gpu.run(|_| {});
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            frames(1);
+            work();
+            let c = &space.counts;
+            let found = [c.ahead.load(Relaxed), c.at_once.load(Relaxed), space.lock().empty.len() as u64, c.heaps_gone.load(Relaxed)];
+            let said = gpu.complaints();
+            assert!(said.is_empty(), "{said:?}");
+            AHEAD_GO_BACK_ON.set(was.0);
+            TIGHT_HEAPS_ON.set(was.1);
+            found
+        };
+        // As large as ever, the reserve is more than what is made ahead: nothing goes either way, but with the switch they are in the row.
+        let ahead = (LOW as u64 * GRANULE).div_ceil(HEAP);
+        assert_eq!([run(false, false), run(true, false)], [[ahead, 0, 0, 0], [ahead, 0, ahead, 0]]);
+        // Tight: 16 made ahead twice and never used the second time. 12 of them are too many, and go only with the switch; none is made again for them.
+        let ahead = (LOW_TIGHT as u64 * GRANULE).div_ceil(HEAP);
+        assert_eq!([run(false, true), run(true, true)], [[2 * ahead, 4, 0, 0], [2 * ahead, 4, 4, ahead - 4]]);
+    }
+
+    thread_local! {
+        pub(super) static SPARSE_COPY_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn the_copy_of_the_frames_data_is_whole_unless_parts_are_asked_for_and_can_be() {
+        if std::env::var_os("XIAOHU_NATIVE_SPARSE_FRAMES_COPY").is_none() {
+            assert!(!sparse_copy());
+        }
+        assert_eq!(whole_copy_why(false, false, false), None);
+        for (copies, compared, stays, word) in [(true, false, false, "in place"), (false, true, false, "LASTING_DIFF"), (false, false, true, "Radeon"), (true, true, true, "in place")] {
+            assert!(whole_copy_why(copies, compared, stays).is_some_and(|why| why.contains(word)), "{copies} {compared} {stays}");
+        }
+    }
+
+    /// With the switch memory comes behind the copy where the engine is done with bytes or the card is to write, in every window that shows the place, and
+    /// nowhere else.
+    #[test]
+    fn the_copy_of_the_frames_data_gets_memory_part_by_part() {
+        const MIB: u64 = 1 << 20;
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        if let Some(why) = whole_copy_why(space.copies, crate::render::cached::lasting_diff_mode() != 0, keeps_heaps()) {
+            return println!("not here: {why}");
+        }
+        // What the processor only writes, then three parts of the copy and a short one. The seam of two windows lies in the middle of the second part.
+        let (read, own) = (4 * MIB, 3 * MIB + 5 * GRANULE);
+        let (seam, len) = (3u64 << 34, read + own);
+        let address = seam - read - MIB - MIB / 2;
+        let was = SPARSE_COPY_ON.replace(true);
+        let made = space.arena(address, len, GRANULE, read);
+        SPARSE_COPY_ON.set(was);
+        let cpu = made.expect("the arena");
+        if space.cached().is_none() {
+            return println!("all of it is the card's here");
+        }
+        // No heap for the copy: the block alone, and nothing of the copy in the books.
+        let copy_at = address + read;
+        let in_books = || space.lock().places.keys().filter(|&&g| g * GRANULE >= copy_at).count() as u64;
+        assert_eq!((space.counts.heaps.load(Relaxed), in_books()), (len, 0));
+        let all = bytes_of(5, own as u32);
+        // SAFETY: inside the block, which is mapped for good.
+        unsafe { std::ptr::copy_nonoverlapping(all.as_ptr(), (cpu + read as usize) as *mut u8, all.len()) };
+        let seen = |at: u64, n: u64| {
+            let (window, place) = space.place(copy_at + at).expect("a window");
+            gpu.read_buffer(window, place, n)
+        };
+        let is = |at: u64, n: u64| seen(at, n) == all[at as usize..(at + n) as usize];
+        let parts = || space.counts.copy_parts.load(Relaxed);
+        let for_card = || space.counts.copy_for_card.load(Relaxed);
+        // Nobody was done with anything: the card reads noughts, as in a new copy.
+        assert!([8, MIB + 100, own - 64].into_iter().all(|at| seen(at, 64) == [0u8; 64]));
+        // A piece of the second part: that part has memory, with the piece in it and nothing else.
+        // SAFETY: memory of the block, here and below.
+        assert!(unsafe { space.written_back(cpu + (read + MIB + 100) as usize, 1000) });
+        assert!(parts() == 1 && is(MIB + 100, 1000) && seen(MIB + 2000, 64) == [0u8; 64] && seen(2 * MIB - 64, 64) == [0u8; 64]);
+        assert_eq!(in_books(), MIB / GRANULE);
+        // All of that part, which lies over the seam: read through the window the block begins in, and behind the seam through that one's own.
+        unsafe { space.written_back_whole(cpu + (read + MIB) as usize, MIB as usize) };
+        assert!(parts() == 1 && is(MIB, MIB) && is(MIB + MIB / 2 + 4096, 64));
+        // The lasting data, over the third part and the short one: both in one go. Before it nothing.
+        unsafe { space.written_back_lasting(cpu + (read + 2 * MIB + MIB / 2) as usize, (own - 2 * MIB - MIB / 2) as usize) };
+        assert!(parts() == 3 && is(2 * MIB + MIB / 2, 64) && is(own - 64, 64) && seen(2 * MIB + 8, 64) == [0u8; 64]);
+        // What the card is to write elsewhere is nothing to the copy.
+        space.card_writes(address + 8, 16);
+        space.card_writes(address - 100, 50);
+        assert_eq!((parts(), for_card()), (3, 0));
+        // The card is to write into the first part, which has nothing, and has no heap left: the part lies beside the card, and what the card writes is
+        // there.
+        assert!(seen(8, 64) == [0u8; 64]);
+        LEFT.set(Some(0));
+        space.card_writes(copy_at + 8, 16);
+        LEFT.set(None);
+        assert_eq!([parts(), for_card(), space.counts.copy_beside.load(Relaxed), space.counts.at_once.load(Relaxed)], [4, 1, 1, 3]);
+        let (window, place) = space.place(copy_at + 8).map(|(w, at)| (w.clone(), at)).expect("a window");
+        gpu.write_buffer(&window, place, &[7u8; 16]);
+        assert!(seen(8, 16) == [7u8; 16] && seen(24, 64) == [0u8; 64]);
+        // What the engine is done with there comes beside it. And all of the copy has memory now.
+        unsafe { space.written_back(cpu + (read + 4096) as usize, 64) };
+        assert!(is(4096, 64) && seen(8, 16) == [7u8; 16]);
+        space.card_writes(copy_at, own);
+        assert_eq!((parts(), for_card(), in_books()), (4, 1, own / GRANULE));
+        let said = space.line();
+        println!("{said}");
+        assert!(said.contains("4 of the copy's 4 parts of 1 MiB have memory, 0 were never needed"), "{said}");
+        assert!(said.contains("(4 parts got memory late, 1 of them beside the card; the card was to write 1 times where there was none yet; 0 times none"), "{said}");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     thread_local! {

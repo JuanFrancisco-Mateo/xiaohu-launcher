@@ -93,7 +93,9 @@ pub(super) fn tick(s: &mut State, fresh_keys: &[u8], fresh_actions: u32) -> bool
     if first {
         take(s);
         super::bench_mods::take(s);
+        super::tune::take(s);
     }
+    super::tune::shows(s);
     false
 }
 

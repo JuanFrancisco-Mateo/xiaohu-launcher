@@ -376,12 +376,18 @@ impl Programs {
     }
 
     /// Makes what runs usually draw with ([`super::usual`]), as far as the room of [`Self::ahead`] goes, behind the `before` of this PC's own runs.
-    /// How many that are, and how many of the list had none on disk or no room any more. `ram`: what the PC has.
+    /// How many that are, and how many of the list had none on disk or no room any more (where there is no room at all nobody looks on disk, and all of
+    /// them count as the latter). `ram`: what the PC has.
     pub(crate) fn usual(&self, before: &[Wanted], ram: Option<crate::system::ram::Ram>) -> [usize; 3] {
         let limit = usual_limit(self.pipelines.most(), complete_at_start(), mirrors_ahead_on(), nearly_all);
         let room = limit.saturating_sub(before.len()).min(super::usual::room(ram));
         let mut all = super::usual::wanted(before);
         let listed = all.len();
+        // (No room at all: not one of them comes in, and to look each up is to put its recipe together for nothing. A player's log of 31 Dec 2026, by the
+        // author of pull request 24: 136 ms of a start for 2,856 of them, with 6,197 drawn with and 6,144 that may come in.)
+        if room == 0 {
+            return [0, 0, listed];
+        }
         // (One that is not on disk would be compiled beside the game. That is for the step before play.)
         all.retain(|(of, quad)| self.pipelines.missing(of, *quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing));
         let there = all.len();
@@ -916,6 +922,34 @@ mod tests {
         // Without MIRRORS_AHEAD, all 4,096 slots go to ahead/usual.
         assert_eq!(ahead_limit(small, true, false, false, || false, || false), 4_096);
         assert_eq!(usual_limit(small, true, false, || false), 4_096);
+    }
+
+    /// (After pull request 24. Without a card that has D3D12 it says nothing, as the other tests with a device.)
+    #[test]
+    fn the_usual_list_is_not_looked_up_where_no_room_is_left() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::Programs;
+        use crate::render::desc::Pipeline;
+        use crate::render::pack::tests::pack;
+        use crate::render::pipelines::Pipelines;
+
+        let Some(device) = crate::d3d::tests::device() else { return };
+        let pipelines = Pipelines::new(&device, Arc::new(pack("usual-room", &[])), 1).unwrap();
+        let programs = Programs::new(pipelines, Box::new(|_| None), Duration::from_secs(5));
+        // (A list as long as what may stay leaves no room for the one of `usual.bin`.)
+        let most = programs.pipelines.most();
+        let before: Vec<(Pipeline, bool)> =
+            (0..most as u64).map(|h| (Pipeline { compute: Some(h + 1), mesh: None, vertex: None, pixel: None, graphics: None }, false)).collect();
+        // (None where `XIAOHU_NATIVE_USUAL_LIST=0` holds for this PC: then there is nothing to look up either way.)
+        let listed = crate::render::usual::wanted(&before).len();
+        // Not one of them is looked up: with a pack that has nothing each would count as "not on disk", the second number.
+        assert_eq!(programs.usual(&before, None), [0, 0, listed]);
+        let s = programs.pipelines.stats();
+        assert_eq!((s.made, s.waiting), (0, 0));
+        // With room they are looked up as ever, and this pack has none of them.
+        assert_eq!(programs.usual(&[], None), [0, crate::render::usual::wanted(&[]).len(), 0]);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 // ambient.rs (GPL-3.0-or-later; `sky_map`, `miss_meter` and `reflect_light_indoor` there), fitted to the cells and points of estimate.hlsl, which is taken in
 // whole: its own programs are made as before.
 //
-//   dxc -HV 2018 -T cs_6_6 -E <entry> -Fo estimate_<entry>.dxil estimate_open.hlsl      for open_sky, sky_meter, reflect_open and
-//   raise_open
+//   dxc -HV 2018 -T cs_6_6 -E <entry> -Fo estimate_<entry>.dxil estimate_open.hlsl      for open_sky, sky_meter, reflect_open,
+//   raise_open, sky_cover and sky_cover_wide
 //
 // Without rays the engine gives every ray of reflections that found nothing the sky's light, in a cellar too: up to 300 where the room has 0.05. But the
 // light it resolves from its probes has the sky in it only where the sky is seen from: about three times what the surfaces around send out under the open
@@ -16,8 +16,181 @@
 // How many times as bright as the picture what the rays without a hit bring is, over the last frames; in w whether the cells above are there.
 #define SKY_SAID (SKY_AT + CELLS)
 
+// One a point, behind those of estimate_shine.hlsl, for what covers the sky (`XIAOHU_NATIVE_SKY_GUARD`): in x what `sky_cover` found in this frame (the
+// share of the sky that is covered, or -1 where this picture cannot tell), in y that made wide and held over the frames (`sky_cover_wide`), in z how far
+// the point was then, in w whether y is there.
+#define GUARD_AT (MORE + 1 + 3 * PX * PY + CELLS + 1 + PX * PY)
+// `count` as bits, for `reflect_open` and `raise_open`: 1 where the sky's part is held down under a cover.
+#define GUARDS 1u
+// How much of the sky's light a full cover takes. (Not all: what is beside the picture may be open.)
+static const float GUARD = 0.9;
+// With the guard, how much of the engine's own light is kept in the open: without rays it was a fifth to a third brighter and bluer than rays have it in
+// shade (a house's front, sand; 1 Jan 2027).
+static const float OPEN_KEPT = 0.8;
+// How much of the engine's light is new in a frame; the rest is what we wrote the frame before. (With a tenth here, four fifths came to 0.61 in a street's
+// shade, which a twenty-fifth explains: 1 Jan 2027, city-0.)
+static const float BLEND = 0.04;
+// A cover is this far above the place (metres): a girder's web has the deck right above it; farther is the top of a tower across the street, where the
+// engine's light was right.
+static const float COVER_LOW = 0.3;
+static const float COVER_HIGH = 14.0;
+// A cover has to be broad: seven columns, three metres apart, and more than two thirds of them covered. One palm's crown, a trunk, a lamp or a wire is none.
+#define COLUMNS 7
+static const float APART = 3.0;
+// Places up a column.
+#define UP 10
+
 float bright(float3 c) { return dot(max(c, 0.0), LUMA); }
 float3 sound(float3 c) { return any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0); }
+
+// The share of the sky that is covered at a surface `z` away, between the four points around: `g0` the first of them, `f` how far towards the next.
+float covered(int2 g0, float2 f, float z) {
+    float sum = 0.0, all = 0.0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        uint of = uint(q.y * PX + q.x);
+        float4 said = points[GUARD_AT + of];
+        if (said.w <= 0.0) continue;
+        float wgt = ((k & 1 ? f.x : 1.0 - f.x) * (k >> 1 ? f.y : 1.0 - f.y) + 1e-3) * at_depth(points[OTHER_Z + of].x, z);
+        sum += wgt * said.y;
+        all += wgt;
+    }
+    return all > 1e-9 ? saturate(sum / all) : 0.0;
+}
+
+// What the picture shows above one place `foot` (`up`: which way is up there; `wall`: the place is on a wall, which a cover in front of it shades too).
+// 1: something lies over it. 0: nothing does. -1: this picture cannot tell.
+//
+// The sight lines that pass over the place show a cover's underside further away low in the picture and nearer high in it. So a cover lies over the place
+// if they show something at the place's distance or beyond and something at it or before, both about as high above it. One surface straight above is not
+// asked for (seen flat from below, the part of a ceiling over a place 20 m away is a few texels high), nor a flat one: under a bridge the sight lines meet
+// the girders' sides, one behind the other.
+//
+// What counts is solid: two texels to either side it goes on at the same distance. A wire, a post, a palm's leaf and the leaves of a tree do not; a tree is
+// not to go dark again. And the place itself has to be in the picture: what stands on the ground in front of it (a bus, a trunk, a wall) hides it, and is
+// no cover though it is nearer and as high as the house behind.
+float lies_over(float3 foot, float3 up, bool wall, float2 size) {
+    if (foot.z < 0.5) return -1.0;
+    float2 ndc = float2(foot.x / (tan_y * size.x / size.y * foot.z), -foot.y / (tan_y * foot.z));
+    float2 at = (ndc * 0.5 + 0.5) * size;
+    // (Beside the picture, or so high in it that nothing is above.)
+    if (at.x < 2.0 || at.x >= size.x - 2.0 || at.y >= size.y || at.y < 0.06 * size.y) return -1.0;
+    if (abs(seen(int2(at), size).z - foot.z) > 0.5 + 0.1 * foot.z) return -1.0;
+    float high[UP], far[UP];
+    int n = 0;
+    bool top = false;
+    for (int s = 1; s <= UP; s++) {
+        int2 q = int2(at.x, max(at.y * (1.0 - float(s) / float(UP)), 2.0));
+        float3 there = seen(q, size);
+        if (there.z >= 999.0) continue;
+        float above = dot(there - foot, up);
+        if (above < COVER_LOW || above > COVER_HIGH) continue;
+        float same = 0.1 + 0.03 * there.z;
+        if (abs(seen(q + int2(2, 0), size).z - there.z) > same || abs(seen(q - int2(2, 0), size).z - there.z) > same) continue;
+        high[n] = above;
+        far[n] = there.z;
+        n++;
+        top = top || s == UP;
+    }
+    // (As near as the places up the column are apart.)
+    float slack = 0.75 + 0.1 * foot.z;
+    float nearest = 1e9;
+    // Of those at the place or before it: how many have one at it or beyond about as high. Two: the arm of a traffic light or a pipe across the street is
+    // solid, nearer and as high as the house behind, but one place up the column high; a deck goes on towards the eye.
+    int over = 0;
+    for (int j = 0; j < n; j++) {
+        nearest = min(nearest, far[j]);
+        if (far[j] > foot.z + slack) continue;
+        bool pair = false;
+        for (int i = 0; i < n; i++) {
+            if (far[i] < foot.z - slack - (wall ? 4.0 : 0.0)) continue;
+            pair = pair || abs(high[i] - high[j]) < 0.75 + 0.1 * abs(far[i] - far[j]);
+        }
+        if (pair) over++;
+    }
+    if (over >= 2) return 1.0;
+    // It is all beyond, and goes on out of the picture towards the eye: the part over this place is not in the picture.
+    if (n > 0 && nearest > foot.z + slack && top) return -1.0;
+    return 0.0;
+}
+
+// One thread a point: whether the picture shows a broad cover over it. Without rays nothing else says so: the engine's own light has the sky's under a roof,
+// a bridge or a house on stilts as in the open, and `raise_open` kept it there, bright and blue where rays leave it dark.
+//
+// Seven columns stand three metres apart, beside the point along the ground or along its wall; each says whether something solid lies over its place
+// (`lies_over`). Fewer than four that can tell: the point cannot tell (near the eye most of them are beside the picture, and what is over them above it). Else
+// the point is covered by how far more than two thirds of them are. What faces down is covered by itself. Up is up in the picture, or the way the ground
+// faces where the point is on it. If in doubt, no cover.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void sky_cover(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) return;
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
+    float3 c = seen(p, size);
+    float found = -1.0;
+    if (c.z < 999.0) {
+        float3 n = facing(p, size, c);
+        float3 up = n.y > 0.85 ? n : float3(0.0, 1.0, 0.0);
+        bool wall = dot(n, up) < 0.5;
+        float3 side = wall ? float3(n.z, 0.0, -n.x) : float3(1.0, 0.0, 0.0) - up * up.x;
+        side /= max(length(side), 1e-4);
+        float tell = 0.0, over = 0.0;
+        for (int k = 0; k < COLUMNS; k++) {
+            float said = lies_over(c + (float(k) - 0.5 * float(COLUMNS - 1)) * APART * side, up, wall, size);
+            if (said < 0.0) continue;
+            tell += 1.0;
+            over += said;
+        }
+        if (tell >= 4.0) found = smoothstep(0.6, 0.78, over / tell);
+        // What faces down sees no sky whatever is above it: a ceiling, the floor of a house on stilts, the roof of a car from inside.
+        // (Steeply down: the leaves of a tree face all ways, and it is not to go dark again.)
+        float down = smoothstep(0.6, 0.9, -n.y);
+        if (down > 0.0) found = max(found, down);
+    }
+    raw_points.Store((GUARD_AT + at.y * PX + at.x) * 16, asuint(found));
+}
+
+// One thread a point: what `sky_cover` found, made wide among the points around that are about as far away, and held over the frames. A point that cannot
+// tell takes what those around it say, and what it had: under a roof that is the ground near the eye, whose cover is above the picture, and it has the cover
+// of the ground further on within a few frames. Nobody around who can tell: no cover.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void sky_cover_wide(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) return;
+    uint me = at.y * PX + at.x;
+    float z = points[OTHER_Z + me].x;
+    float4 mine = points[GUARD_AT + me];
+    float wide = 0.0;
+    if (z > 0.0) {
+        float sum = 0.0, all = 0.0;
+        for (int dy = -4; dy <= 4; dy++) {
+            for (int dx = -4; dx <= 4; dx++) {
+                int2 q = int2(at.xy) + int2(dx, dy);
+                if (q.x < 0 || q.y < 0 || q.x >= PX || q.y >= PY) continue;
+                uint of = uint(q.y * PX + q.x);
+                float far = points[OTHER_Z + of].x;
+                if (far <= 0.0) continue;
+                float4 said = points[GUARD_AT + of];
+                // (What it found now; else what it had, for half.)
+                float value = said.x >= 0.0 ? said.x : said.y;
+                float sure = said.x >= 0.0 ? 1.0 : said.w > 0.0 ? 0.5 : 0.0;
+                float off = (far - z) / z;
+                float wgt = sure * exp(-float(dx * dx + dy * dy) / 18.0) / (1.0 + 16.0 * off * off);
+                sum += wgt * value;
+                all += wgt;
+            }
+        }
+        // (A point that can tell counts for one by itself.)
+        if (all > 0.75) wide = saturate(sum / all);
+        // What nobody has seen for a while goes, slowly: the ground near the eye under a roof has its cover from thirty points away.
+        if (mine.x < 0.0) wide *= 0.998;
+        // Over the frames, while the point shows a place about as far away as before.
+        if (mine.w > 0.0 && abs(mine.z - z) < 0.25 * z) wide = lerp(mine.y, wide, 0.2);
+    }
+    // (A program has the points as numbers or as bytes, not both; nobody else writes this one.)
+    points[GUARD_AT + me] = float4(mine.x, wide, z, 1.0);
+}
 float3 unpack(uint v) { return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0); }
 // The last frame's mean light, with what the lamps were held down by.
 float picture_now() { return cells[WHOLE].w + bright(evenly()); }
@@ -113,6 +286,12 @@ void reflect_open(uint3 at : SV_DispatchThreadID) {
     // The sky's reflection is up to seven times the sky's light on a surface that sees it, and fifty times and more in a room.
     float not_here = smoothstep(14.0, 32.0, has / max(cell.y, 1e-4));
     float open = smoothstep(1.3, 2.2, cell.x) * (1.0 - not_here);
+    // Under a cover the sky is not what is reflected either, whatever the engine's own light says there. (Not for what one sees through: the depth here is
+    // that of what is behind it, and a car's window is in the open though its seats are under a roof.)
+    if ((count & GUARDS) != 0 && (how & 1) == 0) {
+        float2 gp = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+        open *= 1.0 - GUARD * covered(int2(floor(gp)), gp - floor(gp), c.z);
+    }
 
     float3 room = max(cells[WHOLE].rgb, 0.0);
     float now = picture_now();
@@ -210,6 +389,13 @@ void raise_open(uint3 at : SV_DispatchThreadID) {
         if (max(was.r, was.b) > 0.02 && (was.g < 0.5 * min(was.r, was.b) || (was.b > 2.5 * was.g && was.b > was.r))) was = 0.0;
         float top = max(max(dot(found, LUMA), bright(cells[WHOLE].rgb) * level) * 4.0, 1e-6);
         was *= min(1.0, top / max(dot(was, LUMA), 1e-6));
+        // Under a cover the sky's light is held down: what the surfaces in the picture send there is left, as without this part.
+        if ((count & GUARDS) != 0) {
+            // The share of the sky's light that is to stay. What is written here is what the engine blends its next light into, a tenth of it new in each
+            // frame: a plain factor would be taken again and again (four fifths came to less than half), so this is the one that comes to the share.
+            float share = OPEN_KEPT * (1.0 - GUARD * covered(g0, f, c.z));
+            was *= share / (BLEND + (1.0 - BLEND) * share);
+        }
         float3 now = max(was, found);
         found = now * min(1.0, top / max(dot(now, LUMA), 1e-6));
     }

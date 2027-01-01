@@ -7,7 +7,7 @@
       "name": "Replay Editor",
       "author": "VIctory contributors",
       "summary": "Records gameplay as a real 3D scene to rewind, fly a free camera, slow time, set depth of field, and save video.",
-      "description": "Coming soon: the Replay Editor will install in one click from the launcher as a plain Xiaohu Native mod (mods/ReplayEditor.dll) and records what you play as a real 3D scene. Press F4 to start or stop recording and F2 to open the editor, where you can rewind, fly a free camera anywhere, use slow motion and depth of field, and export finished videos. Saving video files requires FFmpeg, which the launcher fetches for you. This Native editor is new and still has rough edges, so keep backups of your saves.",
+      "description": "Records what you play as a real 3D scene. In the game, press Home to start or stop a recording and F11 to open the editor. Rewind, fly a free camera anywhere, use slow motion and depth of field, and save finished videos. Saving videos needs FFmpeg, which the launcher fetches for you. Comes with Xiaohu 4.3. This is a beta with rough edges, so keep backups of your saves.",
       "category": "tools",
       "homepage": "https://github.com/larpxiaohu/replay-editor/releases",
       "licence": "GPL-3.0-only",
@@ -22,7 +22,7 @@
       "works": "tested",
       "why": "made for Native",
       "native": "tested",
-      "notes": "Installs as mods/ReplayEditor.dll in one click from the launcher. Requires FFmpeg (fetched by the launcher) to save videos; new and still has rough edges. While it is switched on, FSR frame generation and our own stay off; switch the mod off to get them back.",
+      "notes": "Installs in one click from the launcher, as a plain Native mod (mods/ReplayEditor.dll). Keys: Home records, F11 opens the editor. Beta. While it is switched on, FSR frame generation and our own stay off; switch the mod off to get them back.",
       "pinned": true,
       "approved": true
     },

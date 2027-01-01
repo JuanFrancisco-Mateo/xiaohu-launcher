@@ -231,7 +231,7 @@ fn set_up() -> Result<Option<usize>, String> {
     let game = game(&at)?;
     crate::phone_photos::begins(&game.storage);
     session::begins(&game, &at.data);
-    let host = xiaohu_native_input::Host { image: image.clone(), game: at.game.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: achievements::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: script_watch::controls_ready, hold: script_watch::hold_controls };
+    let host = xiaohu_native_input::Host { image: image.clone(), game: at.game.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: || panels::open() || scene::photo::active(), first_look: achievements::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: script_watch::controls_ready, hold: script_watch::hold_controls };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
         engine::threads::recording_threads(base);
@@ -253,6 +253,8 @@ fn set_up() -> Result<Option<usize>, String> {
         scene::install(base, image.info(), &game.temporary);
         // (Only with `XIAOHU_TEST_SCENE`: the bench's.)
         crate::test_drive::install(base);
+        // (Only with `XIAOHU_NATIVE_PHOTO_MODE`, F1's "Photo Mode", and never beside one of the two above.)
+        scene::photo::install(base, image.info());
         system::install(title::BUILD, base, game)?;
         xiaohu_native_input::install(base, host)?;
         achievements::tell_of_steps();
@@ -279,12 +281,23 @@ fn set_up() -> Result<Option<usize>, String> {
     Ok(Some(entry))
 }
 
+/// Unless `0`: the script command that stops the clock is answered where no script with a handler runs (title+0x29974e8, docs/PC_SYSTEM.md). By itself since
+/// 4.3.0: a mod that asked for it ended the game so (1 Jan 2027, two runs with the Replay Editor and three of a player, each a read of 0x123).
+const CLOCK_GUARD: &str = "XIAOHU_NATIVE_CLOCK_GUARD";
+
 /// Known plain null-read faults of the game's own code, answered with its own result for "there is none".
 fn title_faults(base: usize) {
-    if variable("XIAOHU_NATIVE_FAULT_GUARD").is_some_and(|on| matches!(on.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+    let off = |name: &str| variable(name).is_some_and(|on| matches!(on.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    // (With a switch of its own: a clock stopped where no script runs. `XIAOHU_NATIVE_FAULT_GUARD_SKIP` neither puts it in nor leaves it out.)
+    let clock = !off(CLOCK_GUARD);
+    if off("XIAOHU_NATIVE_FAULT_GUARD") {
+        if xiaohu_native_core::switch::on(CLOCK_GUARD) {
+            tracing::warn!("{CLOCK_GUARD}=1 does nothing while XIAOHU_NATIVE_FAULT_GUARD=0 leaves every known fault to crash");
+        }
         return tracing::info!("the game's own known faults are left to crash (XIAOHU_NATIVE_FAULT_GUARD)");
     }
     let skip = variable("XIAOHU_NATIVE_FAULT_GUARD_SKIP").unwrap_or_else(|| xiaohu_native_loader::LEFT_ALONE.to_owned());
+    let skip = xiaohu_native_loader::by_its_own_switch(&skip, xiaohu_native_loader::CLOCK, clock);
     let (on, unknown) = xiaohu_native_loader::enable_title_faults(title::BUILD, base, &skip);
     if !unknown.is_empty() {
         tracing::warn!("XIAOHU_NATIVE_FAULT_GUARD_SKIP: no guard has the name {}", unknown.join(", "));

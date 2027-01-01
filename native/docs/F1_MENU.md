@@ -6,7 +6,7 @@ The last column is the plan from before the menu was merged. Which rows are dim 
 
 Without Expert, tabs are joined: Picture (with Screen effects, Lighting, Shadows, Frame generation, Memory), Display (with Stats panel), Advanced (with Tools), and rows for experts are hidden; the search finds all. It takes words from an input method too, in the language shown or in English.
 
-Rows in this list by state (QUICK counts twice): nat-ext 2, nat-f3 16, nat-hud 5, nat-keys 15, nat-menu 45, nat-nr 9, nothing to do 4, nobody 95, works 145.
+Rows in this list by state (QUICK counts twice): nat-ext 2, nat-f3 16, nat-hud 5, nat-keys 15, nat-menu 45, nat-nr 9, nothing to do 4, nobody 95, works 146.
 
 **Does it fit the card?** (`panels/f1/fits.rs`) Beside console, presets, resolution, aspect ratio, supersampling, HDR, upscaler and its mode, render scale,
 frame generation, ray tracing, Ray Reconstruction, texture detail, sharper textures and the texture distances an orange line says when a choice needs more of
@@ -86,7 +86,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Texture LOD bias | menu `mip_bias` | works; Off keeps what the engine adds for its upscaler, any other choice stands in its place (0.00: nothing is added) |
-| Anisotropic filtering | menu `aniso` | nat-menu (the native program reads `XIAOHU_NATIVE_ANISO` at its start; the row has to hand it over) |
+| Anisotropic filtering | menu `aniso` | works from the next start: handed over as `XIAOHU_NATIVE_ANISO` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | Temporal anti-aliasing | `taa` | works |
 | Draw distance | `draw_distance` | works |
 | Car detail distance | `car_detail_distance` | works (`engine/car_detail.rs`) |
@@ -105,6 +105,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Ray tracing | menu `ray_tracing` | works |
+| Better light without ray tracing (beta) | menu `rayless_light` | next start (`XIAOHU_NATIVE_RAYLESS_LIGHT`, `engine/parts.rs`: `glass_sees`, `reflect_sky`, `sky_light` and `sky_guard` together; what a switch of one of them says goes first, and with ray tracing on none runs); off by itself until `RAYLESS_LIGHT_BY_ITSELF` there says otherwise |
 | More fps with ray tracing (beta) | menu `rt_faster` | next start (`XIAOHU_NATIVE_RT_FASTER`, `engine/parts.rs`); off by itself |
 | Faster ray tracing on NVIDIA (beta) | menu `faster_rays` | next start (`XIAOHU_NATIVE_FASTER_RAYS`, `render/faster_rays.rs`, which names the five switches; what one of them says itself goes first, so "More fps with ray tracing" chosen Off stays off, and `rt_faster = 0` of an older file leaves four of the five); on by itself since 4.2.3. For NVIDIA's cards alone: with another the row is dim and says so. Nothing without ray tracing |
 | Ray Reconstruction (DLSS) | menu `ray_reconstruction` | works; says what it does now, or why nothing |
@@ -120,9 +121,9 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Desired frame rate | `desired_fps` | works |
+| Desired frame rate | `desired_fps` | no row: the title does not read it (`UNREAD` in `panels/f1/base/settings.rs`, as in Classic); its key stays in the file |
 | Global illumination quality | `global_illumination_quality` | works |
-| Graphics quality preset | `graphics_quality_preset` | works |
+| Graphics quality preset | `graphics_quality_preset` | no row: the title does not read it (`UNREAD` in `panels/f1/base/settings.rs`, as in Classic); its key stays in the file |
 | Lighting quality | `lighting_quality` | works |
 | Mirror quality | `mirror_quality` | works |
 | Particle quality | `particle_quality` | works |
@@ -139,7 +140,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Hair simulation quality | `hair_simulation_quality` | works |
 | Lens flare resolution shift | `lens_flares_screen_res_div_exponent` | works |
 | Parallax occlusion quality | `pom_quality` | works |
-| Sharpening strength (adv.) | `sharpen_intensity` | works |
+| Sharpening strength (adv.) | `sharpen_intensity` | no row: the title does not read it (`UNREAD` in `panels/f1/base/settings.rs`, as in Classic); its key stays in the file |
 | Screen-space samples | `ssro_sample_count` | works |
 | Transfer queues | `transfer_queues_enabled` | works |
 | Tree quality | `tree_quality` | works |
@@ -179,6 +180,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Screen darkening strength | menu `darkening_strength` | works |
 | Dark screen edges | menu `screen_gradient` | works (native key `dark_edges`) |
 | Screen overlay | menu `screen_overlay` | works |
+| Film grain | menu `film_grain` | works, from the next start (`XIAOHU_NATIVE_NO_FILM_GRAIN`, handed over by `panels/f1/base/begin.rs`; `engine/effects.rs`). On by itself, as the game has it; Off leaves the noise out. Build b99f876b only: on another the noise stays, and the log says so. Not seen in the game yet |
 | Lens flare | menu `lens_flare` | works |
 | Depth of field | menu `depth_of_field` | works (Off, Cutscenes only, On; takes effect at once) |
 | Heat haze | menu `heat_haze` | works |
@@ -277,7 +279,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | 8 GB mode (beta) | menu `eight_gb` | next start (`XIAOHU_NATIVE_EIGHT_GB_MODE`, `render/limit.rs`); off by itself, and not in shared settings |
 | Video memory limit | menu `card_budget` | works (`rows::set`, at once): `XIAOHU_NATIVE_CARD_BUDGET_MB`, `render/limit.rs`. Without a value: what Windows gives |
 | Unpacked textures on disk | menu `texture_store` | works from the next start on: `XIAOHU_NATIVE_DSTORAGE_CACHE_GB`, off by itself |
-| Streaming budget | menu `stream_budget` | nat-menu (the native program reads `XIAOHU_NATIVE_STREAM_BUDGET_MB` at its start; the row has to hand it over) |
+| Streaming budget | menu `stream_budget` | works from the next start: handed over as `XIAOHU_NATIVE_STREAM_BUDGET_MB` (`panels/f1/base/begin.rs`); the program reads it at its start (`start.rs`) |
 | REBAR MEMORY | menu `rebar` | nothing to change: the renderer writes into the card's memory directly where it can, and copies what it writes there where it cannot |
 | REVERSE REBAR | menu `rrb` | works (`rows::set`, at once): `XIAOHU_NATIVE_RRB`. Textures of the files the card has no room for lie in the PC's memory |
 | RAM→VRAM texture cache | menu `host_cache` | works (`rows::set`, at once): `auto` (default, a quarter of the PC's memory at the most), `0`/off, or a fixed 256 MiB–16 GiB. Textures evicted from VRAM are kept in GPU-visible system memory and restored by the copy queue |
@@ -316,7 +318,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Texture quality | `texture_quality` | works |
+| Texture quality | `texture_quality` | no row: the title does not read it (`UNREAD` in `panels/f1/base/settings.rs`, as in Classic); its key stays in the file |
 | Decoration texture shift | `decoration_texture_shift` | works |
 | Grass detail distance | `grass_lod` | works |
 | Object detail distance | `object_detail_distance` | works |
@@ -350,7 +352,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Frame generation | `frame_generation` | works: DLSS up to 6x where the card makes so many, FSR 2x |
-| FRAME GEN TYPE | `frame_generator` | works: `dlss`, `fsr` and `xess`. AMD's and Intel's files are the player's: `Get-AMD-FSR.cmd` and `Get-Intel-XeSS.cmd` beside the launcher fetch them, this program fetches nothing |
+| FRAME GEN TYPE | `frame_generator` | works: `dlss`, `fsr` and `xess`. AMD's and Intel's files are the player's: `Get-AMD-FSR.cmd` and `Get-Intel-XeSS.cmd` beside the launcher fetch them, this program fetches nothing. Where Intel XeSS is the chosen maker and its files are missing, the launcher asks at PLAY and fetches them from Intel on a yes (`scripts/launcher-native.ps1`); on a card that is not Intel's it makes one picture to a frame (2x) |
 | Stay under the screen's rate | `stay_under_screen` | works; not in Classic |
 | Frame generation pacing | menu `fg_backend` | works from the next start on (`begin::rows`): `XIAOHU_NATIVE_FG_BACKEND`, `render/streamline.rs`; with `fsr` always our own. Where Windows' GPU scheduling is off, which Streamline needs, this row says so, and the one above if there is no frame generation then |
 | FSR 4 INT8 MODEL | menu `fsr4_int8` | works |
@@ -388,9 +390,9 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | FULLSCREEN (NO BORDER) | menu `display_mode` | works |
 | HDR (TURN ON WINDOWS HDR) | menu `hdr` | works |
 | HDR PAPER WHITE | menu `hdr_paper_white` | nat-menu (`XIAOHU_NATIVE_HDR_PAPER_WHITE` at the start, then at once: `render/hdr.rs` `set_white`); the interface only |
-| HDR PEAK BRIGHTNESS | menu `hdr_max_nits` | nat-menu (the native program reads `XIAOHU_NATIVE_HDR_MAX_NITS` at its start; the row has to hand it over) |
+| HDR PEAK BRIGHTNESS | menu `hdr_max_nits` | works from the next start: handed over as `XIAOHU_NATIVE_HDR_MAX_NITS` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | Sync interval | `sync_interval` | works. Not chosen, no present waits for the screen, and the row says 0 |
-| TEARING (NO VSYNC) | menu `tearing` | nat-menu (the native program reads `XIAOHU_NATIVE_NO_TEARING` at its start; the row has to hand it over) |
+| TEARING (NO VSYNC) | menu `tearing` | works from the next start: handed over as `XIAOHU_NATIVE_NO_TEARING` (`panels/f1/base/begin.rs`), either word sets the other (`XIAOHU_NATIVE_TEARING` is the row's own, `panels/f1/extra.rs`) |
 | FRAME PACING | menu `pace` | works |
 
 ### Start
@@ -424,6 +426,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | SCREENSHOT FOLDER | menu `screenshot_folder` | works |
 | PHONE PHOTOS AS FILES | menu `phone_photos` | from the next start (`phone_photos.rs`); not seen in the game yet |
+| PHOTO MODE | menu `photo_mode` | from the next start (`XIAOHU_NATIVE_PHOTO_MODE`, `scene/photo.rs`); off by itself. The End key (`XIAOHU_NATIVE_PHOTO_KEY` names another) stops the world and frees the camera (fly, lean, zoom, hour, weather, character hidden, PNG without our panels); End or Esc puts everything back. "Open now" opens it when the menu is closed and is not kept. Build b99f876b only: on another the key says that it is not there. The game's own HUD is out of the picture while it is open (J brings it back) |
 
 ### Sound
 
@@ -438,7 +441,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Panel shown | menu `panel_shown` | nat-f3 draws it; the row is nat-menu's |
-| Performance panel at start (F9) | menu `perf_overlay` | nat-menu (the native program reads `XIAOHU_NATIVE_PERF_OVERLAY` at its start; the row has to hand it over) |
+| Performance panel at start (F9) | menu `perf_overlay` | works from the next start: handed over as `XIAOHU_NATIVE_PERF_OVERLAY` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | SEE-THROUGH | menu `stats_see` | nat-f3 draws it; the row is nat-menu's |
 | FPS AND FRAME TIME | menu `stats_fps` | nat-f3 draws it; the row is nat-menu's |
 | CONSOLE AND BUILD | menu `stats_game` | nat-f3 draws it; the row is nat-menu's |
@@ -466,7 +469,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Input mode | menu `controls` | nat-menu (the native program reads `XIAOHU_NATIVE_MNK` at its start; the row has to hand it over) |
+| Input mode | menu `controls` | works from the next start: handed over as `XIAOHU_NATIVE_MNK`, with `XIAOHU_NATIVE_NO_PADS`, `XIAOHU_NATIVE_DUALSENSE` and `XIAOHU_NATIVE_PROMPTS` beside it (`panels/f1/base/begin.rs`); the row's own variable is `XIAOHU_NATIVE_CONTROLS` (`panels/f1/extra.rs`) |
 | Mouse and keyboard | controls.ini `enabled` | nat-keys |
 | Keyboard and mouse controls | menu `pc_controls` | works, from the next start: TrueKeys (`native/truekeys`) or Xiaohu Native's own. With TrueKeys the rows of Xiaohu Native's own controls (key bindings, map, wheel, trigger strength of keys, prompts) are left out of the page, and a search finds them dim; sensitivity, up and down swapped, and the camera in vehicles change `truekeys.ini`. A mod in the `mods` folder that brings its own keyboard and mouse has them whatever the row says |
 | Keyboard in the game | menu `game_keyboard` | nat-keys (to be asked) |
@@ -522,7 +525,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | BUTTON PROMPTS | menu `prompts` | works (bindings.ini, next start) |
-| PlayStation pads | menu `dualsense` | nat-menu (the native program reads `XIAOHU_NATIVE_DUALSENSE` at its start; the row has to hand it over) |
+| PlayStation pads | menu `dualsense` | works from the next start: handed over as `XIAOHU_NATIVE_DUALSENSE` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | Controller connection | menu `ds_link` | works at once (`xiaohu-native-input/src/dualsense.rs`) |
 | Other controllers | menu `generic_pads` | nobody |
 | Map controller buttons | controls.ini | nobody |
@@ -628,8 +631,8 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Rain fog fix | menu `rain_range` | nat-menu (the native program reads `XIAOHU_NATIVE_RAIN_FIX` at its start; the row has to hand it over) |
-| Record set guard | menu `record_guard` | nat-menu (the native program reads `XIAOHU_NATIVE_RECORD_GUARD` at its start; the row has to hand it over) |
+| Rain fog fix | menu `rain_range` | always on: the fix is part of this version, so the row shows On and cannot be changed (`panels/f1/base/ready.rs`). `XIAOHU_NATIVE_RAIN_FIX=1` only turns the engine's own default on (`engine/rain.rs`); the row's variable is `XIAOHU_NATIVE_RAIN_RANGE` (`panels/f1/extra.rs`) |
+| Record set guard | menu `record_guard` | works from the next start: handed over as `XIAOHU_NATIVE_RECORD_GUARD` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
 | Step over game checks | menu `skip_title_asserts` | works (`rows::set`, at once): `XIAOHU_NATIVE_SKIP_TITLE_ASSERTS`, `xiaohu-native-loader/src/crash.rs` |
 
 ## Online

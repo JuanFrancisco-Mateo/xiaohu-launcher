@@ -10,6 +10,9 @@ mod seen;
 mod textures;
 mod whole;
 
+// (As far as `fast_sim` hands it on, to `far_beat`: a name cannot be handed on further than it is seen here.)
+pub(in crate::engine) use whole::close;
+
 use crate::engine::fast_sim::{Call, Plan, Rates, same};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -28,6 +31,9 @@ const SECTOR: f32 = 32.0;
 const TURN: usize = 0xa94_378c;
 const VIEWED: usize = 0xab7_5fb0;
 const CAMERA: u32 = 1;
+/// The camera that has the picture, and in it the angle of its lens (f32, degrees).
+const THE_CAMERA: usize = 0xa02_cf00;
+const LENS: usize = 0x90;
 /// All four views a thing can be marked in.
 const ANY_VIEW: u32 = 0xf;
 const WIDE: f32 = 50.0;
@@ -87,11 +93,11 @@ struct Title {
 
 impl Title {
     fn camera(&self) -> *const u8 {
-        (self.base + 0xa02_cf00) as *const u8
+        (self.base + THE_CAMERA) as *const u8
     }
 
     unsafe fn view(&self) -> f32 {
-        unsafe { read(self.camera(), 0x90) }
+        unsafe { read(self.camera(), LENS) }
     }
 }
 
@@ -180,7 +186,7 @@ unsafe fn tells(manager: *const Manager) {
     let [frames, whole, people, asleep, cars, waited] = std::array::from_fn(|i| TALLY[i].swap(0, Ordering::Relaxed));
     let each = |n: u32| f64::from(n) / f64::from(frames.max(1));
     tracing::info!(
-        "far things: {frames} frames, {whole} of them whole (a mission, a cutscene, a fade, a cut); a frame has {:.1} people, {:.1} of them asleep out of sight, and {:.1} cars \
+        "far things: {frames} frames, {whole} of them whole (a mission, a cutscene, a fade, a cut, or held off); a frame has {:.1} people, {:.1} of them asleep out of sight, and {:.1} cars \
          that could move their parts, of which {:.1} waited",
         each(people), each(asleep), each(cars), each(waited)
     );
@@ -328,10 +334,12 @@ unsafe extern "win64" fn levels(manager: *mut Manager, list: *const List) {
     unsafe {
         tells(manager);
         let step = advance(((title.base + 0xa94_3774) as *const f32).read());
-        if whole::look(title, step) {
+        let look = whole::look(title, step);
+        if look.whole {
             count(WHOLE, 1);
             crowd::restore(manager);
-            (title.levels)(manager, list);
+            // (At the title's own rates; where `far_beat` is in place, at those by the second, unless something is looked at closely.)
+            crate::engine::far_beat::title(manager as usize, list as usize, look.close, || (title.levels)(manager, list));
             return;
         }
         let view = title.view();
@@ -378,18 +386,16 @@ unsafe fn rate_of(title: &Title, director: *const u8) -> *mut u8 {
     }
 }
 
-/// (The two passes for sound and for what is to be loaded only with all of them.)
-pub(super) unsafe fn prepare(base: usize, plan: &mut Plan, rates: Rates) -> Result<(), String> {
-    GENTLE.store(rates == Rates::Gentle, Ordering::Relaxed);
+/// Whether the title's code that gives everybody a level is the one known: what calls for it once a frame, `levels` itself, and what `levels` ends in.
+///
+/// # Safety
+/// The title's program is mapped at `base`.
+pub(super) unsafe fn levels_known(base: usize) -> bool {
     let same = |start, end, expected| unsafe { same(base, start, end, expected) };
-    let known = same(
+    same(
         0x500_7760,
         0x500_7875,
         "426c465d876f13ef0887d91b1f7c25ff33ccb1b4cbf487217aae6f3025e46059",
-    ) && same(
-        0x500_7880,
-        0x500_7aa7,
-        "91e9bc05a7a0227079a806c9378a5479f66f7ed594044ecb27ac77c3edc79947",
     ) && same(
         0x14_12a0,
         0x14_16b7,
@@ -398,11 +404,24 @@ pub(super) unsafe fn prepare(base: usize, plan: &mut Plan, rates: Rates) -> Resu
         0x54a_67a0,
         0x54a_6db9,
         "618892912bbcbf85aa1b49469af80ee91d92c6493592b4841e67550a0e9de1cb",
-    ) && same(
-        0x4da_6540,
-        0x4da_658b,
-        "bc7112e28a700645c1f575a9e0a076650def43900f16fad7897e014ae489f2f2",
-    );
+    )
+}
+
+/// (The two passes for sound and for what is to be loaded only with all of them.)
+pub(super) unsafe fn prepare(base: usize, plan: &mut Plan, rates: Rates) -> Result<(), String> {
+    GENTLE.store(rates == Rates::Gentle, Ordering::Relaxed);
+    let same = |start, end, expected| unsafe { same(base, start, end, expected) };
+    let known = unsafe { levels_known(base) }
+        && same(
+            0x500_7880,
+            0x500_7aa7,
+            "91e9bc05a7a0227079a806c9378a5479f66f7ed594044ecb27ac77c3edc79947",
+        )
+        && same(
+            0x4da_6540,
+            0x4da_658b,
+            "bc7112e28a700645c1f575a9e0a076650def43900f16fad7897e014ae489f2f2",
+        );
     if !known {
         return Err("entity rates: code differs".into());
     }

@@ -51,6 +51,32 @@ pub(crate) struct Recorded {
     pub(crate) usual: u32,
 }
 
+/// Nobody looked how much of the job its thread ran.
+pub(crate) const UNTOLD: u32 = u32::MAX;
+
+impl Recorded {
+    /// The job that was done last, in words.
+    pub(super) fn last_job(&self) -> String {
+        let of = |us: u32| f64::from(us) / 1000.0;
+        let ran = if self.ran == UNTOLD { String::new() } else { format!("{:.1} ran, ", of(self.ran)) };
+        format!("last job: {} {:.1} ms ({ran}usual {:.1})", crate::engine::order::phase_name(self.last as u32), of(self.took), of(self.usual))
+    }
+
+    /// Where a long frame's time went, one behind the other, for its line (none: nothing was recorded for it).
+    pub(super) fn in_words(&self, shown_before: Instant, now: Instant) -> Option<String> {
+        let ended = self.began + self.done;
+        (ended > shown_before && ended <= now).then(|| {
+            format!(
+                "{:.1} ms until its first recording job, {:.1} recording ({}), {:.1} until it was shown",
+                between(shown_before, self.began),
+                ms(self.done),
+                self.last_job(),
+                between(ended, now)
+            )
+        })
+    }
+}
+
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
@@ -369,6 +395,19 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("the card was not through with it for long") && lines[0].ends_with("not known"), "{}", lines[0]);
         assert!(s.frames.len() <= LATEST);
+    }
+
+    #[test]
+    fn a_long_frame_says_in_its_line_where_it_was_long() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let recorded = Recorded { began: start + ms(16), done: ms(31), last: 7, took: 24_000, ran: UNTOLD, usual: 2_100 };
+        let line = recorded.in_words(start, start + ms(53)).unwrap();
+        assert_eq!(line, "16.0 ms until its first recording job, 31.0 recording (last job: phase 7 24.0 ms (usual 2.1)), 6.0 until it was shown");
+        let line = Recorded { ran: 1_900, ..recorded }.in_words(start, start + ms(53)).unwrap();
+        assert!(line.contains("24.0 ms (1.9 ran, usual 2.1)"), "{line}");
+        assert_eq!(recorded.in_words(start + ms(50), start + ms(99)), None, "that was the frame before");
+        assert_eq!(recorded.in_words(start, start + ms(40)), None, "not done yet");
     }
 
     #[test]

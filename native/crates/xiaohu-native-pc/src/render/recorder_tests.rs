@@ -1674,6 +1674,16 @@ fn the_plants_of_the_fields_are_drawn_in_turn_on_an_rx_7000() {
     assert!(!rx_7000(Some(FIELD_PLANTS), true, true) && !rx_7000(Some(FIELD_PLANTS), false, false));
 }
 
+/// Only a mesh draw and a dispatch take their groups for their count, each by its own part; a draw of the other two kinds never, and nobody asks for them.
+#[test]
+fn a_mesh_draw_and_a_dispatch_count_themselves_each_by_its_own_part() {
+    let (yes, no) = (|| true, || false);
+    assert!(counts_itself(3, yes, no) && !counts_itself(3, no, yes));
+    assert!(counts_itself(2, no, yes) && !counts_itself(2, yes, no));
+    let never = || -> bool { panic!("nobody asks for these") };
+    assert!(!counts_itself(0, never, never) && !counts_itself(1, never, never));
+}
+
 /// Where the converter sends an offset out of all bounds there are noughts too: the card copies them from there.
 #[test]
 fn nothing_has_noughts_wherever_a_program_looks() {

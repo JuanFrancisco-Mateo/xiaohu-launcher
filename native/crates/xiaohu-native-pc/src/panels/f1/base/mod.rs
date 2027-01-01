@@ -7,6 +7,7 @@
 pub(crate) mod at_once;
 pub(crate) mod begin;
 pub(crate) mod optimise;
+mod radeon_saves;
 pub(crate) mod ready;
 pub(crate) mod rig;
 pub(crate) mod sixty;

@@ -11,6 +11,15 @@
 //! 1.5x or 2x farther without gaps, while imposter loading stays at stock distance so cards are
 //! ready if a mesh streams in late.
 //!
+//! **The gap by itself** (`XIAOHU_NATIVE_TREE_GAP`, [`gap`]). The title's setting of the trees' quality writes one number that distances go by
+//! (`+0x5EB78B8`, out of 1, 1, 1.5, 2 for low to ultra), and one place reads it: the factor for where the flat pictures begin (`+0xDC576F`). Nothing moves
+//! the real trees with it. So with High a tree is gone from where the real one ends to half as far again, with Ultra to twice as far: coming nearer, its flat
+//! picture goes and the tree comes in later (a player: the picture gone at some 150 m, 1.5 times 100). Both consoles have Medium, where the number is 1.
+//! Where neither switch above is on and the player has the quality above Medium at the start, that one multiplication takes the title's own 1.0
+//! ([`handoff`]), so the flat pictures begin where they do at Medium; no hook, nothing more to draw than the pictures of that ring. `=0` leaves the title's
+//! code, `=1` puts it in whatever the quality is (for who raises it in the menu while playing). With Medium or Low and no word, not one byte is changed. The
+//! same place is what EngineHook 3.4.0's fix "Trees at every distance" takes the multiplication out of (`sites/title-fixes.toml`, `tree_stand_in_factor`).
+//!
 //! Licence: GPL-3.0-or-later. From **Tequila** 1.0.0 by recompdev (recompdev/tequila, GPL-3.0-or-later), after the native
 //! engine of MochaMishu and one more project (GPL-3.0-or-later; `native/NOTICE.md` has their names); changed here.
 
@@ -125,6 +134,80 @@ fn handoff(times: f32) -> [u8; 8] {
     let mut code = STOCK;
     code[4..].copy_from_slice(&((constant(times) - HANDOFF - 8) as u32).to_le_bytes());
     code
+}
+
+/// Closes the gap between real trees and their flat pictures where nothing else of this file is in; on by itself only for who has raised the quality.
+const GAP_SWITCH: &str = "XIAOHU_NATIVE_TREE_GAP";
+/// The setting, and what both consoles have for it (low 0, medium 1, high 2, ultra 3): up to there the title's factor is 1 and there is no gap.
+const QUALITY: &str = "tree_quality";
+const MEDIUM: f64 = 1.0;
+/// Raises the quality to High where nobody chose one (`settings/optimised.rs`).
+const FARTHER: &str = "XIAOHU_NATIVE_FARTHER";
+
+/// What the gap mend goes by, beside the place itself: the title's 1.0 and its table for the quality, the multiplication before and the store behind the
+/// place, the one reader of what is stored, and the setting's write of the number that the place reads.
+#[rustfmt::skip]
+const GAP_GUARDS: &[(usize, &[u8])] = &[
+    (ONE, &[0, 0, 128, 63]),
+    (QUALITIES, &[0, 0, 128, 63, 0, 0, 128, 63, 0, 0, 192, 63, 0, 0, 0, 64]),
+    (0x00dc_576b, &[0xc5, 0xb2, 0x59, 0xc0]),
+    (HANDOFF, &STOCK),
+    (0x00dc_577d, &[0xc5, 0xfa, 0x11, 0x05, 0xb3, 0x0f, 0x8b, 0x06]),
+    (IMPOSTER_FACTOR, &[0xc5, 0xfa, 0x10, 0x05, 0xe0, 0xf4, 0x80, 0x02, 0xc3]),
+    (0x05eb_78b8, &[0xc5, 0xfa, 0x11, 0x0d, 0x78, 0x58, 0xa0, 0x00]),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gap {
+    /// The flat pictures begin where they do at Medium.
+    Closed,
+    /// The switch says no.
+    TurnedOff,
+    /// The quality is the title's own or below: its factor is 1, there is no gap, and nothing is changed.
+    NotRaised,
+}
+
+/// `said`: the switch's own word, if it has one. `quality`: what the player has for the trees' quality at the start, if anything. `farther`: whether the
+/// quality is raised where nobody chose.
+fn gap(said: Option<bool>, quality: Option<f64>, farther: bool) -> Gap {
+    match said {
+        Some(false) => Gap::TurnedOff,
+        Some(true) => Gap::Closed,
+        None if quality.is_some_and(|quality| quality > MEDIUM) || (quality.is_none() && farther) => Gap::Closed,
+        None => Gap::NotRaised,
+    }
+}
+
+/// How far a tree is gone without the mend, in metres: from where the real one ends (`begins`, where its flat picture begins at Medium) to where the
+/// title has the flat picture begin with the factor of the quality.
+#[cfg(test)]
+fn gone(begins: f32, factor: f32) -> f32 {
+    begins * factor - begins
+}
+
+/// The gap mend alone: where neither the longer reach nor the finer models are in (they set the place themselves, [`edits`]).
+///
+/// # Safety
+/// As [`install`].
+unsafe fn close_gap(base: usize) {
+    const DOES: &str = "with the trees' quality above Medium their flat pictures begin where the real trees end, not 1.5 or 2 times as far";
+    let said = std::env::var_os(GAP_SWITCH).map(|_| xiaohu_native_core::switch::default_on(GAP_SWITCH));
+    let quality = xiaohu_native_game::settings::SETTINGS.iter().find(|setting| setting.key == QUALITY).and_then(|setting| crate::settings::wanted(setting.target));
+    match gap(said, quality, xiaohu_native_core::switch::on(FARTHER)) {
+        Gap::TurnedOff => tracing::info!("the engine: left as the title has it: {DOES} ({GAP_SWITCH}=0)"),
+        Gap::NotRaised => tracing::info!("the engine: nothing to do: {DOES} ({GAP_SWITCH}; {QUALITY} is {quality:?} at the start, Medium is 1; =1 puts it in all the same)"),
+        Gap::Closed => {
+            if let Some(&(at, _)) = GAP_GUARDS.iter().find(|&&(at, old)| !matches(base, at, old)) {
+                tracing::warn!("the engine: title+{at:#x} is not the code expected, so it is not so that {DOES}");
+                return;
+            }
+            // SAFETY: the place was just compared, whole instruction for whole instruction; no title thread runs yet, by contract.
+            match unsafe { xiaohu_native_loader::patch(base + HANDOFF, &STOCK, &handoff(1.0)) } {
+                Ok(()) => tracing::info!("the engine: {DOES} ({GAP_SWITCH}=0: as the title has it; {QUALITY} is {quality:?} at the start)"),
+                Err(why) => tracing::warn!("the engine: it is not so that {DOES}: {why}"),
+            }
+        }
+    }
 }
 
 type Ptr = *const u8;
@@ -597,6 +680,8 @@ pub(super) unsafe fn install(base: usize) -> Result<bool, String> {
     let reach_choice = parse(super::far_detail::trees(REACH_SWITCH).as_deref());
     let detail_choice = parse(super::far_detail::tree_models(DETAIL_SWITCH).as_deref());
     if reach_choice == Choice::Off && detail_choice == Choice::Off {
+        // SAFETY: by contract. (With one of the two the place is set below, to where their own real trees end.)
+        unsafe { close_gap(base) };
         return Ok(false);
     }
     let times = resolve_reach(reach_choice);
@@ -626,6 +711,42 @@ mod tests {
         assert_eq!(parse(Some("1.5x")), Choice::Fixed(1.5));
         assert_eq!(parse(Some("2")), Choice::Fixed(2.0));
         assert_eq!([Choice::Off, Choice::Auto, Choice::Fixed(1.5), Choice::Fixed(2.0)].map(resolve_reach), [1.0, 1.5, 1.5, 2.0]);
+    }
+
+    #[test]
+    fn the_gap_is_closed_by_itself_only_for_who_raised_the_quality() {
+        // Low, Medium, and nobody chose: the title's factor is 1, nothing is changed.
+        for quality in [None, Some(0.0), Some(1.0)] {
+            assert_eq!(gap(None, quality, false), Gap::NotRaised, "{quality:?}");
+        }
+        // High and Ultra, and High where nobody chose but "farther" raises it.
+        assert_eq!([gap(None, Some(2.0), false), gap(None, Some(3.0), false), gap(None, None, true)], [Gap::Closed; 3]);
+        // Who chose Medium or Low has it, whatever "farther" says.
+        assert_eq!([gap(None, Some(1.0), true), gap(None, Some(0.0), true)], [Gap::NotRaised; 2]);
+        // The switch's own word goes first, both ways.
+        assert_eq!([gap(Some(false), Some(3.0), true), gap(Some(true), None, false), gap(Some(true), Some(1.0), false)], [Gap::TurnedOff, Gap::Closed, Gap::Closed]);
+    }
+
+    #[test]
+    fn the_gap_mend_changes_only_what_the_multiplication_reads() {
+        let to = |code: [u8; 8]| (HANDOFF + 8).wrapping_add_signed(i32::from_le_bytes([code[4], code[5], code[6], code[7]]) as isize);
+        let ours = handoff(1.0);
+        // The title reads the number of the quality; ours the title's own 1.0, with the same instruction.
+        assert_eq!((to(STOCK), to(ours)), (CURRENT, ONE));
+        assert_eq!(ours, [0xc5, 0xfa, 0x59, 0x05, 0x61, 0x17, 0x20, 0x05]);
+        assert_eq!(ours[..4], STOCK[..4]);
+        // The place itself is among what is compared first, and the longer reach still sets it to its own.
+        assert!(GAP_GUARDS.contains(&(HANDOFF, &STOCK[..])));
+        assert_eq!([to(handoff(1.5)), to(handoff(2.0))], [QUALITIES + 8, QUALITIES + 12]);
+    }
+
+    #[test]
+    fn without_the_mend_a_tree_is_gone_for_half_or_all_of_its_reach() {
+        // The title's table, low to ultra, and a tree whose flat picture begins at 100 m with Medium.
+        let factors = [1.0, 1.0, 1.5, 2.0];
+        assert_eq!(factors.map(|factor| gone(100.0, factor)), [0.0, 0.0, 50.0, 100.0]);
+        // With the mend the factor is 1 at every quality.
+        assert!(factors.iter().all(|_| gone(100.0, 1.0) == 0.0));
     }
 
     #[test]

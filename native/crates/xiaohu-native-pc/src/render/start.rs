@@ -170,6 +170,7 @@ fn without_it(is_listed: bool) {
 pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
+    crate::system::priority::begin();
     let folder = folder(places);
     super::work::start(&device);
     prepare::before_play(&device, places);
@@ -348,6 +349,27 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             });
         };
         thread("pc-kin".into(), Box::new(follow))?;
+    }
+    // (Where the camera is, the engine says once its code was found as expected: until then, and without that, the thread looks and finds no place.)
+    if crate::engine::parts::PIPELINES_BY_PLACE.wanted()
+        && let Some(folder) = self::folder(places)
+    {
+        let (r, before) = (r.clone(), before.clone());
+        let by_place = move || {
+            // SAFETY: plain priority call on the worker thread itself.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            let pipelines = &r.programs.pipelines;
+            let hands = super::by_place::Hands {
+                at: &|| super::frames::world_drawn().then(crate::engine::camera_place::now).flatten(),
+                turn: &|| pipelines.turn_now(),
+                wanted_since: &|turn| pipelines.wanted_since(turn),
+                room: &|| super::kin::has_headroom(crate::system::ram::now()),
+                ask: &|of, quad| pipelines.prepare_beside(of, quad),
+                works: &|| crate::engine::parts::PIPELINES_BY_PLACE.works(),
+            };
+            super::by_place::work(&folder, before, TURN, hands);
+        };
+        thread("pc-by-place".into(), Box::new(by_place))?;
     }
     {
         let (r, own) = (r.clone(), prepare::own_list(places));

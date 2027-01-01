@@ -545,11 +545,18 @@ fn probe_native(hash: u64, args: &[u64]) -> Option<[u64; 4]> {
     }
 }
 
+/// Whether the last frame was one of the world's. Once the gate is open less is enough: a mod's camera inside a wall sees next to nothing, and with the
+/// gate closed the mod could not take it out again (its restoring calls are refused, so the frames stay as empty, until the game is started anew).
+/// A load is still noticed at once: its pictures have a handful of draws, and the title's own word for a loading screen is asked at every tick.
+fn of_the_world(open: bool) -> bool {
+    crate::render::frames::of_the_world() || open && crate::render::frames::still_the_world()
+}
+
 fn sample_live_gate_signals() -> GateSignals {
     let mut s = GateSignals {
         now_ns: now_ns(),
         world_drawn: crate::render::frames::world_drawn(),
-        of_the_world: crate::render::frames::of_the_world(),
+        of_the_world: of_the_world(GATE_OPEN.load(Ordering::Acquire)),
         loading_screen: true,
         save_or_load_busy: crate::system::saves_busy(),
         session_ending: crate::system::is_ending(),
@@ -702,7 +709,7 @@ fn now_ns() -> u64 {
 /// an open gate IMMEDIATELY on any non-world frame (loading/menu), save/load, or session end.
 fn close_gate_if_host_unready() {
     let world_drawn = crate::render::frames::world_drawn();
-    let of_the_world = crate::render::frames::of_the_world();
+    let of_the_world = of_the_world(GATE_OPEN.load(Ordering::Acquire));
     let save_busy = crate::system::saves_busy();
     let ending = crate::system::is_ending();
     if world_drawn && of_the_world && !save_busy && !ending {

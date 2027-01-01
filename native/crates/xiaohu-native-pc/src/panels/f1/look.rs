@@ -153,6 +153,8 @@ pub(super) enum Item {
     ZipLogs,
     /// Opens the settings advisor (`super::studio`), where the benchmark is.
     Benchmark,
+    /// "Tune my PC" (`super::tune`): its page, where a goal is picked.
+    Tune,
     /// The page of the player's own picture settings under names (`super::mine`).
     MyProfiles,
     /// Player profiles (`crate::panels::f1::base::profiles`): add one, and restart to choose who plays.
@@ -236,7 +238,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance", "+far_detail", "+leaner_objects"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_tracing", "+rt_faster", "+faster_rays", "+ray_reconstruction", "+rr_preset", "+rr_raw", "+water_filter", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+rayless_light", "+rt_faster", "+faster_rays", "+ray_reconstruction", "+rr_preset", "+rr_raw", "+water_filter", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
     ),
     (
@@ -244,7 +246,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.effects",
-                &["+vignette", "+aim_vignette", "+darkening_strength", "+screen_gradient", "+screen_overlay", "+lens_flare", "+depth_of_field", "+heat_haze", "+fog_filter", "+weather"],
+                &["+vignette", "+aim_vignette", "+darkening_strength", "+screen_gradient", "+screen_overlay", "+film_grain", "+lens_flare", "+depth_of_field", "+heat_haze", "+fog_filter", "+weather"],
             ),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
@@ -311,7 +313,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
             ("look.section.power", &["+keep_awake", "+background_fps", "+pause_idle", "+record_side", "+cores"]),
             ("look.section.achievements", &["+achievements", "+pause_entries"]),
-            ("look.section.screenshots", &["+screenshot_folder", "+phone_photos"]),
+            ("look.section.screenshots", &["+screenshot_folder", "+phone_photos", "+photo_mode"]),
             ("look.section.sound", &["+quiet_behind", "+dsp_gain"]),
         ],
     ),
@@ -424,7 +426,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         // What the menu does (profiles, export, preload, save...) is on the action bar under
         // every tab ([`entries`]), not here.
         &[
-            ("look.section.menu", &["*benchmark", "*see", "*text", "+menu_key", "+menu_layout", "+menu_graphs"]),
+            ("look.section.menu", &["*benchmark", "*tune", "*see", "*text", "+menu_key", "+menu_layout", "+menu_graphs"]),
             ("look.section.folders", &["*zip_logs"]),
             ("look.section.shaders", &["+preload_workers", "+more_shaders"]),
         ],
@@ -888,7 +890,8 @@ fn tabs(s: &State) -> Vec<Tab> {
     }
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested && !placed[o] {
+        // (One the title does not read has no row: `base::settings::shown`.)
+        if opt.def.page == Page::Untested && !placed[o] && super::base::settings::shown(opt.def.key) {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
@@ -950,7 +953,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o]),
                     Item::Start(n) if matches!(super::extra::STARTS[n].key, "faster_rays" | "leaner_objects") => true,
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
-                        "picture_preset"|"fps60"|"optimised"|"reflex_own_lead"|"second_queue"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"rt_faster"|"ray_reconstruction"|"sharpener"|"shadow_lift"
+                        "picture_preset"|"fps60"|"optimised"|"reflex_own_lead"|"second_queue"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"rayless_light"|"rt_faster"|"ray_reconstruction"|"sharpener"|"shadow_lift"
                         |"shorter_waits"
                         |"fg_keep_full"|"fg_room"|"eight_gb"|"sharp_at_speed"|"far_detail"|"crisp_shadows"
                         // The menu's own layout: never only in Expert, or a column with its
@@ -975,6 +978,9 @@ fn tabs(s: &State) -> Vec<Tab> {
             first.items.insert(6.min(first.items.len()), Item::Neural("enabled"));
         }
         let cards: Vec<Item> = quick.sections.first().map(|s| s.items.clone()).unwrap_or_default();
+        // (Below the cards: "Tune my PC" finds their values by measuring. The simple view has no tab of the tools, where its own place is, and
+        // nobody looks for it at the end of Advanced.)
+        quick.sections.push(Section { title: "look.section.tune", items: vec![Item::Tune] });
         let pinned:Vec<_>=studio::pins(s).iter().copied().filter(|i|!cards.contains(i)).collect();
         if !pinned.is_empty(){quick.sections.push(Section{title:"look.simple.favorites",items:pinned.clone()});}
         let recent: Vec<Item> = RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|i| !cards.contains(i) && !pinned.contains(i)).collect();
@@ -1279,6 +1285,7 @@ fn tools_item(key: &str) -> Option<Item> {
         "*zip_logs" => Item::ZipLogs,
         // (Else only behind T, Tools, where nobody looks for it and the search does not go.)
         "*benchmark" => Item::Benchmark,
+        "*tune" => Item::Tune,
         "*my_profiles" => Item::MyProfiles,
         _ => return None,
     })
@@ -1296,6 +1303,7 @@ fn tools_action(item: Item) -> Option<&'static str> {
         Item::AutoDetect => "look.auto",
         Item::ZipLogs => "look.zip_logs",
         Item::Benchmark => "look.benchmark",
+        Item::Tune => "look.tune",
         Item::MyProfiles => "look.mine",
         Item::AddPlayer => "look.add_player",
         Item::SwitchPlayer => "look.switch_player",
@@ -1586,6 +1594,12 @@ fn run_action(s: &mut State, item: Item, armed: bool) {
                 s.menu.look.tab = s.menu.look.search_from;
             }
             studio::launch(s, true);
+        }
+        Item::Tune => {
+            if s.menu.look.search.take().is_some() {
+                s.menu.look.tab = s.menu.look.search_from;
+            }
+            studio::launch_tune(s);
         }
         Item::MyProfiles => {
             if s.menu.look.search.take().is_some() {
@@ -1891,6 +1905,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         | Item::AutoDetect
         | Item::ZipLogs
         | Item::Benchmark
+        | Item::Tune
         | Item::MyProfiles
         | Item::AddPlayer
         | Item::SwitchPlayer
@@ -2519,7 +2534,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         match list.get(at) {
             // The menu's actions are on the bar, not in a tab's rows; one put there would act
             // as on the bar.
-            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen | Item::ModCompare)) => {
+            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::Tune | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen | Item::ModCompare)) => {
                 // (A click on a row comes as Right.)
                 if act & CONFIRM != 0 || act & RIGHT != 0 && matches!(item, Item::ModAdd | Item::ModAddFolder | Item::ModOpen) {
                     run_action(s, item, armed);
@@ -2851,7 +2866,7 @@ fn view(s: &State) -> View {
             n += 1;
             line_items.push((lines.len(), *item));
             let line = match *item {
-                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen | Item::ModCompare) => {
+                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::Tune | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen | Item::ModCompare) => {
                     let key = action_key(item).unwrap_or_default();
                     Line::Row {
                         label: t(&format!("{key}.label")).to_owned(),
@@ -3135,7 +3150,9 @@ fn view(s: &State) -> View {
             Vec::new(),
             Vec::new(),
         ),
-        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen)) => {
+        // (Its help names how long it takes. Seen on the bench: the row said "about {0} minutes".)
+        Some(&Item::Tune) => (t("look.tune.label").to_owned(), crate::panels::f1::base::core::i18n::format("look.tune.about", &[&super::tune::minutes()]), Vec::new(), Vec::new()),
+        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::Tune | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen)) => {
             let key = tools_action(item).unwrap_or_default();
             (t(&format!("{key}.label")).to_owned(), t(&format!("{key}.about")).to_owned(), Vec::new(), Vec::new())
         }

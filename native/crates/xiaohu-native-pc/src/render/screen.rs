@@ -632,7 +632,8 @@ impl State {
                 && matches!(format_of_it, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM);
             // (Without a second picture the interface may be in this one: it is not to be sharpened.)
             self.pass.sharp = sharpen::last::takes(alone && texel_for_pixel && !bright && chain.white <= 0.0 && over.is_some());
-            let show_over = !crate::mod_api::hides_title_ui();
+            // (Nor while Photo Mode is open: `scene/hud.rs`.)
+            let show_over = !crate::mod_api::hides_title_ui() && !crate::scene::hud::hidden();
             let laid = Laid {
                 under: under(),
                 over: show_over.then_some(over.as_ref()).flatten().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),

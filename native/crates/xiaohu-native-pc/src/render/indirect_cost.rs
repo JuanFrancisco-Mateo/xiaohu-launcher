@@ -16,7 +16,8 @@ fn what_calls_with_nothing_to_do_cost() {
     let code = |n: u32| {
         compiled("cs_6_6", &format!("RWStructuredBuffer<uint> o : register(u0); [numthreads(8, 8, 1)] void main(uint3 i : SV_DispatchThreadID) {{ o[(i.x + i.y * 64) & 4095] = i.x * {n}; }}"))
     };
-    let (Some(one), Some(two)) = (code(3), code(5)) else { return };
+    // (As many programs as stand in a row where hits of rays are shaded, or nearly.)
+    let Some(codes) = (0..64).map(|n| code(2 * n + 3)).collect::<Option<Vec<_>>>() else { return };
     let root = signature(d);
     // SAFETY: plain creations and lists of our own, run to their end; the buffers hold what the calls read.
     unsafe {
@@ -30,7 +31,7 @@ fn what_calls_with_nothing_to_do_cost() {
             std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
             state
         };
-        let states = [made(&one), made(&two)];
+        let states: Vec<_> = codes.iter().map(|code| made(code)).collect();
         let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
         let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
         let mut calls: Option<ID3D12CommandSignature> = None;
@@ -45,13 +46,17 @@ fn what_calls_with_nothing_to_do_cost() {
         d.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries).unwrap();
         let (queries, times) = (queries.unwrap(), committed(d, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE));
         let rate = gpu.queue.GetTimestampFrequency().unwrap() as f64;
-        for (name, direct, half, other_state, view) in [
-            ("a plain call of one group", true, 1, false, false),
-            ("read by the card, one group", false, 1, false, false),
-            ("read by the card, nothing", false, 0, false, false),
-            ("  the same, a root view set before each", false, 0, false, true),
-            ("  the same, another state before each", false, 0, true, true),
-            ("a plain call of nothing, another state before each", true, 0, true, true),
+        for (name, direct, half, other_state, view, counts, skipped) in [
+            ("a plain call of one group", true, 1, false, false, false, false),
+            ("read by the card, one group", false, 1, false, false, false, false),
+            ("read by the card, nothing", false, 0, false, false, false, false),
+            ("  the same, a root view set before each", false, 0, false, true, false, false),
+            ("  the same, another state before each", false, 0, true, true, false, false),
+            ("    and it counts itself (EMPTY_DISPATCH)", false, 0, true, true, true, false),
+            ("    and all of them are left out by a predicate", false, 0, true, true, false, true),
+            ("one group, another state before each", false, 1, true, true, false, false),
+            ("    and it counts itself (EMPTY_DISPATCH)", false, 1, true, true, true, false),
+            ("a plain call of nothing, another state before each", true, 0, true, true, false, false),
         ] {
             let mut least = f64::MAX;
             for _ in 0..5 {
@@ -60,9 +65,13 @@ fn what_calls_with_nothing_to_do_cost() {
                     l.SetPipelineState(&states[0]);
                     l.SetComputeRootUnorderedAccessView(0, written.GetGPUVirtualAddress());
                     l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    if skipped {
+                        // (The first 8 bytes are nought.)
+                        l.SetPredication(&numbers, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                    }
                     for i in 0..EACH {
                         if other_state {
-                            l.SetPipelineState(&states[i as usize & 1]);
+                            l.SetPipelineState(&states[i as usize % states.len()]);
                         }
                         if view {
                             l.SetComputeRootUnorderedAccessView(0, written.GetGPUVirtualAddress() + 256 * (i & 7));
@@ -70,8 +79,12 @@ fn what_calls_with_nothing_to_do_cost() {
                         if direct {
                             l.Dispatch(half as u32, 1, 1);
                         } else {
-                            l.ExecuteIndirect(&calls, 1, &numbers, half * EACH * 12 + i * 12, None, 0);
+                            let at = half * EACH * 12 + i * 12;
+                            l.ExecuteIndirect(&calls, 1, &numbers, at, counts.then_some(&numbers), if counts { at } else { 0 });
                         }
+                    }
+                    if skipped {
+                        l.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
                     }
                     l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                     l.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
@@ -253,5 +266,66 @@ fn a_mesh_draw_counts_itself_by_what_was_written_last_in_the_same_list() {
             let wrong: Vec<_> = got.iter().enumerate().filter(|&(i, &n)| n != (i as u32 % 3) * (i as u32 % 2)).take(8).collect();
             assert!(wrong.is_empty(), "behind a wait for {name}: draw and groups {wrong:?}");
         }
+    }
+}
+
+/// The same for a dispatch, which `XIAOHU_NATIVE_PC_EMPTY_DISPATCH=1` leans on: as many groups run as without the count.
+#[test]
+fn a_dispatch_counts_itself_by_what_was_written_last_in_the_same_list() {
+    const CALLS: u32 = 600;
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    // (Groups in x: 0, 1, 0, 3, 0, 5 and again; two in y. The fourth word counts.)
+    let writes = "RWStructuredBuffer<uint> o : register(u0); [numthreads(1, 1, 1)] void main() { uint n = o[3]; o[3] = n + 1; o[0] = (n % 6) * (n % 2); o[1] = 2; o[2] = 1; }";
+    let works = "RWStructuredBuffer<uint> o : register(u0); [numthreads(1, 1, 1)] void main() { uint was; InterlockedAdd(o[0], 1, was); }";
+    let (Some(writes), Some(works)) = (compiled("cs_6_5", writes), compiled("cs_6_5", works)) else { return };
+    let root = signature(d);
+    // SAFETY: plain creations and lists of our own, run to their end.
+    unsafe {
+        let made = |code: &[u8]| -> ID3D12PipelineState {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let state = d.CreateComputePipelineState(&desc).unwrap();
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            state
+        };
+        let (writes, works) = (made(&writes), made(&works));
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+        let mut calls: Option<ID3D12CommandSignature> = None;
+        d.CreateCommandSignature(&desc, None, &mut calls).unwrap();
+        let calls = calls.unwrap();
+        let numbers = committed(d, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let ran = committed(d, D3D12_HEAP_TYPE_DEFAULT, u64::from(CALLS) * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        gpu.write_buffer(&numbers, 0, &[0; 256]);
+        gpu.write_buffer(&ran, 0, &vec![0; CALLS as usize * 4]);
+        gpu.run(|l| {
+            let wait = || {
+                let all = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                };
+                l.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all } }]);
+            };
+            l.SetComputeRootSignature(&root);
+            for i in 0..u64::from(CALLS) {
+                l.SetPipelineState(&writes);
+                l.SetComputeRootUnorderedAccessView(0, numbers.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+                wait();
+                l.SetPipelineState(&works);
+                l.SetComputeRootUnorderedAccessView(0, ran.GetGPUVirtualAddress() + 4 * i);
+                l.ExecuteIndirect(&calls, 1, &numbers, 0, &numbers, 0);
+                wait();
+            }
+        });
+        let got: Vec<u32> = gpu.read_buffer(&ran, 0, u64::from(CALLS) * 4).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let wrong: Vec<_> = got.iter().enumerate().filter(|&(i, &n)| n != 2 * (i as u32 % 6) * (i as u32 % 2)).take(8).collect();
+        assert!(wrong.is_empty(), "call and groups {wrong:?}");
     }
 }

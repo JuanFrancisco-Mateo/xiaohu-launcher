@@ -37,7 +37,7 @@ Say ($files -eq $SupportedLocales.Count) "the launcher knows every file of local
 
 # Every text of the window has a key.
 $table = New-UiTextTable $en $en
-$plain = '^(?:Xiaohu v9\.8\.7|Ctrl\+(?:\d|Enter)|D3D12 AGILITY SDK|%LOCALAPPDATA%\\victory\\logs|HOW-TO-RUN\.md|docs\\controls-and-input\.md)$'
+$plain = '^(?:Xiaohu v9\.8\.7|Ctrl\+(?:\d|Enter)|D3D12 AGILITY SDK|%LOCALAPPDATA%\\victory\\logs|HOW-TO-RUN\.md|docs\\controls-and-input\.md|buymeacoffee\.com/larpxiaohu)$'
 [xml]$x = $Xaml
 $texts = @($x.SelectNodes('//@Text|//@Content|//@Header|//@ToolTip|//@AutomationProperties.Name') | ForEach-Object { $_.Value } | Where-Object { $_ -cmatch '[A-Za-z]{2}' -and $_ -notmatch '^\{' } | Sort-Object -Unique -CaseSensitive)
 $none = @($texts | Where-Object { $_ -cnotmatch $plain -and -not (Find-UiText $table $_) })

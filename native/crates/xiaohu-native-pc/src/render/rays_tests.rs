@@ -991,6 +991,28 @@ fn packed_bytes_handles_blocks_tail_unreadable_and_cap() {
         |_| Some(400),
     );
     assert_eq!(zero_len, PACKED_HEAD);
+    // Only what the list itself says is its length for good (`RAY_LENGTHS_KEPT`): its head and all of its blocks were read and say something. A bound
+    // that stands in for it is asked for again.
+    let read_of = |bytes: &[u8], at: u64, dst: &mut [u8]| {
+        let rel = (at - 0x1000) as usize;
+        let there = rel + dst.len() <= bytes.len();
+        if there {
+            dst.copy_from_slice(&bytes[rel..rel + dst.len()]);
+        }
+        there
+    };
+    assert_eq!(g.packed_length(0x1000, |at, dst| read_of(&head_bytes, at, dst), |_| None), (348, true));
+    assert_eq!(g.packed_length(0x1000, |at, dst| read_of(&head_bytes, at, dst), |_| Some(160)), (160, true));
+    assert_eq!(g.packed_length(0x1000, |at, dst| read_of(&head_bytes[..12], at, dst), |_| Some(512)), (512, false), "its blocks are not there");
+    assert_eq!(g.packed_length(0x1000, |_, _| false, |_| Some(512)), (512, false));
+    assert_eq!(g.packed_length(0x1000, |at, dst| read_of(&zero_head, at, dst), |_| Some(400)), (PACKED_HEAD, false), "nothing is in it yet");
+    // A head that says more than fits anywhere, as one that is not written yet may: the buffer's room, for the moment.
+    let wild: Vec<u8> = [0x1ffffu32, u32::MAX, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(g.packed_length(0x1000, |at, dst| read_of(&wild, at, dst), |_| Some(640)), (640, false));
+    // Two lists are the same one where they lie at the same place with the same counts.
+    let other = triangles([PACKED, FLOATS_3], [15, 15], 0x1040, 0x2000, 15);
+    assert_eq!(g.packed_key(), triangles([PACKED, FLOATS_3], [15, 15], 0x1000, 0x3000, 15).packed_key());
+    assert!(g.packed_key() != other.packed_key() && g.packed_key() != triangles([PACKED, FLOATS_3], [18, 15], 0x1000, 0x2000, 15).packed_key());
 }
 
 /// Cause 2: freed bottom-level structures wait until every living top-level scene has rebuilt (or been rebuilt to empty)

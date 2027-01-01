@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Mutex, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_COMMITMENT_LIMIT, GetLastError, S_OK};
@@ -18,7 +18,7 @@ use windows::Win32::System::Memory::{
 use windows::core::HRESULT;
 
 use super::imports::Ours;
-use super::pieces;
+use super::{pieces, trim};
 use crate::render::promise;
 use crate::render::slow::{self, On};
 
@@ -148,7 +148,8 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
     let align = if kind & (LARGE | MIDDLE) == LARGE { 2 << 20 } else { 0 };
     let new = match (by, access) {
         SHARED => Heap::new(bytes, align).map(|heap| HEAP.get_or_init(|| heap).at),
-        OTHERS => pieces::new(bytes, align),
+        // (In parts for the card where that is asked for: `XIAOHU_NATIVE_PC_HEAP_PARTS`.)
+        OTHERS => pieces::heap(bytes, align, out()),
         _ => range(bytes, align, kind & MEM_COMMIT.0 != 0),
     };
     new.unwrap_or(0)
@@ -174,6 +175,41 @@ struct Heap {
 
 static HEAP: OnceLock<Heap> = OnceLock::new();
 
+/// `XIAOHU_NATIVE_PC_PIECES_OUT=1` (off by default): what is new in the heap leaves the working set until somebody uses it ([`Heap::goes_out`]). With
+/// `XIAOHU_NATIVE_PC_HEAP_PARTS` the engine's own heaps do the same ([`pieces::heap`]).
+fn out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_PIECES_OUT"))
+}
+
+/// Bytes of new pieces that left the working set.
+static WENT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// So many bytes went. After 1, 3 and 10 minutes the log says how much of the heap is in the working set: what the part is worth.
+fn went_out(bytes: u64) {
+    static TELLS: Once = Once::new();
+    WENT_OUT.fetch_add(bytes, Relaxed);
+    TELLS.call_once(|| {
+        let tells = || {
+            for wait in [60, 120, 420] {
+                std::thread::sleep(Duration::from_secs(wait));
+                if let Some(heap) = HEAP.get() {
+                    let (there, all) = heap.there();
+                    tracing::info!(
+                        "memory: pieces out: {} MiB of the heap for both processors left the working set when new; {} of its {} MiB are there now",
+                        WENT_OUT.load(Relaxed) >> 20,
+                        there >> 20,
+                        all >> 20
+                    );
+                }
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("pc-pieces-out".into()).spawn(tells) {
+            tracing::warn!("memory: nobody tells of the pieces that are out: {e}");
+        }
+    });
+}
+
 impl Heap {
     fn new(bytes: usize, align: usize) -> Option<Heap> {
         let at = range(bytes, align.max(PIECE), false)?;
@@ -195,6 +231,10 @@ impl Heap {
                     if !pieces::fill(self.at + n * PIECE, (end * PIECE).min(self.bytes) - n * PIECE) {
                         return false;
                     }
+                    // (Before anybody is told that they are there: nobody has written to them then.)
+                    if out() && pieces::may_go() {
+                        went_out(self.goes_out(n, end));
+                    }
                     self.filled[n..end].iter().for_each(|piece| piece.store(true, Release));
                 }
                 n = end + 1;
@@ -206,9 +246,40 @@ impl Heap {
         true
     }
 
+    /// New pieces, `first` up to `end`, leave the working set: showing them to the card touched every page ([`pieces`]), used or not, and there they
+    /// stay until Windows runs short. How many bytes went.
+    ///
+    /// It is done before they are written down as there, so nobody has written to them: whoever else is handed a block in them waits for
+    /// [`Self::filling`], and the block that brought them here has not been handed out. What goes is empty pages, then, and none that somebody is at work
+    /// in. They go as they are, and Windows keeps them ([`trim::take`]): a page comes back when the game touches it or the card is shown the piece
+    /// (`MakeResident`), from the page file if Windows has written it there by then. Nothing is freed: the pieces stay committed, and their heaps for the
+    /// card too. (Windows could be told to forget them, `MEM_RESET`, and would write none down. Not done: a page the card's side still held then would be
+    /// another one than the game's from there on, and nobody has looked whether that can be.)
+    fn goes_out(&self, first: usize, end: usize) -> u64 {
+        let began = Instant::now();
+        let (at, to) = (self.at + first * PIECE, self.at + (end * PIECE).min(self.bytes));
+        let went = trim::take(at, to - at);
+        slow::spent(On::Memory, began.elapsed());
+        went
+    }
+
+    /// How many bytes of its pieces are in the working set, and how many they have. It takes its time: each question takes a lock that others want as
+    /// well.
+    fn there(&self) -> (u64, u64) {
+        let (mut there, mut all) = (0, 0);
+        for n in (0..self.filled.len()).filter(|&n| self.filled[n].load(Acquire)) {
+            let bytes = PIECE.min(self.bytes - n * PIECE);
+            there += trim::there(self.at + n * PIECE, bytes);
+            all += bytes as u64;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (there, all)
+    }
+
     fn line(&self) -> String {
         let pieces = self.filled.iter().filter(|piece| piece.load(Relaxed)).count();
-        format!("the heap for both processors has {} MiB, {} blocks in two pieces of it", pieces * PIECE >> 20, self.across.load(Relaxed))
+        let out = if out() { format!(", {} MiB of it left the working set when new", WENT_OUT.load(Relaxed) >> 20) } else { String::new() };
+        format!("the heap for both processors has {} MiB, {} blocks in two pieces of it{out}", pieces * PIECE >> 20, self.across.load(Relaxed))
     }
 }
 
@@ -256,7 +327,7 @@ extern "system" fn hand_out(object: usize, bytes: usize, align: usize) -> usize 
 
 /// What is known of the shared heap, for the log.
 pub(crate) fn line() -> String {
-    HEAP.get().map_or_else(|| "there is no heap for both processors yet".into(), Heap::line)
+    HEAP.get().map_or_else(|| "there is no heap for both processors yet".into(), Heap::line) + &pieces::line()
 }
 
 // ---- The render targets' pool --------------------------------------------------------------------------------------------------------------
@@ -639,6 +710,31 @@ mod tests {
         assert_eq!((there(), heap.across.load(Relaxed)), (vec![0, 2, 3, 4, 5, 6, 7], 1));
         assert!(heap.used(at + bytes - 16, 16) && is_there(at + bytes - 1) && pieces::around(at + bytes - 1).unwrap().to == at + bytes);
         assert_eq!(heap.line(), "the heap for both processors has 128 MiB, 1 blocks in two pieces of it");
+    }
+
+    #[test]
+    fn new_pieces_of_the_shared_heap_leave_the_working_set_and_come_back_as_they_are_used() {
+        let heap = Heap::new(4 * PIECE, 0).unwrap();
+        let (at, both) = (heap.at, 2 * PIECE as u64);
+        // Two pieces in one, for a block that begins in the first and ends in the second.
+        assert!(heap.used(at + PIECE - 4096, 8192) && heap.there().1 == both);
+        // As when the card is shown them: the first byte of every page is read and written back.
+        for page in (at..at + 2 * PIECE).step_by(4096) {
+            // SAFETY: memory of this test's.
+            unsafe { (page as *mut u8).write_volatile((page as *const u8).read_volatile()) };
+        }
+        assert!(heap.there().0 >= both / 4 * 3);
+        assert!(heap.goes_out(0, 2) >= both / 4 * 3 && heap.there().0 <= both / 4);
+        // What is written from then on brings back no more than its own pages; the rest is as empty as it was.
+        let (block, bytes) = (at + PIECE - 4096, 8192);
+        // SAFETY: as above.
+        unsafe {
+            (0..bytes).for_each(|i| ((block + i) as *mut u8).write((i * 7 + 1) as u8));
+            assert!((0..bytes).all(|i| ((block + i) as *const u8).read() == (i * 7 + 1) as u8));
+            assert_eq!([((at + 5 * 4096) as *const u8).read(), ((at + 2 * PIECE - 1) as *const u8).read()], [0, 0]);
+        }
+        let there = heap.there().0;
+        assert!(there >= bytes as u64 && there <= both / 4 + 4 * 4096, "{there}");
     }
 
     #[test]

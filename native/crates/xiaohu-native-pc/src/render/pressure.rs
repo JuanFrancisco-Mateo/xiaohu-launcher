@@ -32,16 +32,172 @@ const ZERO_FREE_FRAMES: u32 = 30;
 
 const SWITCH: &str = "XIAOHU_NATIVE_VRAM_PRESSURE";
 
-/// Whether the dynamic distance-band VRAM pressure guard is enabled (`XIAOHU_NATIVE_VRAM_PRESSURE=1`, off by default).
+/// Whether the dynamic distance-band VRAM pressure guard is enabled (`XIAOHU_NATIVE_VRAM_PRESSURE=1`, off by default), in either form.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = xiaohu_native_core::switch::on(SWITCH);
-        if on {
+        if on && !steady() {
             tracing::info!("PC renderer: distance-band VRAM pressure guard active ({SWITCH}=1)");
+        }
+        on || steady()
+    })
+}
+
+// ---- The steady form -----------------------------------------------------------------------------------------------------------------------
+
+/// `XIAOHU_NATIVE_VRAM_PRESSURE_STEADY=1` (off by itself until a run on a full card has shown it): the guard in a form that does not take the textures'
+/// detail for nothing, and does not swing. It turns the guard on by itself. What is other than with `XIAOHU_NATIVE_VRAM_PRESSURE=1`:
+///
+/// * it goes by the bytes in use, without the textures that are only kept for whoever wants them next: those fill every card up to its last gigabyte and
+///   go the moment it is short, so with them a card of 8 GB counted as nearly full all the time;
+/// * the lines are those of what Windows gives us, or of the player's limit: far textures lose a level within [`near`] of it, more within [`full`]. (Not
+///   85 % of the card as it is sold, and a card of 12 GB held to 8 is a card of 8.)
+/// * what Windows moved out is what Windows itself says it moved (`strayed.rs`, `by_rank`), over two looks, and counts only while the card is nearly full.
+///   The estimate from Task Manager's counter said 700 to 900 MiB in the first half minute of every run of 31 Dec 2026 while Windows said none: the third
+///   level at every start;
+/// * a level goes down only when what it gave has room besides ([`Steady::gave`]); when it has to come back at once, how much came back is what it gave from
+///   then on. Without that the same line let it down and brought it back, for ever.
+const STEADY: &str = "XIAOHU_NATIVE_VRAM_PRESSURE_STEADY";
+
+pub(super) fn steady() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(STEADY);
+        if on {
+            tracing::info!("PC renderer: distance-band VRAM pressure guard active in its steady form ({STEADY}=1)");
         }
         on
     })
+}
+
+/// A step up waits so many frames for what the one before brought, unless Windows has moved things out already.
+const SETTLE_FRAMES: u32 = 90;
+/// A step up so soon after a step down is the textures coming back: the level was worth what came.
+const BACK_FRAMES: u32 = 900;
+/// What a level is taken to give until that is known, and the least ever.
+const GAVE_LEAST: u64 = 256 * MIB;
+/// After so many frames without a step, what the levels are taken to give is a quarter less: the scene it was learnt in is behind us.
+const FORGET_FRAMES: u32 = 18_000;
+
+/// So much below what we may have, far textures are a level coarser.
+fn near(room: u64) -> u64 {
+    room.saturating_sub((room / 16).max(512 * MIB))
+}
+
+/// The card is as good as full from here.
+fn full(room: u64) -> u64 {
+    room.saturating_sub(128 * MIB)
+}
+
+/// What the end of a frame knows.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    /// Bytes on the card that somebody uses, and how many we may have.
+    active: u64,
+    room: u64,
+    /// Bytes in use that Windows says it moved out.
+    demoted: u64,
+}
+
+/// The level that is asked for at the least; `over`: for so many frames in a row more was in use than we may have.
+fn floor_of(s: Seen, over: u32) -> u32 {
+    let tight = s.active >= near(s.room);
+    if tight && s.demoted > DEMOTED_LEVEL_FOUR {
+        MOST_PRESSURE
+    } else if (tight && s.demoted > DEMOTED_LEVEL_THREE) || over >= SUSTAINED_OVERSHOOT_FRAMES {
+        3
+    } else if s.active >= full(s.room) {
+        2
+    } else {
+        u32::from(tight)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Steady {
+    level: u32,
+    hot: u32,
+    calm: u32,
+    over: u32,
+    since_raise: u32,
+    since_lower: u32,
+    /// Frames without a step.
+    quiet: u32,
+    /// The level the last step down left, and the bytes in use then.
+    lowered: Option<(u32, u64)>,
+    /// The bytes each level is taken to give: so much has to fit under the level's line before it goes down.
+    gave: [u64; 5],
+}
+
+impl Steady {
+    const NEW: Self = Self { level: 0, hot: 0, calm: 0, over: 0, since_raise: u32::MAX, since_lower: u32::MAX, quiet: 0, lowered: None, gave: [GAVE_LEAST; 5] };
+
+    /// A frame ended. The new level, if it changed.
+    fn step(&mut self, s: Seen) -> Option<u32> {
+        self.since_raise = self.since_raise.saturating_add(1);
+        self.since_lower = self.since_lower.saturating_add(1);
+        self.over = if s.active > s.room { self.over.saturating_add(1) } else { 0 };
+        self.quiet += 1;
+        if self.quiet >= FORGET_FRAMES {
+            self.quiet = 0;
+            self.gave = self.gave.map(|gave| (gave - gave / 4).max(GAVE_LEAST));
+        }
+        let floor = floor_of(s, self.over);
+        if self.level < floor {
+            self.calm = 0;
+            self.hot += 1;
+            if self.hot < RAISE_FRAMES || (self.since_raise < SETTLE_FRAMES && floor < 3) {
+                return None;
+            }
+            (self.hot, self.since_raise, self.quiet) = (0, 0, 0);
+            self.level += 1;
+            // (Back at the level that was left a moment ago: what came back since is what it gives, and never less than twice what was thought.)
+            if let Some((_, had)) = self.lowered.take().filter(|&(left, _)| left == self.level && self.since_lower <= BACK_FRAMES) {
+                let level = self.level as usize;
+                let came = s.active.saturating_sub(had).saturating_add(GAVE_LEAST);
+                self.gave[level] = came.max(self.gave[level].saturating_mul(2)).min((s.room / 4).max(GAVE_LEAST));
+            }
+            return Some(self.level);
+        }
+        self.hot = 0;
+        // (Each level's line is the one that would bring it back: the first two are their own, the others the full card's.)
+        let line = if self.level <= 1 { near(s.room) } else { full(s.room) };
+        if self.level == floor || s.active.saturating_add(self.gave[self.level as usize]) > line {
+            self.calm = 0;
+            return None;
+        }
+        self.calm += 1;
+        if self.calm < LOWER_FRAMES {
+            return None;
+        }
+        (self.calm, self.since_lower, self.quiet) = (0, 0, 0);
+        self.lowered = Some((self.level, s.active));
+        self.level -= 1;
+        Some(self.level)
+    }
+}
+
+static STEADY_STATE: Mutex<Steady> = Mutex::new(Steady::NEW);
+
+/// The steady form's look at a frame's end (from `card::look`): `[used, room]` as the other form has it, the bytes of textures that are only `kept` for
+/// whoever wants them next, the bytes set aside for generated pictures that are not made yet, and the bytes in use that Windows says it moved out.
+pub(super) fn observe_steady(memory: Option<[u64; 2]>, kept: u64, set_aside: u64, demoted: u64) {
+    let Some([used, room]) = memory.filter(|&[_, room]| room != 0) else { return };
+    let seen = Seen { active: used.saturating_sub(kept), room: room.saturating_sub(set_aside.min(room / 2)), demoted };
+    let mut state = STEADY_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(level) = state.step(seen) {
+        LEVEL.store(level, Relaxed);
+        tracing::info!(
+            "PC renderer: VRAM pressure level -> {level} ({} MiB in use and {} only kept, of {}; {} MiB moved out by Windows; level {} goes down with {} MiB to spare; {STEADY}=1)",
+            seen.active >> 20,
+            kept >> 20,
+            seen.room >> 20,
+            demoted >> 20,
+            level.max(1),
+            state.gave[level.clamp(1, MOST_PRESSURE) as usize] >> 20
+        );
+    }
 }
 
 #[inline]
@@ -219,9 +375,60 @@ pub(super) fn observe(memory: Option<[u64; 2]>, dedicated: u64, demoted: u64) {
 mod tests {
     use super::*;
 
+    /// The steady form on a card of 8 GB as Windows gives it, 7,200 MiB: far textures lose a level from 6,688 MiB in use on, more from 7,072.
+    #[test]
+    fn the_steady_form_takes_no_detail_for_nothing_and_does_not_swing() {
+        if std::env::var_os(STEADY).is_none() {
+            assert!(!steady(), "off by itself");
+        }
+        let room = 7_200 * MIB;
+        assert_eq!([near(room), full(room), near(16_000 * MIB)], [6_688 * MIB, 7_072 * MIB, 15_000 * MIB]);
+        let seen = |active: u64, demoted: u64| Seen { active: active * MIB, room, demoted: demoted * MIB };
+        let run = |s: &mut Steady, frames: u32, seen: Seen| (0..frames).filter_map(|_| s.step(seen)).collect::<Vec<u32>>();
+
+        // Three quarters full, where the other form began, and up to the line: nothing, however long. What Windows moved out counts for nothing with room left,
+        // as in the first half minute of a run and behind another window.
+        let mut s = Steady::NEW;
+        assert!(run(&mut s, 2_000, seen(5_900, 0)).is_empty() && run(&mut s, 2_000, seen(6_687, 0)).is_empty());
+        assert!(run(&mut s, 2_000, seen(5_000, 900)).is_empty() && s == Steady { quiet: 6_000, since_raise: u32::MAX, since_lower: u32::MAX, ..Steady::NEW });
+
+        // Over the line: one level after eight frames, and no second one, for the card is not full.
+        assert_eq!((run(&mut s, RAISE_FRAMES - 1, seen(6_800, 0)), run(&mut s, 1, seen(6_800, 0)), run(&mut s, 2_000, seen(6_800, 0))), (vec![], vec![1], vec![]));
+        // The far textures gave 300 MiB. With the old rule the level went after 150 frames below the line and was back eight frames later, for ever. Here
+        // it stays until what it gave has room besides.
+        assert!(run(&mut s, 5_000, seen(6_500, 0)).is_empty());
+        assert_eq!(run(&mut s, LOWER_FRAMES, seen(6_300, 0)), vec![0]);
+        // They come back, and more with them than was thought: the level is worth that from now on, and the same 6,300 MiB do not let it go again.
+        assert_eq!(run(&mut s, 200, seen(6_800, 0)), vec![1]);
+        assert_eq!(s.gave[1], (500 + 256) * MIB);
+        assert!(run(&mut s, 5_000, seen(6_300, 0)).is_empty() && s.level == 1);
+        assert_eq!(run(&mut s, LOWER_FRAMES, seen(5_900, 0)), vec![0]);
+        // Much later the lesson fades by a quarter at a time, never below the least.
+        assert!(run(&mut s, 2 * FORGET_FRAMES, seen(5_000, 0)).is_empty());
+        assert_eq!(s.gave, [GAVE_LEAST, (756 * MIB - 756 * MIB / 4 - (756 * MIB - 756 * MIB / 4) / 4).max(GAVE_LEAST), GAVE_LEAST, GAVE_LEAST, GAVE_LEAST]);
+
+        // A full card: a second level, but only after the first has had a second and a half to show what it brings.
+        let mut s = Steady::NEW;
+        assert_eq!(run(&mut s, RAISE_FRAMES + SETTLE_FRAMES - 1, seen(7_100, 0)), vec![1]);
+        assert_eq!(run(&mut s, 1, seen(7_100, 0)), vec![2]);
+        // More in use than there is, for two seconds: the third. Windows moves a gigabyte of it out: the last, at once.
+        assert!(run(&mut s, SUSTAINED_OVERSHOOT_FRAMES - 1, seen(7_300, 0)).is_empty());
+        assert_eq!(run(&mut s, RAISE_FRAMES, seen(7_300, 0)), vec![3]);
+        assert_eq!(run(&mut s, RAISE_FRAMES, seen(7_300, 1_100)), vec![4]);
+        assert!(run(&mut s, 1_000, seen(7_300, 1_100)).is_empty() && s.level == MOST_PRESSURE);
+        // With room again it comes down a level at a time, each when what it gave fits under the full card's line; what Windows left outside holds nothing.
+        assert_eq!(run(&mut s, 3 * LOWER_FRAMES, seen(6_000, 1_100)), vec![3, 2, 1]);
+        assert_eq!((run(&mut s, 2 * LOWER_FRAMES, seen(6_000, 1_100)), s.level), (vec![0], 0));
+
+        // What Windows moved out of a card that is nearly full: three levels without waiting between them.
+        let mut s = Steady::NEW;
+        assert_eq!(run(&mut s, 3 * RAISE_FRAMES, seen(6_700, 300)), vec![1, 2, 3]);
+        assert!(run(&mut s, 1_000, seen(6_700, 300)).is_empty());
+    }
+
     #[test]
     fn switch_is_off_by_default_and_drops_thin_far_bands_first() {
-        if std::env::var_os(SWITCH).is_none() {
+        if std::env::var_os(SWITCH).is_none() && std::env::var_os(STEADY).is_none() {
             assert!(!enabled());
             assert_eq!(band_drop(0), 0);
         }

@@ -10,6 +10,11 @@
 //! - Only active when the PC has >= 8 GiB free RAM. A thread of its own looks once a second, whether or not anything is read: below 8 GiB free the cache gets smaller, below 6 all of it
 //!   goes. It goes at once, too, where Windows refused memory to anybody of us (`refused::gives`; for the game's own and the card's `render::promise::refused`), and stays away for a minute.
 //! - Uses 2-hit admission so one-shot streaming reads never thrash hot repeated pieces.
+//!
+//! `XIAOHU_NATIVE_PC_RPF_OFTEN=1` (a part of `engine/parts.rs`, off until measured) puts it in place as `auto` does, unless `XIAOHU_NATIVE_RPF_RAM_MB` says something else,
+//! and lets what is asked for seldom go first: a piece stays for as many more rounds of the line as it was asked for, up to [`ROUNDS`]. It can take turns in one run:
+//! while it is held off nothing is given out, so everything is unpacked as without it. Pieces are laid in all the same, or it would begin each turn with what was
+//! asked for a minute ago: so the turns say what the pieces that are there spare, not what laying them in costs. That is in both halves.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -21,6 +26,7 @@ use super::file_reads;
 use super::prepared::{self, Id};
 use super::ram::{self, Ram};
 use super::reads::{Packing, Read, Source};
+use crate::engine::parts::RPF_OFTEN;
 
 use zlib_rs::crc32::crc32;
 
@@ -49,6 +55,8 @@ const LOOKS_EVERY: Duration = Duration::from_secs(1);
 /// So long (ms) nothing is kept after all of it went: because little was free, and because Windows refused somebody memory.
 const COOLDOWN_MS: u64 = 30_000;
 const REFUSED_MS: u64 = 60_000;
+/// The most rounds of the line a piece can have before it by being asked for ([`HotRpf::often`]).
+const ROUNDS: u8 = 7;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static HOT: OnceLock<HotRpf> = OnceLock::new();
@@ -116,6 +124,8 @@ struct Entry {
     sum: u32,
     /// When it was asked for last.
     stamp: u64,
+    /// So many rounds of the line it still has before it. (Nought without [`HotRpf::often`].)
+    rounds: u8,
 }
 
 #[derive(Default)]
@@ -154,7 +164,8 @@ impl Shard {
     }
 
     /// Evicts least-recently-used entries until `self.bytes + need <= cap`. Returns `(evicted_count, freed_bytes)`.
-    /// (One that was asked for since it was put into the line goes to its end once more. So a hit writes one number, and the line is never longer than there are entries.)
+    /// (One that was asked for since it was put into the line goes to its end once more. So a hit writes one number, and the line is never longer than there are entries.
+    /// So does one that has rounds before it, for one of them: each time it was asked for gave it one, so in all there are no more steps here than there were hits.)
     fn evict_for(&mut self, cap: usize, need: usize) -> (u64, usize) {
         let (mut evicted, mut freed) = (0u64, 0usize);
         while self.bytes.saturating_add(need) > cap {
@@ -167,8 +178,11 @@ impl Shard {
                 self.bytes = 0;
                 break;
             };
-            let now = self.entries.get(&cand).map_or(stamp, |entry| entry.stamp);
-            if now != stamp {
+            let again = self.entries.get_mut(&cand).filter(|entry| entry.stamp != stamp || entry.rounds > 0).map(|entry| {
+                entry.rounds = entry.rounds.saturating_sub(1);
+                entry.stamp
+            });
+            if let Some(now) = again {
                 self.order.push_back((cand, now));
             } else if let Some(removed) = self.entries.remove(&cand) {
                 let len = removed.data.len();
@@ -184,6 +198,8 @@ impl Shard {
 struct HotRpf {
     /// Configured maximum bytes (never exceeded).
     configured: u64,
+    /// What is asked for often stays longer, and it takes turns ([`RPF_OFTEN`]).
+    often: bool,
     /// Current active cap (shrinks or drops to 0 when OS memory gets short).
     cap_bytes: AtomicU64,
     used_bytes: AtomicU64,
@@ -208,6 +224,7 @@ impl HotRpf {
     fn new(configured: u64) -> HotRpf {
         HotRpf {
             configured,
+            often: false,
             cap_bytes: AtomicU64::new(configured),
             used_bytes: AtomicU64::new(0),
             drop_epoch: AtomicU64::new(0),
@@ -270,7 +287,7 @@ impl HotRpf {
 
     /// Whether it is here just now. (Nothing is counted, and it does not stay longer for that.)
     fn has(&self, read: &Read) -> bool {
-        if self.cap_bytes.load(Relaxed) == 0 {
+        if self.cap_bytes.load(Relaxed) == 0 || self.is_held() {
             return false;
         }
         let Some(id) = self.id_of(read) else { return false };
@@ -278,7 +295,15 @@ impl HotRpf {
         shard.drop_epoch == self.drop_epoch.load(Relaxed) && shard.entries.contains_key(&id)
     }
 
+    /// Whether it gives nothing out just now, for it takes turns with unpacking everything. (What is there stays, and what is unpacked is laid in.)
+    fn is_held(&self) -> bool {
+        self.often && !RPF_OFTEN.works()
+    }
+
     fn get(&self, read: &Read, out: &mut [u8]) -> Option<usize> {
+        if self.is_held() {
+            return None;
+        }
         let id = self.id_of(read)?;
         self.asks.fetch_add(1, Relaxed);
         self.asked_bytes.fetch_add(u64::from(read.bytes), Relaxed);
@@ -292,6 +317,9 @@ impl HotRpf {
             shard.clock = clock;
             let entry = shard.entries.get_mut(&id)?;
             entry.stamp = clock;
+            if self.often {
+                entry.rounds = (entry.rounds + 1).min(ROUNDS);
+            }
             (Arc::clone(&entry.data), entry.sum)
         };
         let n = data.len();
@@ -366,7 +394,7 @@ impl HotRpf {
         }
         let clock = shard.clock.wrapping_add(1);
         shard.clock = clock;
-        shard.entries.insert(id, Entry { data, sum, stamp: clock });
+        shard.entries.insert(id, Entry { data, sum, stamp: clock, rounds: 0 });
         shard.order.push_back((id, clock));
         shard.bytes += len;
         self.used_bytes.fetch_add(len as u64, Relaxed);
@@ -529,10 +557,22 @@ impl HotRpf {
     }
 }
 
-/// Initializes the in-memory archive cache if `XIAOHU_NATIVE_RPF_RAM_MB` is set and the PC has >= 8 GiB free RAM.
+/// What is to be done: as `XIAOHU_NATIVE_RPF_RAM_MB` says, and as `auto` where it says nothing and [`RPF_OFTEN`] is wanted.
+fn choice_with(said: Option<&str>, often: bool) -> Choice {
+    match said.map(str::trim).filter(|said| !said.is_empty()) {
+        None if often => Choice::Auto,
+        said => parse_choice(said),
+    }
+}
+
+/// Initializes the in-memory archive cache if `XIAOHU_NATIVE_RPF_RAM_MB` is set, or [`RPF_OFTEN`] is wanted, and the PC has >= 8 GiB free RAM.
 pub(super) fn install() {
-    let choice = parse_choice(std::env::var("XIAOHU_NATIVE_RPF_RAM_MB").ok().as_deref());
+    let often = RPF_OFTEN.wanted();
+    let choice = choice_with(std::env::var("XIAOHU_NATIVE_RPF_RAM_MB").ok().as_deref(), often);
     if choice == Choice::Off {
+        if often {
+            RPF_OFTEN.is_not("XIAOHU_NATIVE_RPF_RAM_MB says that nothing is to stay in memory");
+        }
         return;
     }
     let now = ram::now();
@@ -545,9 +585,12 @@ pub(super) fn install() {
             "files: in-memory archive cache stays off (needs >= 8 GiB free RAM; free {} MiB)",
             now.map_or(0, |r| r.free / MIB)
         );
+        if often {
+            RPF_OFTEN.is_not("this PC has no memory to spare for it (16 GB or less, or under 8 GiB free)");
+        }
         return;
     }
-    if HOT.set(HotRpf::new(cap)).is_err() {
+    if HOT.set(HotRpf { often, ..HotRpf::new(cap) }).is_err() {
         return;
     }
     let looks = std::thread::Builder::new().name("pc-rpf-ram".into()).spawn(|| {
@@ -560,10 +603,19 @@ pub(super) fn install() {
         Ok(thread) => {
             let _ = LOOKS.set(thread.thread().clone());
             ON.store(true, Relaxed);
-            tracing::info!("files: in-memory archive cache active up to {} MiB (XIAOHU_NATIVE_RPF_RAM_MB)", cap / MIB);
+            if often {
+                RPF_OFTEN.is_there("what the archives give most often stays unpacked in memory");
+            }
+            let by = if often { "what is asked for often stays longer, XIAOHU_NATIVE_PC_RPF_OFTEN" } else { "XIAOHU_NATIVE_RPF_RAM_MB" };
+            tracing::info!("files: in-memory archive cache active up to {} MiB ({by})", cap / MIB);
         }
         // (Without anybody who gives the memory back none is taken.)
-        Err(why) => tracing::warn!("files: in-memory archive cache stays off, for nobody can look after its memory: {why}"),
+        Err(why) => {
+            tracing::warn!("files: in-memory archive cache stays off, for nobody can look after its memory: {why}");
+            if often {
+                RPF_OFTEN.is_not("nobody can look after its memory");
+            }
+        }
     }
 }
 
@@ -665,6 +717,62 @@ mod tests {
         assert_eq!(choose_cap(Choice::Auto, ram(64 * GIB, 20 * GIB, 24 * GIB), false), 3 * GIB);
         assert_eq!(choose_cap(Choice::Fixed(2 * GIB), ram(32 * GIB, 7 * GIB, 12 * GIB), false), 0);
         assert_eq!(choose_cap(Choice::Fixed(2 * GIB), ram(32 * GIB, 10 * GIB, 12 * GIB), false), 2 * GIB);
+    }
+
+    #[test]
+    fn wanted_for_what_is_asked_often_it_is_there_as_auto_unless_the_other_switch_says_something() {
+        assert_eq!((choice_with(None, false), choice_with(None, true), choice_with(Some(" "), true)), (Choice::Off, Choice::Auto, Choice::Auto));
+        assert_eq!((choice_with(Some("0"), true), choice_with(Some("2048"), true)), (Choice::Off, Choice::Fixed(2 * GIB)));
+        assert_eq!((choice_with(Some("auto"), false), choice_with(Some("64"), false)), (Choice::Auto, Choice::Fixed(MIN_CAP)));
+    }
+
+    #[test]
+    fn what_was_asked_for_often_outlives_what_was_asked_for_last() {
+        let id = |n: u8| Id::from_bytes([n; 12]);
+        let entry = |stamp, rounds| Entry { data: Arc::from([0u8; 10].as_slice()), sum: 0, stamp, rounds };
+        // Two pieces fill it, the second asked for last, and room is wanted for a third: which of the two is left.
+        let left = |rounds: [u8; 2]| {
+            let mut shard = Shard { bytes: 20, ..Shard::default() };
+            for (n, stamp) in [(1u8, 5), (2, 6)] {
+                shard.entries.insert(id(n), entry(stamp, rounds[usize::from(n) - 1]));
+                shard.order.push_back((id(n), u64::from(n)));
+            }
+            assert_eq!(shard.evict_for(20, 10), (1, 10));
+            assert_eq!((shard.bytes, shard.order.len(), shard.entries.len()), (10, 1, 1));
+            let rounds = shard.entries.values().next().unwrap().rounds;
+            (shard.entries.contains_key(&id(1)), rounds)
+        };
+        // Without rounds the one asked for longer ago goes, as it always did; with three against one it stays, and has paid for that.
+        assert_eq!((left([0, 0]), left([3, 1]), left([1, 1])), ((false, 0), (true, 1), (false, 0)));
+        // However many rounds everything has, room is made: a round is paid each time the line comes by.
+        let mut shard = Shard { bytes: 40, ..Shard::default() };
+        for n in 1..=4u8 {
+            shard.entries.insert(id(n), entry(u64::from(n), ROUNDS));
+            shard.order.push_back((id(n), u64::from(n)));
+        }
+        assert_eq!(shard.evict_for(40, 30), (3, 30));
+        assert!(shard.entries.contains_key(&id(4)) && shard.order.len() == 1);
+    }
+
+    #[test]
+    fn a_piece_gains_a_round_each_time_it_is_asked_for_and_none_without_the_part() {
+        let folder = Folder::new("hot-rpf-often");
+        let payload = bytes(40_000, 23);
+        let packed = stream(&payload);
+        let city = open_as(&folder, "city.rpf", r"g:\levels.rpf", &packed);
+        let mut dst = vec![0u8; payload.len() + 64];
+        let read = Read { from: Source::File(city, 0), stored: packed.len() as u32, packing: Packing::Stream, to: dst.as_mut_ptr() as usize, bytes: dst.len() as u32, kept: None };
+        for (often, asked, rounds) in [(false, 10, 0), (true, 3, 3), (true, 10, ROUNDS)] {
+            let cache = HotRpf { often, ..HotRpf::new(16 * MIB) };
+            assert!(!cache.is_held());
+            cache.put(&read, &payload);
+            cache.put(&read, &payload);
+            for _ in 0..asked {
+                assert_eq!(cache.get(&read, &mut dst), Some(payload.len()));
+            }
+            let id = cache.id_of(&read).unwrap();
+            assert_eq!(cache.shard_of(id).lock().unwrap().entries[&id].rounds, rounds, "{often} {asked}");
+        }
     }
 
     #[test]

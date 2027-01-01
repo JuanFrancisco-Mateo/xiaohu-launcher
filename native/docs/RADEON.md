@@ -56,10 +56,13 @@ none has been seen on a card with this renderer yet.
 | `UNBOUND` (off) | What stands for bytes nobody bound has memory as far as 32 bits reach, one tile of noughts over and over, and another for what is written there. It goes before `RX9000_NOTHING`. No Radeon has run it | `render/unbound.rs` |
 | `BROKEN_POINTS` | With rays: corners that are no numbers yet, because their file is still loading, lie at one point and not nowhere | `shaders/rays.hlsl`, `corners` |
 | `UNBUILT` | Under Windows, with rays: a pass that names a structure the engine has not had built yet is left out, and does not run over the one with nothing in it. A few while a world loads | `render/structures.rs`, `asks_too_early` |
-| `GATHERS` | Under Windows, with rays: the two programs that gather light along rays wait for all that was written before them, and what follows waits for them | `render/recorder.rs`, `gathers` |
+| `GATHERS` | Under Windows, with rays and without them (`RADEON_RAYS_OFF.md`): the two programs that gather light along rays wait for all that was written before them, and what follows waits for them | `render/recorder.rs`, `gathers` |
 | `KEPT` | Under Windows, in the first setup: a process of its own has the driver make its files for finished code, and when all is compiled another one has it make all once more, which finds what the driver has not kept (`driver-kept.txt` beside the pipelines; the exit code 0x80000b5e is no crash) | `render/prepare.rs`, `Proof` |
+| `FILES_WATCH` (off) | Under Windows: AMD's driver keeps the code the card runs in files of its own (`AMD\DxcCache\<the program's name ...>.parc`), and nothing of ours was bound to them. When all is made, how many bytes it has there for this program is written down (`amds-files-<number>.bin` beside the pipelines). A start that finds less than half of it (Adrenalin's "Reset Shader Cache") takes no pipeline for finished, before play: all are asked for once more, and only what is gone is compiled. Twice for one driver at the most. Without it six slow pipelines in play find that out, it is mended at the start after, and once for a driver (`finished.rs`). No Radeon has run it | `render/amds_files.rs` |
 | `BUILDS` (`<n>`, off) | With rays: at most so many structures are built beside each other, on any Radeon. An RX 6000 has 4 by itself, later cards no limit | `render/rays.rs`, `builds_at_once` |
+| `CARRY_QUEUE` (`1` or `2`, off) | Where the processor cannot write the card's memory in place (Windows 10, no Resizable BAR; the log warns of it): what it writes is copied by a queue of our own that computes (`1`) or draws (`2`), not by one that only copies. Expected to help where the driver keeps `UPLOAD` memory in the card's (AMD's guide for Smart Access Memory), and to cost where it does not. No Radeon has run it; any card takes it. To try it where the processor can write in place: with `XIAOHU_NATIVE_PC_RENDER_GPU_UPLOAD=0` | `render/carry.rs`, `By` |
 | `HOLD_FREED` | Under Windows, with rays: freed bottom-level structures wait until every living top-level scene has rebuilt (and empty scenes whose top-level structure still holds instances are rebuilt to empty). `0` turns it off, `1` turns it on for any card | `render/rays.rs`, `render/hooks_rays.rs` |
+| `SINGLE_TARGET` (off) | Under Windows: the G-buffer's single-target form (the meshlet flush's) is compiled before play for the pairs something was drawn with, as an NVIDIA card has it since 4.2.3, but never for all. The first start takes longer; without it each such pair is compiled in play while the frame waits. `XIAOHU_NATIVE_PC_RENDER_SINGLE_TARGET=0` goes first. No Radeon has run it. The line `single-target form is compiled before play for what was drawn with (a Radeon` says that it is on | `render/ahead.rs`, `of_a_radeon` |
 | `PLACES` | Under Windows, with rays: the list of structure places lives in a default-heap Enhanced-Barriers buffer updated on the card with `WriteBufferImmediate` (`MARKER_OUT`) and pre/post `COPY_DEST` barriers instead of a legacy `COMMON` CPU-mapped buffer, gated on DIRECT+COMPUTE support. `0` turns it off | `render/rays.rs`, `render/structures.rs` |
 
 Without a switch: every root view the ray-structure builder reads (packed triangle blocks and 16-bit corner numbers, small corners, kept positions/normals, and instance descriptions) is bounded to the contiguous backed span shown to the card (`render/rays.rs`, `render/structures.rs`, `shaders/rays.hlsl`), the pass for glass (`cad3ecfdcdcf2a7d`) is left out on every Radeon under Windows (`left_out`), and a program that asks for a ray structure in a table nobody set gets one with nothing in it, not address nought (`Rays::of_no_table`).
@@ -88,6 +91,130 @@ after the start, as the world appeared. With those four off it went on (30 Dec 2
 
 F1 says beside Ray tracing on every RX 9000 that it is experimental there, with rays or without: that is the one thing such a card has otherwise without them.
 
+## Layouts
+What is known, reckoned and guessed about what our layouts cost a Radeon (1 Jan 2027; no such card here, so nothing of it is measured by us).
+
+- **Known, from players' logs** (`29dec-g`, `29dec-f`, `29dec-h`): "back to the layouts between lists" took an RX 6950 XT 0.57 to 0.58 ms a frame in 43 to 50 lists
+  (11 to 14 us each, drawn at 1280x720), an RX 9060 XT and an RX 9070 XT 0.10 to 0.15 ms in 43 to 66 lists (2 to 3 us each).
+- **Known, from AMD's open layer under its drivers** (PAL, `gfx9Image.cpp`, `InitLayoutStateMasks`; `gfx9Barrier.cpp`): up to the RX 7000 a colour target (DCC) and depth (HTILE)
+  stay packed only in layouts of the graphics and the compute engine, never of the engine that only copies; leaving those is one pass over the whole texture
+  (`DccDecompress`, `ExpandDepthStencil`), and depth that came home to a layout one may copy into is summed up anew before it is drawn into again. For the RX 9000
+  (`gfx12Image.cpp`) colour has no such states at all, and depth only loses what it knows of far and near. That fits the logs: the RX 9000 pays a fifth.
+- **Known, from the makers' words**: Microsoft's description of the barriers says of `DIRECT_QUEUE_COMMON` "reduced decompress operations" and "strongly recommended whenever
+  possible"; AMD's guide for its cards says "Avoid GENERAL / COMMON layouts unless required".
+- **Known, from our code**: every texture is in `COMMON` at both ends of every list and whenever a target is no longer bound (`render/layouts.rs`, `Layout::api`). A Radeon has
+  the title on one queue unless the player chose F1's row (`engine/threads_async.rs`, `is_for`), so `XIAOHU_NATIVE_PC_RENDER_NEAR=1` counts there as it is.
+- **Reckoned**: that AMD's driver for Direct3D unpacks for `COMMON` as PAL's open part would. With `RENDER_NEAR=1` an RX 6000 or 7000 is expected to save most of the 0.45 ms
+  between its lists and the RX 9000's, and what the same changes cost inside a list, which no log has apart (`XIAOHU_NATIVE_PC_LAYOUT_LEDGER=1` counts them); more with more pixels.
+  An RX 9000 is expected to gain next to nothing.
+- **Guessed, and left**: depth at rest in a layout for reading alone, so that an RX 9000 keeps what it knows of far and near. It needs a change of layout in front of every copy
+  into a depth texture, which is a new kind of barrier for a driver that has stopped cards at barriers before (`render/orderly.rs`), for a gain nobody can name.
+
+For a tester with an RX 6000 or 7000, rays off, the same drive twice: once with `XIAOHU_NATIVE_PC_LAYOUT_LEDGER=1` alone, once with `XIAOHU_NATIVE_PC_RENDER_NEAR=1` besides.
+Look in the game's log (`REPORT.cmd` gathers it) for `targets and depth rest in DIRECT_QUEUE_COMMON` (it is on) and the lines `PC renderer: layouts (`; send both logs and the fps of both.
+
+## What an NVIDIA card has by itself and a Radeon has not
+
+Read from the code on 1 Jan 2027 (every place that asks for the card's maker). We have no Radeon: "expected" is reckoned from the logs of four players'
+cards (RX 6700 XT, 6950 XT, 9060 XT, 9070 XT; versions 4.0.1 to 4.1.1) and from what an RTX 4070 gained, and no run on a Radeon stands behind it.
+What is off for every card alike is not here.
+
+**Off only because nobody tried it.** Nothing known speaks against these, and none has AMD's compiler make anything in play. One at a time:
+
+| What | With an NVIDIA card | To try on a Radeon | Expected, and why | What could go wrong |
+|---|---|---|---|---|
+| Shorter shader waits: a draw takes the other form of its pipeline while its own is not there (`render/relative.rs`) | on where nobody chose | `XIAOHU_NATIVE_PC_RENDER_RELATIVES=1` (F1 has no row there). The lines `a draw takes the other form` and `a draw wanted it, which took` | Fewer long frames, no more frames a second. On an RX 6950 XT the ten seconds with a compile in them had a longest frame of 165 ms (median) against 20 ms, and of 79 pipelines compiled in play 12 were another form of a pair compiled before in the same run | What fades is whole for a moment. Its third part, pipelines no list has, stays off with AMD's compiler (`render/start.rs`) |
+| Load more shaders at the start (`render/programs.rs`, `complete_at_start`) | on where nobody chose, above 16 GB | `XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1`. The line `a start fills the pipeline room` | Fewer pipelines made in play: a start fills the room for them from this PC's list and the usual one, and a draw that misses fetches its neighbours. How many of that card's 33 and 46 it would have had ready is not known | A longer start, 0.3 to 0.5 MB of memory a pipeline. It rests with 16 GB or less |
+| The G-buffer's single-target form before play (`render/ahead.rs`) | on under Windows | `XIAOHU_NATIVE_RADEON_SINGLE_TARGET=1`, above | Fewer long frames where the meshlet flush meets a pair for the first time (an RTX: four in one frame, 1.9 s). The Radeon logs are older than that and say nothing | A longer first start |
+| "More fps with ray tracing": the probes' caches, the gather's rays and the reflections rest between the console's frames (`engine/parts.rs`, `RT_FASTER`) | on where nobody chose, through "Faster ray tracing on NVIDIA" | F1's row, or `XIAOHU_NATIVE_RT_FASTER=1`; RX 6000 and 7000 only | With rays and above 30 frames a second: compute programs took an RX 6950 XT 4.18 ms with rays and 2.35 without, and at 50 frames two in five rest: up to 0.7 ms of 19.2 | `gather_rest` stops by itself where the pack's program binds otherwise, which a Radeon's may. Not on an RX 9000, where rays lose the card as it is |
+
+**Off for a reason that holds in part: work first.**
+
+- *The pack's clean-up* (`xiaohu_native_pack::set_card`, `emit::set_lean(card.nvidia)`): "compared with a ready pack's on this kind of card alone". It would make
+  all of a Radeon's programs shorter (200 of a kind, before and after the step that brought it: pixel 3,836 to 3,517 instructions, compute 8,650 to 8,095,
+  mesh 1,861 to 1,774), and it is the widest thing in this list. But two things ride on the same word that a Radeon must not get: the number of a view in
+  the heap goes without its bound (`emit/shader.rs`, `heap_handle`; `emit/lower.rs`, `ResourceHeap`), which is how RX 6000 cards were lost, and the class
+  cone, which is the fast floats of "The cures". It needs a group of its own here (`LEAN`) that keeps both, a new pack, and a player with patience: every
+  program is another then, in a compiler that has crashed over patterns before.
+- *Our own programs for the ground's plants, things on bones and leaves* (`render/nvidia.rs`, forms 5 and 6; -0.18 ms in the city, -1.2 in a meadow, leaves
+  -0.21 on an RTX 4070 in the other engine). They read views out of the heap by a number, in HLSL by hand, and the cure for that (`views_of_the_first_lane`)
+  is the converter's. Built with the care of `build_radeon.rs` they could come; as they are, not.
+- *The second queue by itself* (`engine/threads_async.rs`, `is_for`): "the class it was measured on, and no other". `XIAOHU_NATIVE_SECOND_QUEUE=1` works on any
+  card. On every Radeon in the logs the compute queue did 0.00 ms and compute was the largest cost; all four lost cards stood inside runs of compute.
+- *The set for full cards by itself* (`render/limit.rs`, `by_itself`): "nobody has tried it on other makers' cards". `XIAOHU_NATIVE_CARD_SET=1` works on any. Some of
+  its parts give memory back, which `KEEPS_HEAPS` above is there to keep.
+- *The other four of "Faster ray tracing on NVIDIA"*: the sun's program traces without the care of "The cures"; the closer test, the light's forms and the
+  probes' every other point are forms only an NVIDIA card's pack has.
+
+**Off for a reason that holds: leave.** The wide builds (a table over the whole heap without an end: the kind of address RX 6000 cards were lost at; not
+worth their 0.35 to 0.5 ms). A structure of instances brought up to date, more than four builds at once on an RX 6000, the glass pass, the fast floats,
+normals in the place of corners, a barrier between copies on the copy queue, pipelines no list has made in play, play before all is compiled, more than 8
+compile threads, the driver woken in play: each stands in this file or in PC_RENDER.md with the card that was lost or the picture that was wrong. The
+narrower waits (`XIAOHU_NATIVE_PC_WAITS_BUT_TARGETS`, `XIAOHU_NATIVE_PC_COMPUTE_WAITS`) count with an NVIDIA card alone for a stated reason, and are off by
+themselves there too.
+
+**Nothing in it.** NVIDIA's own things (DLSS, Reflex, Streamline, its driver's heaps and places of samplers). Heaps of 1 MiB against 4
+(`XIAOHU_NATIVE_PC_RENDER_BUFFER_HEAP=1`: memory, no time). F1's auto-detect holds a Radeon to the careful settings for want of players' data
+(`panels/f1/base/rig.rs`): lifting that costs frames and gains none.
+
+## Card memory
+The sets that give memory of a full card back (`EIGHT_GB_PACK`, `CARD_SET`, what a full card of 10 to 12 GB gets; `PC_RENDER.md`, "A full card") are for
+NVIDIA's cards alone. No Radeon of 8 or 12 GB has sent a record of this renderer with its memory in it. Two of 16 GB have (29 Dec 2026, 4.0.1): an
+RX 6950 XT at 1920x1080 with FSR Quality and rays off held 14,000 to 14,250 of 14,750 MiB from the 15th minute on, with 250 to 1,250 MiB more beside the
+card than at the start, and an RX 9060 XT at 2560x1440 11,834 of 13,282 after 17 minutes, still rising. What held it the records do not say.
+
+`XIAOHU_NATIVE_RADEON_SAVINGS` (off by itself, under Windows; `panels/f1/base/radeon_saves.rs`) gives a Radeon the parts that are reckoned safe, in steps.
+Nothing here has run on one.
+
+| Part | On a Radeon | Step |
+|---|---|---|
+| `LAZY_COPIES` | 32 MiB are not taken until the first copy of constants is made; then by the same call as at the start | `1` |
+| `RAY_LIST_SHORT` | rays off: 64 KiB in place of 32 MiB. With rays on the list is whole, and so is the one the card writes (`RADEON_PLACES`) | `1` |
+| `VRAM_RESERVE` | Windows takes from other programs first (DXGI, no maker's own); nothing on a card of more than 12 GB | `1` |
+| `DEAD_BY_PAGES=watch` | lets nothing go; says how many MiB of old targets the second step could give, and warns if one is read later | `watch` |
+| `KEPT_BY_ROOM`, `VRAM_HEADROOM` | fewer textures nobody shows are kept and more stays free: they leave as on every card at its last gigabyte, only sooner. More of them come back from the PC's memory | `2` |
+| `FREE_DEAD_TARGETS`, `DEAD_BY_PAGES` | old targets go while the card is short, 12 GB and less. Slots show nothing first, as for a texture never made | `2` |
+| `RAY_NORMALS` | does nothing: a Radeon's pack has its own six programs, and corners stay | none |
+| `FIXED_ROOM_SMALL` | sized from an RTX 4070's logs. Its part for heaps is left out by `KEEPS_HEAPS`; the rest leaves 8 MiB for copies of constants, which are made once the second addresses are all taken, and an RX 6700 XT had 14,978 of 15,360 taken after ten minutes | none |
+| `SPACE_TIGHT_HEAPS` | what it gives back sooner stays all the same (`KEEPS_HEAPS`); the rest makes 16 MiB of heaps ahead and not 32, so more while a frame is drawn | none |
+| `FREE_DEAD_PROACTIVE`, `LAZY_UAV_BIRTH` | give targets back on a card with room, every 150 frames: after the second step has run | none |
+| `FG_SPARE_BACK`, `CARD_LINE`, `VRAM_PRESSURE` | frees in play what frame generation set aside; the other two are seen | none |
+
+An RX 9000 with ray tracing asked for at the start, and a Radeon inside a processor, have the first step alone whatever is asked for. (Rays turned on in
+F1 later do not take the second step back: it is chosen at the start.)
+
+For a tester: set `XIAOHU_NATIVE_RADEON_SAVINGS=watch` (then `2` at the next start), play 15 minutes in the city, and send the log's lines with
+`RADEON_SAVINGS`, `card memory breakdown:`, `no page is left`, `a dead target is read by` and `lazy constant copies`, and the last line with `limits:`.
+
+## The driver's processor time
+Looked at on 1 January 2027, against AMD's RDNA performance guide (gpuopen.com) and the code of its open layer under the drivers (PAL, github.com/GPUOpen-Drivers/pal).
+**Nothing of it is measured on a Radeon**: no log of a player says what the processor spends inside the driver. `XIAOHU_NATIVE_PC_CALL_COST=1` is there to find out
+(`PC_RENDER.md`, "What the driver's calls cost").
+
+| What AMD's guide says | What we do | Where |
+|---|---|---|
+| "The driver does not do redundant state tracking" | known: the recorder sets no pipeline, root signature, root value, block of words, buffer, viewport or target that is set already | `render/recorder.rs`, `arguments`, `set`, `fixed_state` |
+| "The fast path for ExecuteIndirect is to use only a draw/dispatch in the command signature" | known: each of our four has one argument, and one command a call | `render/recorder.rs`, `Renderer::new`, `indirect` |
+| "Avoid copying descriptors", but from a heap the card does not see; `CopyDescriptorsSimple` | known: views are copied from the plain heap to the seen one so | `render/views.rs` |
+| "at least 10 draws" a list | known: 2271 and 3102 draws a frame (RX 9070 XT, RX 9060 XT) in 43 to 66 lists | the players' logs of 29 Dec 2026 |
+| "Try to stay below 13 DWORDs" of a root signature, "to avoid spilling user data to memory" | **not so**, known from the pack: every draw with a mesh program has more, 53 words on average and 56 to 63 for four in five; two thirds of the dispatches too. The words of `b0` come first (some 37 of them), so the addresses and tables of a draw all lie behind the 13th | `render/rootsig.rs` |
+
+What the last one costs is reckoned, not known. PAL keeps what is behind the registers in one table and copies all of it (51 words at the most) to new memory at each draw
+or dispatch for which any of it changed; nothing else. At 3000 draws that is under 0.1 ms of a frame's recording, spread over its threads. (PAL itself gives a stage of
+a draw 30 registers and a dispatch 13; whether AMD's driver for Direct3D 12 does the same is not public.) The two ways round it were thrown away:
+- The words behind an address (two words for a block; `rootsig.rs` does it where 64 do not hold all): then we make the copy the driver made, 256 bytes of the tables'
+  ring for each stage of each draw, and a draw that finds no room there is left out. Every pipeline is another one and compiles anew (20 minutes on an RX 9060 XT), and
+  the guide says of reads through root addresses that one out of bounds can hang the card.
+- Another order cannot help: what changes with each draw is first already.
+
+Also known: a record (`XIAOHU_NATIVE_RECORD`) has the card write a mark at every draw for the first minutes, later at each change of targets. The guide: "Don't ship with a
+buffer marker per draw call. It can limit the amount of work in flight." Players have none; but every number we have from a Radeon is from a record, so a Radeon's frames
+a second in a record are a lower bound, and only records compare with records.
+
+Still to try on a Radeon, in this order, one at a time: `XIAOHU_NATIVE_PC_CALL_COST=1` (costs next to nothing, changes nothing that is drawn); then
+`XIAOHU_NATIVE_PC_SUBMIT_BATCH=1` (the guide: "Try to batch command buffers together into a single submission", each costs a call into Windows; off for every card until
+measured, and no Radeon has run it).
+
 ## What was not taken from Classic, and why
 - Its program by hand for the light of the frames before (`34fb51b8a0312e82`): a third shorter, but only because it has neither the light leaves borrow
   at night nor the test for whose colour a history holds. With `TEST` there is the base's, in strict floats and with what is no number kept out of
@@ -98,3 +225,26 @@ F1 says beside Ray tracing on every RX 9000 that it is experimental there, with 
 - Fences between the atomics of the console's builder of structures, and limits for its reads by address: no such program runs here, the renderer
   builds structures itself.
 - Classic's lists' words in the user data: views come through the root signature here.
+
+## Shadows: what the players' records say (1 Jan 2027)
+Read from the `times` lines of seven records of three Radeons (29 Dec 2026; RX 6950 XT at 1920x1080, RX 9060 XT at 2560x1440, RX 9070 XT at 1920x1080), each
+draw and dispatch added up by its program's name. Such a line names about half of the card's time, so these are the least the shadows take; nothing here
+was measured by us on a Radeon.
+
+- All shadow work that is named: 0.4 to 0.85 ms in the middle sample of a record, 1.3 ms at the most, of 12 to 34 ms the queue works: at most 5 to 8 %.
+  No piece of it is slow on a Radeon alone: an RTX 5060 Ti's log has the same draws at the same size (0.62 ms for the solid things in the sun's maps).
+- The sun's maps, solid things (`MS_VS_CascadeShadows_draw`): 0.2 to 0.7 ms on the RX 6950 XT, in every sample by day.
+- The sun's maps, leaves and fences (`.._drawskinnedTexture` with `PS_CascadeShadows_texture`): up to 0.34 ms there, up to 0.57 ms on the RX 9060 XT.
+  `XIAOHU_NATIVE_CUTOUT_SHADOWS_NEAR=1` leaves them out of the two far maps; with the three maps a profile has, that is all past 11 metres, and is seen.
+- The sun's maps, the far pictures of trees (`VS_Octa..Ortho`): on the RX 9060 XT alone, in four of nine samples, 0.17 to 0.92 ms for one to three draws.
+  `XIAOHU_NATIVE_IMPOSTER_SHADOWS_NEAR=1` and `XIAOHU_NATIVE_NO_IMPOSTER_SHADOWS=1` (`PC_RENDER.md`) leave them out; neither has run on any card.
+- The filter that makes the sun's shadow of the maps, in tiles: the plain one 0.07 to 0.42 ms, the one for tiles with casters that let coloured light
+  through (`CS_ShadowRenderTiledCascadesAlpha..`) up to 0.82 ms on the RX 9060 XT, 0.41 in the middle of the six samples that have it. The title's own
+  "Tinted see-through shadows" (`shadow_alpha_tinted_shadows`, from the next start) is what should end it; nobody has looked at what the picture loses.
+- Lamps: 8 to 70 dispatches a frame that cull for their maps, 0.05 to 0.29 ms together. Their draws have no name that tells them apart.
+- The title draws the sun's maps at half their width by itself at night and about sunrise and sunset (`engine/sun_form.rs`); by day the maps are whole.
+  Maps of fewer points (`directional_shadow_quality`) save little of this: the draws are bound by their triangles, not by the maps' points. (Reckoned.)
+
+For a tester, one run: `XIAOHU_NATIVE_PC_PARTS=no_imposter_shadows,cutout_shadows_near,nothing:40`, a drive through woods by day, and the lines that
+begin `parts:` and `the sun's shadows: .. draws of trees' far pictures` of the log. (`imposter_shadows_near` in a run of its own: beside the part that
+leaves all of them out it does nothing for half of its turns.)

@@ -72,7 +72,7 @@ pub use stream_stop::go_on_with_a_full_pool;
 pub use stacks::{Thread, dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use title_faults::{LEFT_ALONE, enable_title_faults, title_fault_notices};
+pub use title_faults::{CLOCK, LEFT_ALONE, by_its_own_switch, enable_title_faults, title_fault_notices};
 pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};

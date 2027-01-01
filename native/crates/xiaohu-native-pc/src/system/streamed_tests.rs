@@ -362,3 +362,52 @@ fn a_full_pool_gets_a_few_steps_more() {
     assert_eq!(steps(own + (200 << 20)), [128, 200]);
     assert!(steps(own).is_empty() && steps(own / 2).is_empty());
 }
+
+#[test]
+fn what_lies_there_for_the_card_leaves_the_working_set_and_stays_as_it_is() {
+    let mut p = pool(16 * MB, 16 * MB);
+    // (As with the part: the pool writes down when a chunk came. Without that it tells of nothing.)
+    assert!(p.of_the_card(0, usize::MAX, 5) == (Vec::new(), None));
+    p.born = vec![0; p.pages as usize].into();
+    let mut a = Asks::new(&[5000, 200_000], &[6000, 300_000, 100_000]);
+    let mut b = Asks::new(&[MB], &[2 * MB]);
+    assert!(p.hand_out(a.list()) && p.of_the_card(0, 0, 9).0.is_empty() && p.hand_out(b.list()));
+    let chunks = [(a.at(0), 5000), (a.at(1), 200_000), (a.at(2), 6000), (a.at(3), 300_000), (a.at(4), 100_000), (b.at(0), MB), (b.at(1), 2 * MB)];
+    let byte = |i: usize| (i * 7 + i / 4096) as u8;
+    for (at, bytes) in chunks {
+        // SAFETY: memory the pool gave.
+        (0..bytes).for_each(|i| unsafe { (at as *mut u8).add(i).write(byte(i)) });
+    }
+    // All at once, or step by step: the card's chunks, each once, and nothing of the processor's.
+    let has = |all: &[OfTheCard], at: usize, bytes: usize| all.iter().any(|one| one.at < at + bytes && at < one.at + one.bytes);
+    let born = |all: &[OfTheCard], at: usize| all.iter().find(|one| one.at <= at && at < one.at + one.bytes).map(|one| one.born);
+    let (all, _) = p.of_the_card(0, usize::MAX, 9);
+    let (mut steps, mut from) = (Vec::new(), 0);
+    while let (some, Some(next)) = p.of_the_card(from, 1, 9) {
+        assert!(next > from);
+        steps.extend(some);
+        from = next;
+    }
+    let sum = |all: &[OfTheCard]| all.iter().map(|one| one.bytes).sum::<usize>();
+    assert_eq!([sum(&all), sum(&steps)], [(1 + 5 + 2) * PAGE + 2 * MB; 2]);
+    for (i, (at, bytes)) in chunks.into_iter().enumerate() {
+        assert_eq!([has(&all, at, bytes), has(&steps, at, bytes)], [matches!(i, 2..=4 | 6); 2], "{i}");
+    }
+    // Each with the second it came in; a page of small ones with that of the last of them.
+    assert_eq!([a.at(0), a.at(2), a.at(3), a.at(4), b.at(1)].map(|at| born(&all, at)), [None, Some(5), Some(5), Some(5), Some(9)]);
+    let mut c = Asks::new(&[], &[3000]);
+    assert!(p.of_the_card(0, 0, 20).0.is_empty() && p.hand_out(c.list()) && c.at(0) / PAGE == a.at(2) / PAGE);
+    let (later, _) = p.of_the_card(0, usize::MAX, 30);
+    assert_eq!((sum(&later), [a.at(2), a.at(3), b.at(1)].map(|at| born(&later, at))), (sum(&all), [Some(20), Some(5), Some(9)]));
+    // What was written there went, and is the same when it is read again.
+    let went: u64 = all.iter().map(|one| super::super::trim::take(one.at, one.bytes)).sum();
+    assert!(went >= 2 * MB as u64, "{went}");
+    for (at, bytes) in chunks {
+        // SAFETY: as above.
+        assert!((0..bytes).all(|i| unsafe { (at as *const u8).add(i).read() } == byte(i)));
+    }
+    p.give_back(a.list());
+    p.give_back(b.list());
+    p.give_back(c.list());
+    assert!(is_empty(&p) && WRONG.get() == 0 && p.of_the_card(0, usize::MAX, 31) == (Vec::new(), None));
+}

@@ -127,24 +127,39 @@ fn runs(flags: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
     runs
 }
 
+/// What Windows says of `n` pages from `page` on (nothing: it does not say). It touches none of them.
+fn flags(page: usize, n: usize) -> Vec<usize> {
+    let ask = |i: usize| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: ((page + i) * PAGE) as *mut _, ..Default::default() };
+    let mut said: Vec<_> = (0..n).map(ask).collect();
+    // SAFETY: a question about this process, with room for the answers; it does not touch the pages.
+    let known = unsafe { K32QueryWorkingSetEx(HANDLE(GetCurrentProcess()), said.as_mut_ptr().cast(), size_of_val(&said[..]) as u32) }.as_bool();
+    // SAFETY: a number throughout.
+    if known { said.iter().map(|page| unsafe { page.VirtualAttributes.Flags }).collect() } else { Vec::new() }
+}
+
+/// How many of these bytes are in the working set, in whole pages. It touches none of them.
+pub(super) fn there(at: usize, bytes: usize) -> u64 {
+    let mut pages = 0;
+    let (mut page, end) = (at / PAGE, (at + bytes).div_ceil(PAGE));
+    while page < end {
+        let n = (end - page).min(1024);
+        pages += flags(page, n).into_iter().filter(|flags| flags & 1 == 1).count();
+        page += n;
+    }
+    (pages * PAGE) as u64
+}
+
 /// Takes the pages of these bytes out of the working set. How many bytes were there.
-fn take(at: usize, bytes: usize) -> u64 {
+pub(super) fn take(at: usize, bytes: usize) -> u64 {
     let mut taken = 0;
     let (mut page, end) = (at / PAGE, (at + bytes).div_ceil(PAGE));
     while page < end {
         let n = (end - page).min(1024);
-        let ask = |i: usize| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: ((page + i) * PAGE) as *mut _, ..Default::default() };
-        let mut said: Vec<_> = (0..n).map(ask).collect();
-        // SAFETY: a question about this process, with room for the answers; it does not touch the pages.
-        let known = unsafe { K32QueryWorkingSetEx(HANDLE(GetCurrentProcess()), said.as_mut_ptr().cast(), size_of_val(&said[..]) as u32) }.as_bool();
-        if known {
-            // SAFETY: a number throughout.
-            for (first, n) in runs(said.iter().map(|page| unsafe { page.VirtualAttributes.Flags })) {
-                // SAFETY: of pages that are not held this takes them out of the working set, and says that they were not held. If they are gone
-                // by now it only fails.
-                unsafe { VirtualUnlock(((page + first) * PAGE) as *const _, n * PAGE) };
-                taken += (n * PAGE) as u64;
-            }
+        for (first, n) in runs(flags(page, n).into_iter()) {
+            // SAFETY: of pages that are not held this takes them out of the working set, and says that they were not held. If they are gone
+            // by now it only fails.
+            unsafe { VirtualUnlock(((page + first) * PAGE) as *const _, n * PAGE) };
+            taken += (n * PAGE) as u64;
         }
         page += n;
     }
@@ -300,7 +315,11 @@ mod tests {
     fn what_goes_back_is_the_same_when_it_is_read_again() {
         let bytes: Vec<u8> = (0..1usize << 20).map(|i| (i * 7 + i / 4096) as u8).collect();
         let copy = bytes.clone();
+        assert!(there(bytes.as_ptr() as usize, bytes.len()) >= bytes.len() as u64 / 2);
         assert!(take(bytes.as_ptr() as usize, bytes.len()) >= bytes.len() as u64 / 2);
+        // (Asking where they are does not bring them back; reading them does.)
+        assert!(there(bytes.as_ptr() as usize, bytes.len()) <= bytes.len() as u64 / 2);
         assert_eq!(bytes, copy);
+        assert!(there(bytes.as_ptr() as usize, bytes.len()) >= bytes.len() as u64 / 2);
     }
 }

@@ -29,6 +29,12 @@ pub struct Counts {
     pub packets: AtomicU64,
     pub packet_time: AtomicU64,
     pub bad_packets: AtomicU64,
+    /// With [`crate::once`] on: packets that another stream which stood where this one does had just had, how many of them were not decoded again, how
+    /// many more another stream had had in the middle of something else, and how often a packet was left for later because another thread was at it.
+    pub again: AtomicU64,
+    pub spared: AtomicU64,
+    pub elsewhere: AtomicU64,
+    pub put_off: AtomicU64,
     pub blocks: AtomicU64,
     pub block_time: AtomicU64,
     /// Blocks that were done later than a step after they were given or not taken at all, and the longest any took from there to its end.
@@ -66,6 +72,14 @@ impl Counts {
         let of = |count: &AtomicU64| count.swap(0, Relaxed);
         let ms = |time: &AtomicU64| of(time) as f64 / 1e6;
         let mut line = String::new();
+        // (Only where there is something to say: with the switch off the line is as it was.)
+        let once = match [&self.again, &self.spared, &self.elsewhere, &self.put_off].map(of) {
+            [0, 0, 0, 0] => String::new(),
+            [again, spared, elsewhere, put_off] => format!(
+                ", {again} that another stream had just had from the same beginning ({spared} of them not decoded again, {put_off} left for later once), \
+                 {elsewhere} more that one had had in the middle of something else"
+            ),
+        };
         let _ = write!(
             line,
             "sound: {} voices begun, {} now; {} waves, {} frames in {:.0} ms, {} of them in the mixer, {} rings dry, {} frames bad; ",
@@ -80,10 +94,11 @@ impl Counts {
         );
         let _ = write!(
             line,
-            "Opus {} packets in {:.0} ms, {} bad; reverb {} blocks in {:.0} ms, {} late, the longest {:.1} ms; a packet {:.1} ms on its way at the most",
+            "Opus {} packets in {:.0} ms, {} bad{}; reverb {} blocks in {:.0} ms, {} late, the longest {:.1} ms; a packet {:.1} ms on its way at the most",
             of(&self.packets),
             ms(&self.packet_time),
             of(&self.bad_packets),
+            once,
             of(&self.blocks),
             ms(&self.block_time),
             of(&self.late),
@@ -115,6 +130,16 @@ mod tests {
         assert!(line.contains("3 voices begun, 2 now") && line.contains("1 late"), "{line}");
         let line = counts.line();
         assert!(line.contains("0 voices begun, 2 now") && line.contains("0 late"), "{line}");
+        // What streams had from one another is said only where there was some.
+        assert!(line.contains("Opus 0 packets in 0 ms, 0 bad; reverb"), "{line}");
+        add(&counts.packets, 9);
+        add(&counts.again, 4);
+        add(&counts.spared, 3);
+        add(&counts.elsewhere, 2);
+        let line = counts.line();
+        let want = "Opus 9 packets in 0 ms, 0 bad, 4 that another stream had just had from the same beginning (3 of them not decoded again, 0 left for later once), \
+                    2 more that one had had in the middle of something else; reverb";
+        assert!(line.contains(want), "{line}");
     }
 
     #[test]

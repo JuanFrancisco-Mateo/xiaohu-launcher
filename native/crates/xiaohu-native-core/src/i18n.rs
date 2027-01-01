@@ -360,7 +360,7 @@ mod tests {
                 assert!(locale.tag == english.tag || english.message(key) != Some(text), "{}: {key} is the English one", locale.tag);
                 text
             };
-            for row in ["more_shaders", "faster_rays", "shorter_waits", "light_halves"] {
+            for row in ["more_shaders", "faster_rays", "shorter_waits", "light_halves", "rayless_light"] {
                 let (off, on) = (of(&format!("look.start.{row}.about")), of(&format!("look.start.{row}_here.about")));
                 assert!(off != on && digits(off) == digits(on), "{}: {row}: {on}", locale.tag);
             }

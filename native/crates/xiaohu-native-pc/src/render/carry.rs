@@ -34,6 +34,53 @@ const HOLD: Duration = Duration::from_secs(5);
 /// So long others may come with the first.
 const GATHER: Duration = Duration::from_micros(300);
 
+/// `XIAOHU_NATIVE_RADEON_CARRY_QUEUE` (off): `1` the queue of our own that copies is one that computes, `2` one that draws. Any other word, and none: one
+/// that only copies, as ever. It is still a queue of its own, with the same fence and the same waits: only the card's engine for the copies is another.
+///
+/// For a Radeon whose memory the processor cannot write in place (Windows 10, no Resizable BAR). Here the bytes are wanted at once, by the lists that are
+/// submitted next. AMD's guide for Smart Access Memory says of such copies from `UPLOAD` memory: where the driver has put that memory into the card's, a
+/// queue that draws or computes is said to copy up to five times as fast as one that only copies; where it has not, the one that only copies is the
+/// fastest by a little. Which of the two a player's PC is nobody here can tell, and the other kinds of queue share the card's one engine for drawing
+/// with the frame, which a queue that only copies does not. So it is expected to help some and to cost others, and it is off: nobody has measured it
+/// on a card, and no log of ours has a Radeon that goes by copies. Any maker's card takes the switch, so that it can be run without a Radeon.
+const QUEUE: &str = "XIAOHU_NATIVE_RADEON_CARRY_QUEUE";
+
+/// The kind of the queue that copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    Copies,
+    Computes,
+    Draws,
+}
+
+impl By {
+    /// What [`QUEUE`] says.
+    fn asked(said: Option<&str>) -> By {
+        match said.map(str::trim) {
+            Some("1") => By::Computes,
+            Some("2") => By::Draws,
+            _ => By::Copies,
+        }
+    }
+
+    fn kind(self) -> D3D12_COMMAND_LIST_TYPE {
+        match self {
+            By::Copies => D3D12_COMMAND_LIST_TYPE_COPY,
+            By::Computes => D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            By::Draws => D3D12_COMMAND_LIST_TYPE_DIRECT,
+        }
+    }
+
+    /// For the log's line: nothing where all is as ever.
+    fn word(self) -> &'static str {
+        match self {
+            By::Copies => "",
+            By::Computes => ", on a queue of their own that computes",
+            By::Draws => ", on a queue of their own that draws",
+        }
+    }
+}
+
 struct Chunk {
     buffer: ID3D12Resource,
     cpu: usize,
@@ -118,6 +165,8 @@ struct Under {
 pub(super) struct Carrier {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    /// Its kind, and that of the lists for it.
+    by: By,
     fence: ID3D12Fence,
     books: Mutex<Books>,
     some: Condvar,
@@ -134,15 +183,24 @@ pub(super) struct Carrier {
 
 impl Carrier {
     pub(super) fn new(device: &ID3D12Device) -> Result<Carrier, String> {
+        let by = By::asked(std::env::var(QUEUE).ok().as_deref());
+        if by != By::Copies {
+            tracing::info!("PC renderer: what the processor writes goes to the card by copies{}, not on one that only copies ({QUEUE})", by.word());
+        }
+        Self::made(device, by)
+    }
+
+    fn made(device: &ID3D12Device, by: By) -> Result<Carrier, String> {
         // SAFETY: plain creations.
         let (queue, fence) = unsafe {
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: by.kind(), Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the queue for what the processor writes"))?;
             (queue, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("its fence"))?)
         };
         let carrier = Carrier {
             device: device.clone(),
             queue,
+            by,
             fence,
             books: Mutex::default(),
             some: Condvar::new(),
@@ -326,7 +384,7 @@ impl Carrier {
             unsafe { self.fence.SetEventOnCompletion(first, Default::default()) }.map_err(err("a wait for copies"))?;
             self.land(&mut u);
         }
-        let mut lists = u.lists.pop().map_or_else(|| Lists::new(&self.device), Ok)?;
+        let mut lists = u.lists.pop().map_or_else(|| Lists::of(&self.device, self.by.kind()), Ok)?;
         lists.begin()?;
         for p in &batch.pieces {
             if p.behind && !lists.order(false) {
@@ -402,13 +460,14 @@ impl Carrier {
     pub(super) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!(
-            "copies in place of Resizable BAR: {} with {} MiB in {} lists, {} over another; a queue waited for them {} times, a writer for the card {} times",
+            "copies in place of Resizable BAR: {} with {} MiB in {} lists, {} over another; a queue waited for them {} times, a writer for the card {} times{}",
             n(&self.pieces),
             n(&self.bytes) >> 20,
             n(&self.told),
             n(&self.over),
             n(&self.waits),
-            n(&self.held_up)
+            n(&self.held_up),
+            self.by.word()
         )
     }
 }
@@ -442,6 +501,47 @@ mod tests {
             // From then on it alone counts: those before it are over when it begins.
             assert_eq!(b.places.len(), 1);
             assert!(b.lies_over(at, 1) && !b.lies_over(5000, 1));
+        }
+    }
+
+    /// Without the word `1` or `2` the queue is one that only copies, and says nothing more in the log.
+    #[test]
+    fn another_kind_of_queue_copies_only_when_asked() {
+        for said in [None, Some(""), Some("0"), Some("off"), Some("3"), Some("on"), Some("compute"), Some("12")] {
+            assert_eq!(By::asked(said), By::Copies, "{said:?}");
+        }
+        assert_eq!([Some("1"), Some(" 1 "), Some("2"), Some("2\r\n")].map(By::asked), [By::Computes, By::Computes, By::Draws, By::Draws]);
+        let kinds = [By::Copies, By::Computes, By::Draws].map(|by| (by.kind(), by.word().is_empty()));
+        assert_eq!(kinds, [(D3D12_COMMAND_LIST_TYPE_COPY, true), (D3D12_COMMAND_LIST_TYPE_COMPUTE, false), (D3D12_COMMAND_LIST_TYPE_DIRECT, false)]);
+    }
+
+    /// On each kind of queue: what was written is there for a list that is submitted behind it, the later bytes where two went to one place, and bytes
+    /// that take more than one piece of memory whole.
+    #[test]
+    fn bytes_arrive_on_each_kind_of_queue() {
+        use super::super::testgpu::{Gpu, committed};
+        let Some(gpu) = Gpu::get() else { return };
+        const BYTES: u64 = CHUNK + (1 << 20);
+        for by in [By::Copies, By::Computes, By::Draws] {
+            let carrier = Carrier::made(&gpu.device, by).unwrap();
+            let to = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_NONE);
+            let back = committed(&gpu.device, D3D12_HEAP_TYPE_READBACK, BYTES, D3D12_RESOURCE_FLAG_NONE);
+            let (old, new): (Vec<u8>, Vec<u8>) = (vec![0xee; 4096], (0..BYTES).map(|i| (i % 251) as u8 ^ by as u8).collect());
+            // SAFETY: bytes of our own for the calls, and buffers that live until the card is through.
+            unsafe {
+                carrier.put(&to, 0, 0x10_0000, old.as_ptr(), old.len() as u64).unwrap();
+                carrier.put(&to, 0, 0x10_0000, new.as_ptr(), BYTES).unwrap();
+                carrier.before(&gpu.queue, |_| Ok(())).unwrap();
+                gpu.run(|l| l.CopyBufferRegion(&back, 0, &to, 0, BYTES));
+                let mut there = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut there)).unwrap();
+                let wrong = std::slice::from_raw_parts(there.cast::<u8>(), BYTES as usize).iter().zip(&new).position(|(a, b)| a != b);
+                back.Unmap(0, None);
+                assert_eq!(wrong, None, "{by:?}");
+            }
+            assert!(carrier.line().ends_with(by.word()) && carrier.over.load(Relaxed) == 1, "{by:?}: {}", carrier.line());
+            // (With the debug layer: it has nothing to say of it.)
+            assert_eq!(gpu.complaints(), Vec::<String>::new(), "{by:?}");
         }
     }
 }

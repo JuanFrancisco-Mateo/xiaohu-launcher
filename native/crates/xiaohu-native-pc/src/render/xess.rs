@@ -147,9 +147,10 @@ struct Api {
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
-/// Plain-words reason shown in F1 when Intel's XeSS frame generation DLLs are missing.
-pub(super) const MISSING_FILES: &str =
-    "Intel's XeSS frame generation files (libxess_fg.dll and libxell.dll) are missing. Run Get-Intel-XeSS.cmd in the Xiaohu folder to fetch them from Intel.";
+/// Plain-words reason shown in F1 when Intel's XeSS frame generation DLLs are missing. This program fetches nothing: where XeSS is the chosen
+/// maker the launcher asks at PLAY and fetches them (`scripts/launcher-native.ps1`, `Invoke-NativeXessFetch`), and the script named here does it
+/// by hand.
+pub(super) const MISSING_FILES: &str = "Intel's XeSS frame generation files (libxess_fg.dll and libxell.dll) are missing. Choose Intel XeSS as the frame generator in the launcher: PLAY then asks once and fetches them from Intel (about 77 MB). Get-Intel-XeSS.cmd in the Xiaohu folder does the same by hand.";
 
 /// Where the player has the files, or where they were looked for.
 fn folder() -> &'static Result<PathBuf, String> {

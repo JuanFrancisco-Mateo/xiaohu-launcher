@@ -567,6 +567,9 @@ pub(crate) struct Tracker {
     after: Vec<D3D12_TEXTURE_BARRIER>,
     globals: Vec<D3D12_GLOBAL_BARRIER>,
     last: Vec<Layout>,
+    /// Changes are counted for people ([`super::layout_ledger`]), and the ones that wait take everything home behind a list's last command.
+    ledger: bool,
+    leaving: bool,
     pub(crate) counts: Counts,
 }
 
@@ -586,6 +589,8 @@ impl Default for Tracker {
             after: Vec::new(),
             globals: Vec::new(),
             last: Vec::new(),
+            ledger: super::layout_ledger::on(),
+            leaving: false,
             counts: Counts::default(),
         }
     }
@@ -791,6 +796,7 @@ impl Tracker {
     /// command of this list may write it: the list before may have ended at a word, and who waited for that on another queue reads the texture there.
     pub(crate) fn enter_of_compute(&mut self) {
         self.compute = true;
+        self.leaving = false;
         self.waits.all();
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
@@ -823,6 +829,7 @@ impl Tracker {
     /// with a wait for everything ([`Self::leave`]), so this one needs none.
     pub(crate) fn enter(&mut self, waited: bool) {
         (self.compute, self.owed, self.told) = (false, false, false);
+        self.leaving = false;
         if !waited {
             self.waits.all();
         }
@@ -842,6 +849,7 @@ impl Tracker {
         let written = self.written();
         // (What is at home still stays there.)
         self.owed = false;
+        self.leaving = true;
         self.bound.clear();
         self.settled = false;
         self.waits.all();
@@ -932,6 +940,7 @@ impl Tracker {
 
     /// The same in front of a command of the engine's: what waits is what it said.
     pub(crate) fn emit_said(&mut self, list: &ID3D12GraphicsCommandList7) {
+        let as_list_ended = std::mem::take(&mut self.leaving);
         if !std::mem::take(&mut self.told) {
             self.writes(None);
             self.told = false;
@@ -960,6 +969,13 @@ impl Tracker {
             after.clear();
             let mut alias_switch = false;
             for c in of {
+                if self.ledger
+                    && let Some(state) = self.states.get(&c.id)
+                {
+                    let (title, [mips, slices]) = (&state.tex.title, c.of);
+                    let (mips, slices) = c.range.map_or(([0, mips], slices), |r| (r.mips, r.slices[1]));
+                    super::layout_ledger::change(state.tex.flags, (title.width, title.height), mips, slices, c.from, c.to, c.near, as_list_ended);
+                }
                 if matches!(c.to, Layout::Target | Layout::Depth | Layout::Written)
                     && let Some(state) = self.states.get(&c.id)
                 {

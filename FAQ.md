@@ -23,13 +23,13 @@ Yes, for every card the game runs on. Choose the kind under **F1 → Frame gener
 | --- | --- | --- | --- |
 | NVIDIA DLSS | RTX 40 and 50 | 2x, on RTX 50 more | `Get-NVIDIA-DLSS.cmd`, once |
 | AMD FSR | any | 2x | `Get-AMD-FSR.cmd`, once |
-| Intel XeSS | any | 2x | `Get-Intel-XeSS.cmd`, once |
+| Intel XeSS | any | 2x | nothing by hand: the launcher asks at PLAY and fetches Intel's files, once |
 | MVFG, our own | any | 2x to 6x | nothing |
 
 DLSS or FSR must be on as the upscaler. MVFG can still tear people who move fast and draw thin lines on roads at night; if you see that, choose another kind.
 
 ### 6. Where is XeSS frame generation?
-Close the game, run `Get-Intel-XeSS.cmd` in the Xiaohu folder once (it fetches the files from Intel), start the game and choose XeSS under **F1 → Frame generation**. It works on NVIDIA and AMD cards too.
+In the launcher's settings choose **Intel XeSS (2x)** under **Frame Generator**, turn frame generation on, and press **PLAY**. The launcher asks once and fetches Intel's two files from Intel's own page (about 77 MB); nothing of Intel's comes with Xiaohu. It adds one picture between every two the game draws, so the screen shows twice as many. It works on NVIDIA and AMD cards too: it is meant for RTX 20 and 30, older Radeons and Intel cards, which have no frame generation of their maker's that fits. `Get-Intel-XeSS.cmd` in the Xiaohu folder fetches the same files by hand.
 
 ### 7. I imported a save, but the old one still shows. Where are my saves?
 Open the launcher's **Saves** page to import a folder or a zip; it always backs up your current saves first. If you still have older saves in the retired Classic engine and want to bring them over, turn on **Show the old Classic engine** in **Settings**, choose **Native** on the **Play** page, and press **"Copy my Classic saves again"** (your previous saves are put aside, not deleted).

@@ -242,11 +242,18 @@ pub(super) fn look() {
     );
     let effective = raw.map(|[used, room]| [used, super::limit::of(super::guard::given(room))]);
     let fg = super::generate::is_made();
-    let short_line = effective.map_or(SHORT, |[_, room]| super::limit::short_margin(room, fg));
+    // (With `fg_room` on, what frame generation has yet to take counts as gone: `guard::short_line`.)
+    let short_line = effective.map_or(SHORT, |[_, room]| super::guard::short_line(super::limit::short_margin(room, fg), room));
     let free = effective.map(|[used, room]| room.saturating_sub(used));
     IS_SHORT.store(free.is_some_and(|free| super::guard::is_short(free, short_line, short())), Relaxed);
     let outside = super::strayed::bytes();
-    super::pressure::observe(effective, get().map_or(0, |c| c.memory), outside);
+    if super::pressure::steady() {
+        // (Its own measures: what somebody uses, and what Windows itself says it moved out. See `pressure.rs`, `STEADY`.)
+        let kept = super::handles::files().map_or(0, |files| files.kept_for_later());
+        super::pressure::observe_steady(effective, kept, super::guard::fg_room_unallocated(), super::strayed::demoted_known());
+    } else {
+        super::pressure::observe(effective, get().map_or(0, |c| c.memory), outside);
+    }
     super::astray::observe(std::time::Instant::now(), effective, outside);
     if super::rays::still_ones_traced() {
         let kept = super::handles::files().map_or(0, |files| files.kept_for_later());

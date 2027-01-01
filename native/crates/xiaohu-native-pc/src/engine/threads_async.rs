@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use xiaohu_native_game::subrender_async::{AsyncSlots, ByContext, async_slots};
 
-use super::parts::SECOND_QUEUE;
+use super::parts::{Part, QUEUE_MORE_4, QUEUE_MORE_8, QUEUE_MORE_200, QUEUE_MORE_400, QUEUE_MORE_8000, SECOND_QUEUE};
 
 const SWITCH: &str = "XIAOHU_NATIVE_SECOND_QUEUE";
 
@@ -67,12 +67,19 @@ struct Pc {
     generates: bool,
     /// The menu has mods switched on. Some look for the title's queue by the first list that goes out.
     mods: bool,
+    /// [`FEW_TOO`] is said: few processors do not keep it away.
+    few_too: bool,
 }
+
+/// `XIAOHU_NATIVE_SECOND_QUEUE_FEW=1`: a PC with twelve fast processors or fewer has it by itself too, if the rest of the rule holds. Off by itself: it
+/// was measured with sixteen, where the card is the limit; with few the processors may be, and there the queue cost time. For the day a drive with twelve
+/// (`XIAOHU_NATIVE_PC_PARTS=second_queue,nothing:60`, rays on) has shown that it wins there as well: then this becomes the rule.
+const FEW_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_FEW";
 
 /// The PCs on which it is on by itself once [`BY_ITSELF`] says so: the class it was measured on, and no other.
 fn is_for(pc: Pc) -> bool {
     let card = pc.rtx_40 && pc.card.is_some_and(|(maker, memory)| maker == NVIDIA && memory >= LEAST_MB);
-    card && !pc.few && pc.rays && !pc.generates && !pc.mods
+    card && (!pc.few || pc.few_too) && pc.rays && !pc.generates && !pc.mods
 }
 
 /// Why it is on or off.
@@ -122,7 +129,8 @@ fn this_pc() -> Pc {
     *PC.get_or_init(|| {
         let [rays, generates] = crate::render::rays_and_pictures_wanted();
         let rtx_40 = crate::render::card_to_be().is_some_and(|(_, name, _)| crate::render::is_rtx_40(&name));
-        let pc = Pc { card: crate::render::first_card(), rtx_40, few: super::parts::few(), rays, generates, mods: MODS.load(Ordering::Relaxed) };
+        let few_too = xiaohu_native_core::switch::on(FEW_TOO);
+        let pc = Pc { card: crate::render::first_card(), rtx_40, few: super::parts::few(), rays, generates, mods: MODS.load(Ordering::Relaxed), few_too };
         let here = if is_for(pc) { "on this PC" } else { "but not on this PC" };
         tracing::info!("recording threads: where nobody chose, the title's compute goes beside its draws, {here} ({pc:?}; {BY_ITSELF}=0: nowhere)");
         pc
@@ -835,9 +843,17 @@ extern "system" fn taken_over() {
         // (What stays back is held back too: it may go again when its turn is over.)
         allowed.write(match without() {
             Some(w) if next != 0 => {
-                let back = w.now(FRAMES.fetch_add(1, Ordering::Relaxed), next);
-                HELD_BACK.fetch_or(next & back, Ordering::Relaxed);
-                next & !back
+                let more = more_now();
+                let (goes, back) = shared_out(next, w.now(FRAMES.fetch_add(1, Ordering::Relaxed), next), more);
+                HELD_BACK.fetch_or(back, Ordering::Relaxed);
+                if more != 0 {
+                    for ((_, kind), frames) in MORE.iter().zip(&MORE_FRAMES) {
+                        if goes & more & kind != 0 {
+                            frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                goes
             }
             _ => next,
         });
@@ -917,6 +933,58 @@ fn without() -> Option<&'static Without> {
         .as_ref()
 }
 
+/// The kinds of passes that stay beside the draws by themselves ([`NOT_SHORTER`], [`LIGHTS_WATER`]), each with the part that lets it go to the queues after all
+/// (`XIAOHU_NATIVE_PC_PARTS=queue_more_4,queue_more_8,queue_more_200,queue_more_8000,nothing:60` says in one run what each is worth). Nothing new goes
+/// there: every one of them is in the title's own word of what may ([`ALLOWED`]), and went there in every run before `XIAOHU_NATIVE_SECOND_QUEUE_FEWER`.
+static MORE: [(&Part, u32); 5] = [(&QUEUE_MORE_4, 0x4), (&QUEUE_MORE_8, 0x8), (&QUEUE_MORE_200, 0x200), (&QUEUE_MORE_8000, 0x8000), (&QUEUE_MORE_400, LIGHTS_WATER)];
+/// Frames prepared with each of them gone there.
+static MORE_FRAMES: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+/// `XIAOHU_NATIVE_SECOND_QUEUE_MORE_ANY_CARD=1`: those parts on a card that is not NVIDIA's, too.
+const MORE_ANY_CARD: &str = "XIAOHU_NATIVE_SECOND_QUEUE_MORE_ANY_CARD";
+
+/// Why such a part is not put in place. `queues`: the title's compute has queues of its own in this run.
+fn more_may_not(queues: bool, nvidia: bool, any_card: bool) -> Option<&'static str> {
+    match (queues, nvidia || any_card) {
+        (false, _) => Some("the title's compute has no queues of its own in this run (XIAOHU_NATIVE_SECOND_QUEUE)"),
+        (_, false) => Some("it is for NVIDIA's cards until it has been driven there (XIAOHU_NATIVE_SECOND_QUEUE_MORE_ANY_CARD=1: here, too)"),
+        _ => None,
+    }
+}
+
+/// Those of them that somebody asks for are put in place, or say why not. Once, when the recording threads are set up.
+pub(super) fn puts_more(queues: bool) {
+    let wanted: Vec<_> = MORE.iter().filter(|(part, _)| part.wanted()).collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let nvidia = crate::render::first_card().is_some_and(|(maker, _)| maker == NVIDIA);
+    let not = more_may_not(queues, nvidia, xiaohu_native_core::switch::on(MORE_ANY_CARD));
+    for (part, kind) in wanted {
+        match not {
+            None => part.is_there(&format!("the title's passes of kind {kind:#x} go to the queues of its compute too, not beside the draws")),
+            Some(why) => part.is_not(why),
+        }
+    }
+}
+
+/// The kinds that go there after all just now: those whose part is in place and not held off.
+fn more_now() -> u32 {
+    MORE.iter().filter(|(part, _)| part.is_in_place() && part.works()).fold(0, |all, (_, kind)| all | kind)
+}
+
+/// Of the passes `next` that may go to the queues, those of `back` stay beside the draws, but for those of `more`: what goes, and what is held back (it may
+/// go again in a later frame).
+fn shared_out(next: u32, back: u32, more: u32) -> (u32, u32) {
+    let back = next & back & !more;
+    (next & !back, back)
+}
+
+/// What the watch's line says of them: nothing where none is in place.
+fn more_said(frames: [u32; 5], in_place: [bool; 5]) -> String {
+    let each: Vec<_> = MORE.iter().zip(frames).zip(in_place).filter(|(_, there)| *there).map(|(((_, kind), frames), _)| format!("{kind:#x} in {frames} frames")).collect();
+    if each.is_empty() { String::new() } else { format!("; more kinds of passes went to the queues: {}", each.join(", ")) }
+}
+
 /// What may go there next, of what may now and what was held back.
 fn allowed_next(now: u32, held_back: &AtomicU32, on: bool) -> u32 {
     if on {
@@ -975,14 +1043,15 @@ fn watch() {
                 .map(|i| format!("title+{:#x}", arrays(live.slots).nth(i).map_or(0, |t| t.rva)))
                 .collect();
             let line = format!(
-                "async compute: indices {indices} in use (at most {}), compute ids {ids} in use (at most {}), canaries {}, records {} made ({} KiB), {} past {} subresources",
+                "async compute: indices {indices} in use (at most {}), compute ids {ids} in use (at most {}), canaries {}, records {} made ({} KiB), {} past {} subresources{}",
                 INDICES_PEAK.load(Ordering::Relaxed),
                 COMPUTE_PEAK.load(Ordering::Relaxed),
                 if broken.is_empty() { "intact".to_owned() } else { format!("BROKEN at {}", broken.join(", ")) },
                 RECORDS[1].load(Ordering::Relaxed),
                 RECORDS[0].load(Ordering::Relaxed) / 1024,
                 RECORDS[2].load(Ordering::Relaxed),
-                most_subresources()
+                most_subresources(),
+                more_said(std::array::from_fn(|i| MORE_FRAMES[i].load(Ordering::Relaxed)), std::array::from_fn(|i| MORE[i].0.is_in_place()))
             );
             if broken.is_empty() && RECORDS[2].load(Ordering::Relaxed) == 0 {
                 tracing::info!("{line}");
@@ -1031,6 +1100,49 @@ mod tests {
         assert_eq!(allowed_next(0b100, &back, true), 0b110);
     }
 
+    /// With few processors it is on by itself only where somebody says that few may have it, and then by the rest of the rule as ever.
+    #[test]
+    fn few_processors_have_it_by_itself_only_where_that_is_said() {
+        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, few: false, rays: true, generates: false, mods: false, few_too: false };
+        let few = Pc { few: true, ..ours };
+        assert!(is_for(ours) && !is_for(few) && is_for(Pc { few_too: true, ..few }) && is_for(Pc { few_too: true, ..ours }));
+        for other in [Pc { rtx_40: false, ..few }, Pc { rays: false, ..few }, Pc { generates: true, ..few }, Pc { mods: true, ..few }, Pc { card: Some((NVIDIA, 8_100)), ..few }] {
+            assert!(!is_for(Pc { few_too: true, ..other }), "{other:?}");
+        }
+        assert_eq!(decide(None, false, true, Pc { few_too: true, ..few }, false, false), Why::Card(true));
+        assert_eq!(decide(None, false, true, few, false, false), Why::Card(false));
+        assert!(!Pc::default().few_too);
+    }
+
+    /// A kind that stays beside the draws goes to the queues while its part works, alone, and stays again in the frame after; what is held back comes back
+    /// whole; with nothing held back by itself a part changes nothing; and it is for NVIDIA's cards with queues, or where somebody says so.
+    #[test]
+    fn one_more_kind_goes_in_its_turn_and_no_other() {
+        let stay = stays(None, true, true).unwrap().now(1, 0xde4f);
+        assert_eq!(stay, 0x860c);
+        assert_eq!(MORE.iter().fold(0, |all, (_, kind)| all | kind), stay, "a part for each kind that stays, and for no other");
+        assert_eq!(shared_out(0xde4f, stay, 0), (0x5843, 0x860c));
+        let held = AtomicU32::new(0);
+        let mut now = 0xde4f;
+        for (more, goes) in [(0, 0x5843), (0x8, 0x584b), (0x8, 0x584b), (0, 0x5843), (0x8000 | 0x400, 0xdc43), (0x860c, 0xde4f), (0, 0x5843)] {
+            let next = allowed_next(now, &held, true);
+            assert_eq!(next, 0xde4f, "what was held back may go again");
+            let (went, back) = shared_out(next, stay, more);
+            assert_eq!((went, went | back, went & back), (goes, 0xde4f, 0));
+            held.fetch_or(back, Ordering::Relaxed);
+            now = went;
+        }
+        // A kind the title does not allow in this frame does not go because of a part; one that is not held back is no part's.
+        assert_eq!(shared_out(0x5843, stay, 0x8), (0x5843, 0));
+        assert_eq!(shared_out(0xde4f, 0, 0x8), (0xde4f, 0));
+        assert_eq!(shared_out(0xde4f, 0x40, 0x8), (0xde0f, 0x40));
+        assert!(more_may_not(true, true, false).is_none() && more_may_not(true, false, true).is_none());
+        assert!(more_may_not(false, true, true).unwrap().contains("XIAOHU_NATIVE_SECOND_QUEUE"));
+        assert!(more_may_not(true, false, false).unwrap().contains(MORE_ANY_CARD));
+        assert_eq!(more_said([7; 5], [false; 5]), "");
+        assert_eq!(more_said([1, 2, 3, 4, 5], [false, true, false, false, true]), "; more kinds of passes went to the queues: 0x8 in 2 frames, 0x400 in 5 frames");
+    }
+
     /// Its switch leaves the water's light with the draws and nothing else, and what somebody says in words goes first.
     #[test]
     fn the_light_of_the_water_stays_where_it_is_to() {
@@ -1070,7 +1182,7 @@ mod tests {
     /// On where somebody asks for it or it takes turns; by itself, once it may be, on the PCs it was measured on alone.
     #[test]
     fn it_is_on_where_it_is_asked_for_or_was_measured() {
-        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, few: false, rays: true, generates: false, mods: false };
+        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, few: false, rays: true, generates: false, mods: false, few_too: false };
         assert_eq!([None, Some("auto"), Some("")].map(|said| decide(said, false, false, ours, false, false)), [Why::Unmeasured; 3]);
         for (turns, by_itself) in [(false, false), (true, false), (false, true), (true, true)] {
             let of = |said| decide(Some(said), turns, by_itself, Pc::default(), true, true).on();

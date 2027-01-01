@@ -11,9 +11,11 @@
 mod entity_rates;
 mod simulation;
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-use super::parts::WORLD_JOBS;
+pub(super) use entity_rates::close;
+
+use super::parts::{FAR_RATES, WORLD_JOBS};
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -54,6 +56,23 @@ enum Rates {
     Gentle,
 }
 
+/// Whether rates of ours stand at the title's one call of `levels` ([`entity_rates`]): set when all of them are in place.
+static HAS_THE_CALL: AtomicBool = AtomicBool::new(false);
+
+/// Whether that call is ours. Then [`super::far_beat`] takes no call of its own, and is asked from here in the frames that hold nothing back.
+pub(super) fn has_the_call() -> bool {
+    HAS_THE_CALL.load(Relaxed)
+}
+
+/// Whether the title's code that gives everybody a level is the one known here, in the build known here.
+///
+/// # Safety
+/// The title's program is mapped at `base`.
+pub(super) unsafe fn levels_known(base: usize) -> bool {
+    // SAFETY: by contract.
+    crate::title::BUILD == BUILD && unsafe { entity_rates::levels_known(base) }
+}
+
 fn enabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
@@ -64,6 +83,14 @@ fn far_rates(value: Option<&str>) -> Option<Rates> {
         Some("1") => Some(Rates::Gentle),
         Some("2") => Some(Rates::World),
         _ => None,
+    }
+}
+
+/// What the switch says goes first. Without a word of it the gentle rates go in where the part is wanted: where it takes turns (`XIAOHU_NATIVE_PC_PARTS`).
+fn world_rates(value: Option<&str>, wanted: impl FnOnce() -> bool) -> Option<Rates> {
+    match value {
+        None => wanted().then_some(Rates::Gentle),
+        said => far_rates(said),
     }
 }
 
@@ -173,7 +200,9 @@ impl Plan {
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     let jobs = WORLD_JOBS.wanted();
     let all = enabled(std::env::var("XIAOHU_NATIVE_FAST_SIM").ok().as_deref());
-    let world = far_rates(std::env::var("XIAOHU_NATIVE_FAR_RATES").ok().as_deref());
+    let world = world_rates(std::env::var("XIAOHU_NATIVE_FAR_RATES").ok().as_deref(), || FAR_RATES.wanted());
+    // (The rates that `XIAOHU_NATIVE_FAST_SIM=1` brings are not the part's: its switch does not take them out, so it does not hold them off either.)
+    let by_part = !all && world.is_some();
     let Some((steps, rates)) = asked(all, world, jobs) else {
         return Ok(());
     };
@@ -185,7 +214,11 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         Ok(plan) => {
             unsafe { plan.apply() }?;
             if let Some(rates) = rates {
+                HAS_THE_CALL.store(true, Relaxed);
                 tracing::info!(?rates, "far things: what is far away or out of sight moves less often; not in missions, in cutscenes, nor right behind a cut");
+            }
+            if by_part {
+                FAR_RATES.is_there("people and cars far away or out of sight move less often than the title would have them");
             }
             if jobs {
                 WORLD_JOBS.is_there("the world's own jobs take fewer steps");
@@ -196,6 +229,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
             tracing::warn!(%reason, "fast simulation: left off");
             if jobs {
                 WORLD_JOBS.is_not(&reason);
+            }
+            if by_part {
+                FAR_RATES.is_not(&reason);
             }
             Ok(())
         }
@@ -226,6 +262,15 @@ mod tests {
         assert_eq!(asked(false, None, false), None);
         assert_eq!(asked(false, None, true), Some((true, None)));
         assert_eq!([asked(true, None, false), asked(true, Some(Rates::Gentle), true)], [Some((true, Some(Rates::All))); 2]);
+    }
+
+    #[test]
+    fn the_switch_goes_before_the_turns() {
+        let [gentle, world] = [Rates::Gentle, Rates::World].map(Some);
+        assert_eq!([None, Some("0"), Some("1"), Some("2")].map(|said| world_rates(said, || true)), [gentle, None, gentle, world]);
+        assert_eq!([None, Some("0"), Some("1"), Some("2")].map(|said| world_rates(said, || false)), [None, None, gentle, world]);
+        // (Nobody asks whether the part is wanted where the switch has said something: that question reads the switch as on or off, and warns of a 2.)
+        assert_eq!(world_rates(Some("2"), || unreachable!()), world);
     }
 
     #[test]

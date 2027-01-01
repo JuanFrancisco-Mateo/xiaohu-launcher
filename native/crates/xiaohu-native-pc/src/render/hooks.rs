@@ -900,6 +900,9 @@ extern "system" fn frames_laid_out() -> u64 {
             Ok(()) => s.pool.larger.store(true, Relaxed),
             Err(why) => s.r.why(&why),
         }
+        // (And how many pages it has, where more were asked for: `XIAOHU_NATIVE_PC_RECORDING_BLOCKS`.)
+        // SAFETY: as above: the settings have said their number, and the function this stands before reads it.
+        unsafe { crate::engine::recording_blocks::laid_out(s.base) };
     });
     original!(O_FRAMES_LAID_OUT, fn() -> u64,)
 }
@@ -1370,7 +1373,7 @@ impl State {
             ("the renderer", &|| r.line()),
             ("what is kept of draws", &|| r.kept.line()),
             ("memory", &|| r.space.line()),
-            ("textures", &|| r.textures.line()),
+            ("textures", &|| r.textures.line() + &super::clear_census::line()),
             ("views", &|| r.views.line()),
             ("pipelines", &|| r.programs.line()),
             ("rays", &|| r.rays.line()),
@@ -1384,6 +1387,9 @@ impl State {
             stood(of);
         }
         tracing::info!("PC renderer: lists: {}", super::scribe::line());
+        if let Some(line) = super::layout_ledger::line(super::frames::so_far()) {
+            tracing::info!("PC renderer: {line}");
+        }
         tracing::info!("PC renderer: buffers: {}", super::porter::line());
         stood("the threads beside the recording");
         // SAFETY: the engine's image.
@@ -1524,7 +1530,7 @@ fn stood_for(of: &str, took: Duration) {
 }
 
 fn others_lines() {
-    let one: [(&str, fn() -> Option<String>); 26] = [
+    let one: [(&str, fn() -> Option<String>); 27] = [
         ("the screen", || STATE.get().map(|s| format!("PC renderer: {}", s.screen.line()))),
         ("the files' textures", || STATE.get().map(|s| format!("PC renderer: {}", s.r.views.files.line()))),
         ("memory and files", crate::system::line),
@@ -1543,6 +1549,7 @@ fn others_lines() {
         ("the pieces of effects", crate::engine::empty_effects::line),
         ("what is hidden", crate::engine::hidden_wide::line),
         ("the sun's shadows", crate::engine::sun_form::line),
+        ("far trees' shadows", super::shadow_rests::line),
         ("the world's objects", crate::engine::object_room::line),
         ("Reflex", super::reflex::line),
         ("Anti-Lag 2", super::antilag::line),
@@ -1763,6 +1770,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
         rays::install(base)?;
         super::rings::install(base);
         through::install(base, fills as *const () as usize, locks as *const () as usize);
+        super::noted::install(base);
         on256::install(base)?;
         super::asked::install(base);
     }

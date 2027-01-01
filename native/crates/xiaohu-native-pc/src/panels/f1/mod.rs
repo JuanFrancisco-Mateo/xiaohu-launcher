@@ -27,6 +27,7 @@ mod picture;
 mod render_scale;
 mod share;
 mod tools;
+mod tune;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
