@@ -419,6 +419,32 @@ fn a_draw_waits_for_another_threads_pipeline_but_not_for_long() {
     assert!(!soon(Duration::from_millis(1), || false));
 }
 
+/// With `WRITTEN_NAMED` a view of memory without an object is asked what it is of and what it is for; all else is as without it.
+#[test]
+fn a_view_of_a_buffer_or_for_reading_alone_writes_no_texture() {
+    let placed = |unordered: bool, dimension: i32| {
+        let mut resource = [0u32; 14];
+        resource[0] = dimension as u32;
+        Says::Placed { unordered, resource, desc: [0; 16] }
+    };
+    let (buffer, texture) = (D3D12_RESOURCE_DIMENSION_BUFFER.0, D3D12_RESOURCE_DIMENSION_TEXTURE2D.0);
+    let resource = Name { object: 0x1230, turn: 1 };
+    for (by_word, named) in [(false, false), (false, true), (true, false), (true, true)] {
+        let may = |says: &Says| may_write(Some(says), by_word, named);
+        // An object of the engine's is that one, whatever the view is for.
+        assert_eq!(may(&Says::Unordered { resource, desc: None }), MayWrite::Of(0x1230));
+        assert_eq!(may(&Says::Shader { resource, desc: None }), MayWrite::Of(0x1230));
+        assert_eq!(may(&Says::Constant { address: 0x100, size: 256 }), MayWrite::Nothing);
+        // What cannot be read, and a texture without an object that is there to be written, may be any.
+        assert_eq!(may_write(None, by_word, named), MayWrite::Any);
+        assert_eq!(may(&placed(true, texture)), MayWrite::Any);
+        let of_a_buffer = if named { MayWrite::Nothing } else { MayWrite::Any };
+        assert_eq!([may(&placed(true, buffer)), may(&placed(false, buffer))], [of_a_buffer; 2]);
+        // (In a register for writing a view for reading is nothing to conclude from.)
+        assert_eq!(may(&placed(false, texture)), if named && by_word { MayWrite::Nothing } else { MayWrite::Any });
+    }
+}
+
 #[test]
 fn only_the_far_windows_wait_unasked() {
     let indirect = Work::Indirect { kind: 0, address: HIGH };

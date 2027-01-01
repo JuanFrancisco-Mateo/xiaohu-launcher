@@ -2422,7 +2422,9 @@ function Test-BuiltinModAvailable([string]$Key, [string]$Repo) {
 
 # ---- Save Backup Before First Install (Uses Existing Backup-GameSaves / New-StartBackup) ------------------------
 
-function Invoke-BrowseModsSaveBackup([string]$ScriptsDir, $Place) {
+# $Suffix: the last part of the copy's folder name; a copy asked for by hand says so (the new face's "Back up now").
+function Invoke-BrowseModsSaveBackup([string]$ScriptsDir, $Place, [string]$Suffix = 'before-mod') {
+    if ($Suffix -notmatch '^[A-Za-z0-9-]{1,24}$') { $Suffix = 'before-mod' }
     if (-not $Place -or $Place.Trouble -or -not $Place.Data) {
         return @{ Ok = $false; Skipped = $true; Folder = ''; Error = 'Native data folder is not ready.' }
     }
@@ -2433,18 +2435,18 @@ function Invoke-BrowseModsSaveBackup([string]$ScriptsDir, $Place) {
     $backupRoot = Join-Path $Place.Home 'save-backups-native'
     try {
         $res = & {
-            param([string]$ScriptPath, [string]$DataDir, [string]$RootDir)
+            param([string]$ScriptPath, [string]$DataDir, [string]$RootDir, [string]$Named)
             . $ScriptPath
             if (-not (Test-AnyToBackUp $DataDir)) {
                 return @{ Ok = $true; NoSaves = $true; Folder = ''; Error = '' }
             }
             [void][IO.Directory]::CreateDirectory($RootDir)
-            $r = New-StartBackup -DataDir $DataDir -Root $RootDir -Suffix 'before-mod'
+            $r = New-StartBackup -DataDir $DataDir -Root $RootDir -Suffix $Named
             if ($r.Skipped) {
                 return @{ Ok = $false; NoSaves = $false; Folder = ''; Error = [string]$r.Skipped }
             }
             return @{ Ok = $true; NoSaves = $false; Folder = [string]$r.Folder; Files = [int]$r.Files; Error = '' }
-        } $fgScript $Place.Data $backupRoot
+        } $fgScript $Place.Data $backupRoot $Suffix
         return $res
     } catch {
         return @{ Ok = $false; NoSaves = $false; Folder = ''; Error = $_.Exception.Message }

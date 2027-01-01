@@ -363,4 +363,8 @@ fn radeon_fsr31_default_selects_3_1_on_rdna2_and_rdna3_only() {
     // Explicit override still wins when the default switch is on.
     assert_eq!(cards.map(|c| wants_three_with(Some("auto"), c, true)), [false; 4]);
     assert_eq!(cards.map(|c| wants_three_with(Some("3.1"), c, true)), [true; 4]);
+    // The player's word "faster" does what the switch does, on the same cards, and a version that is named goes before it too.
+    assert_eq!([prefers_three(false, false), prefers_three(true, false), prefers_three(false, true)], [false, true, true]);
+    assert_eq!(cards.map(|c| wants_three_with(None, c, prefers_three(false, true))), [false, true, true, false]);
+    assert_eq!(cards.map(|c| wants_three_with(Some("4"), c, prefers_three(false, true))), [false; 4]);
 }

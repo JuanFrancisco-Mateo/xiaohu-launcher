@@ -252,7 +252,7 @@ pub(crate) fn mimalloc_commit() -> Option<xiaohu_gpu::AllocatorCommit> {
     about = cli_about()
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
+    /// Display language (e.g. en, cs, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]

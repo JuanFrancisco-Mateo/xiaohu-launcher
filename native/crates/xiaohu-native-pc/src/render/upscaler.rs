@@ -89,6 +89,25 @@ fn lack(file: bool, driver: bool) -> Option<Lack> {
 /// Those of ours, the best first.
 const OURS: [Who; 2] = [Who::Dlss, Who::Fsr];
 
+/// Those of ours that are to be had, by their numbers in the settings, the best first.
+pub(crate) fn to_be_had() -> Vec<u32> {
+    OURS.into_iter().filter(|who| who.there()).map(|who| if who == Who::Dlss { 1 } else { 2 }).collect()
+}
+
+/// Why a card that could have DLSS has none now, as a word of the texts `look.front.way.<word>`. None: it has it, or it never could.
+pub(crate) fn dlss_is_kept_away() -> Option<&'static str> {
+    if GIVEN_UP.load(Relaxed) {
+        return Some("refused");
+    }
+    if Who::Dlss.there() {
+        return None;
+    }
+    Some(match lack(super::dlss::is_file_missing(), super::dlss::is_driver_old())? {
+        Lack::File => "no_file",
+        Lack::Driver => "old_driver",
+    })
+}
+
 /// Whether there is one of ours at all.
 pub(super) fn any() -> bool {
     OURS.into_iter().any(Who::there)

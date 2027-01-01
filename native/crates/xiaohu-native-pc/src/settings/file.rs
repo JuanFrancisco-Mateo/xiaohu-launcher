@@ -2,7 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use xiaohu_native_game::settings::{Page, SETTINGS, Setting, When, renamed_key};
+use xiaohu_native_game::settings::{Page, REFLEX_OFF_ONCE, SETTINGS, Setting, When, renamed_key};
 
 pub(super) struct File {
     bom: bool,
@@ -199,6 +199,10 @@ pub(super) fn default_text() -> String {
             }
             out.push_str(&format!("; {tail}\n"));
             out.push_str(&format!("{} = default\n", s.key));
+        }
+        if page == Page::Picture {
+            // (Nothing of before is in a new file.)
+            out.push_str(&format!("\n; Reflex is off by itself since 4.3.1. This line says that what stands above was chosen since then.\n{REFLEX_OFF_ONCE} = done\n"));
         }
     }
     out

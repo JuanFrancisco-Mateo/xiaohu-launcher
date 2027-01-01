@@ -25,6 +25,9 @@ use super::extra::{self, STARTS};
 use super::look::Item;
 use super::{Pick, State, menu, picture};
 
+#[path = "card_line.rs"]
+pub(super) mod card_line;
+
 const MIB: u64 = 1 << 20;
 /// With less than this left over it is close: Windows began to move things out at about so much.
 const CLOSE: u64 = 512;

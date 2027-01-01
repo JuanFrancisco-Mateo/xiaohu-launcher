@@ -31,7 +31,7 @@ const OPTIONS: &[&str] = &[
 
 /// The rows of `extra::STARTS` that a profile holds. The console is with them.
 const ROWS: &[&str] = &[
-    "picture_preset", "fps60", "optimised", "reflex_own_lead", "second_queue", "sharp_at_speed", "far_detail",
+    "picture_preset", "fps60", "extra_fps", "optimised", "reflex_own_lead", "second_queue", "sharp_at_speed", "far_detail",
     "shorter_waits",
     "aspect_ratio", "ultrawide", "ultrawide_scale", "supersampling", "stretch", "pause_bars", "cutscene_bars",
     "faster_rays", "leaner_objects",
@@ -84,7 +84,8 @@ fn read(path: &Path) -> Result<Vec<Line>, String> {
     if size > MAX_BYTES {
         return Err(i18n::format("look.keybinds.err.too_big", &[&(MAX_BYTES / 1024)]));
     }
-    let mut lines = share::parse(&super::read_text(path).map_err(|e| e.to_string())?)?;
+    let text = super::read_text(path).map_err(|e| e.to_string())?;
+    let mut lines = share::parse(&text)?;
     for line in &mut lines {
         // (The benchmark names it so.)
         if line.section == share::SETTINGS_SECTION && line.key == "neural_rendering" {
@@ -94,6 +95,7 @@ fn read(path: &Path) -> Result<Vec<Line>, String> {
     if !lines.iter().any(|line| holds(&line.section, &line.key)) {
         return Err(i18n::text("look.mine.empty").to_owned());
     }
+    share::without_old_reflex(&text, &mut lines);
     Ok(lines)
 }
 
@@ -120,7 +122,7 @@ fn render(s: &State, others: &[Line]) -> (String, usize) {
     // (The words at the head of an export are not for this.)
     let text = share::render(&all);
     let from = text.find('[').unwrap_or(0);
-    (format!("{HEAD}{}\n[{DLSS5_SECTION}]\n{dlss5}", &text[from..]), count)
+    (format!("{}{HEAD}{}\n[{DLSS5_SECTION}]\n{dlss5}", share::REFLEX_SINCE, &text[from..]), count)
 }
 
 /// What loading a profile did.
@@ -469,6 +471,22 @@ pub(super) fn checks(crowd: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_of_before_does_not_turn_reflex_on() {
+        let reflex = |text: &str| {
+            let mut lines = share::parse(text).unwrap();
+            share::without_old_reflex(text, &mut lines);
+            assert!(lines.iter().any(|line| line.key == "taa"), "the others stay");
+            lines.iter().find(|line| line.key == "reflex").map(|line| line.value.clone())
+        };
+        let of = |value: &str| share::render(&[("taa", "off"), ("reflex", value)].map(|(key, value)| Entry { section: share::SETTINGS_SECTION, key: key.into(), value: value.into() }));
+        for value in ["on", "boost", "default"] {
+            assert_eq!(reflex(&of(value).replace(share::REFLEX_SINCE, "")), None, "{value}");
+            assert_eq!(reflex(&of(value)).as_deref(), Some(value), "saved since then");
+        }
+        assert_eq!(reflex(&of("off").replace(share::REFLEX_SINCE, "")).as_deref(), Some("off"));
+    }
 
     #[test]
     fn every_row_of_a_profile_is_a_row_of_the_menu() {

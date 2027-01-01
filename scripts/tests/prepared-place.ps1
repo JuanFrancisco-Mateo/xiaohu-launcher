@@ -16,7 +16,7 @@ Say ($null -ne (Get-Command New-PreparedPlace -ErrorAction SilentlyContinue)) 't
 Say ($script:PreparedPlaceOffered -is [bool]) "the release's line is a yes or a no ($script:PreparedPlaceOffered)"
 
 # The words: all of them, with the same marks, in all 11 languages.
-$wrong = @(foreach ($t in 'en', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW') {
+$wrong = @(foreach ($t in 'en', 'cs', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW') {
         $m = ([IO.File]::ReadAllText((Join-Path $repo "locales\$t.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
         foreach ($k in $script:PreparedPlaceEnglish.Keys) {
             $x = "$($m."launcher.tx.place_$k")"

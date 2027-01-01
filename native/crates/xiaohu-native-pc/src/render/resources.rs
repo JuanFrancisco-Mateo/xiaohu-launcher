@@ -106,6 +106,8 @@ struct Resource {
     turn: AtomicU16,
     /// Whether the title has the address of its memory: [`NOBODY`], [`PERHAPS`] or [`ASKED`].
     known: AtomicU8,
+    /// How often it was asked for it, where that is counted ([`super::asked::ledger`]).
+    asks: AtomicU32,
     hears: Option<Arc<dyn Hears>>,
 }
 
@@ -143,6 +145,9 @@ impl Resource {
 
     /// The title gets its address now.
     fn told(&self) {
+        if super::asked::ledger() {
+            self.asks.fetch_add(1, Relaxed);
+        }
         // (Nearly always it was known before: a look is enough then. The rest is in one order with what is said of a copy that was left out: `textures.rs`,
         // `left_out`.)
         if self.known.load(Relaxed) != ASKED && self.known.swap(ASKED, SeqCst) == NOBODY {
@@ -186,7 +191,7 @@ pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
         let place = place as *mut Resource;
         let before = (*(&raw const (*place).turn)).load(Relaxed);
         let turn = AtomicU16::new(before.checked_add(1).unwrap_or(1));
-        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, known: AtomicU8::new(PERHAPS), hears: hears.clone() });
+        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, known: AtomicU8::new(PERHAPS), asks: AtomicU32::new(0), hears: hears.clone() });
     }
     if let Some(hears) = hears {
         hears.made(place, address, drawn);
@@ -248,6 +253,18 @@ impl Name {
     #[inline]
     pub(crate) fn what(self) -> Option<What> {
         at(self.object).filter(|r| r.turn.load(Relaxed) == self.turn).map(Resource::what)
+    }
+
+    /// How the address of its memory got out, for people, and how often the object was asked for it ([`super::asked::ledger`]). `None`: it is gone.
+    pub(super) fn known(self) -> Option<(&'static str, u32)> {
+        at(self.object).filter(|r| r.turn.load(Relaxed) == self.turn).map(|r| {
+            let how = match r.known.load(Relaxed) {
+                NOBODY => "nobody has it",
+                PERHAPS => "given or written down",
+                _ => "asked for",
+            };
+            (how, r.asks.load(Relaxed))
+        })
     }
 
     /// Whether somebody of the title's has, or may have, the address of its memory. (Of one that is gone nobody has.)

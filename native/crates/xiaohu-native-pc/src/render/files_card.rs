@@ -564,6 +564,14 @@ impl Tex {
         self.filled.store(true, Relaxed);
     }
 
+    /// What the census counts of it, for one that `how` has ([`super::files_census`]): the longer side and the bytes of the first level it holds.
+    pub(super) fn census(&self, how: super::files_census::How) -> super::files_census::Seen {
+        let down = self.held.saturating_sub(self.base);
+        let side = (self.desc.Width.max(u64::from(self.desc.Height)) >> down.min(31)).max(1) as u32;
+        let first = self.finest >> (2 * down).min(62);
+        super::files_census::Seen { how, side, first, bytes: self.bytes(), left_out: self.held, format: self.desc.Format.0 as u32 }
+    }
+
     /// See [`heat::cold`]. (A volume is read at each step of each ray through it.)
     fn cold(&self) -> u32 {
         if self.kept.load(Relaxed) {
@@ -1018,6 +1026,7 @@ impl Card {
         unsafe {
             let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() };
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the files' queue"))?;
+            super::cadence::made(&queue, super::cadence::Of::Files);
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();

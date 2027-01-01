@@ -197,6 +197,7 @@ impl Carrier {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the queue for what the processor writes"))?;
             (queue, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("its fence"))?)
         };
+        super::cadence::made(&queue, super::cadence::Of::Copies);
         let carrier = Carrier {
             device: device.clone(),
             queue,

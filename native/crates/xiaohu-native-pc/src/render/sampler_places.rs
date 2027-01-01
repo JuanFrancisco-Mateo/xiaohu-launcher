@@ -73,7 +73,7 @@ const MIXES: &[u8] = include_bytes!("../../shaders/sampler_mixes.dxil");
 const COMPARES: &[u8] = include_bytes!("../../shaders/sampler_compares.dxil");
 /// The program that is kept: [`HEAD`], and for each time a number, how many bytes the driver made of it, and those. (Versions before had it once, without
 /// a head and how many.)
-const FILE: &str = "places.bin";
+pub(super) const FILE: &str = "places.bin";
 const HEAD: &[u8; 8] = b"places 2";
 /// So many times. Of a start in company two are spent, one by the process that only compiles, and after the second start in a row all is kept anew.
 /// Setups alone, with no start of the game between them, spend one each, and the last is not theirs to ask ([`settle`]): with four of them the fourth setup

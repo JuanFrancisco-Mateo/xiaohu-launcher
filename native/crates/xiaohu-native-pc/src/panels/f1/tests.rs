@@ -1,7 +1,7 @@
 use super::*;
 
 /// One picture as a PNG file, over a grey that stands for the game.
-fn png(path: &Path, output: [u32; 2], pane: &crate::panels::Pane) {
+pub(super) fn png(path: &Path, output: [u32; 2], pane: &crate::panels::Pane) {
     let [w, h] = output;
     let mut rows = Vec::new();
     for y in 0..h {
@@ -178,6 +178,18 @@ fn the_frame_generator_by_itself_is_named() {
     assert_eq!(opt("frame_generation").def.target.layer_default(), Some("off"));
 }
 
+/// What was chosen in the launcher counts while nobody chose in the menu, and the simple view says so.
+#[test]
+fn what_the_launcher_says_is_not_shown_as_the_default() {
+    let opt = |key: &str, classic: Option<&str>| Opt { def: SETTINGS.iter().find(|def| def.key == key).unwrap(), wanted: None, running: None, title: None, classic: classic.map(str::to_owned), env: None, ready: true };
+    let name = |key, classic| look::name_of_nobodys(&opt(key, classic));
+    assert!(name("frame_generation", Some("2x")).contains("2x"));
+    assert_eq!([name("frame_generation", None), name("upscaler", None)], ["Off (Default)", "Automatic"]);
+    for key in ["reflex", "upscaler", "frame_rate"] {
+        assert_ne!(name(key, Some("off")), name(key, None), "{key}");
+    }
+}
+
 /// "Faster ray tracing on NVIDIA" is on by itself with such a card, counts from the next start on, stands beside "More fps with ray tracing", and is for NVIDIA's cards alone.
 #[test]
 fn faster_ray_tracing_is_a_row_for_nvidias_cards_alone() {
@@ -297,7 +309,7 @@ fn the_search_leads_to_the_benchmark(panels: &mut crate::panels::Panels) {
     assert!(!advisor() && menu_open());
 }
 
-/// (Part of the test below: the menu is open.) A click on a row comes as Right: it opens the page of the player's own profiles, as Enter does.
+/// (Part of the test below: the menu is open.) Right opens the page of the player's own profiles, as Enter does (and a click: [`a_click_on_a_row_does_what_enter_does`]).
 fn a_click_opens_my_profiles(panels: &mut crate::panels::Panels) {
     use crate::panels::Event;
     let mut press = |vk| {
@@ -316,6 +328,180 @@ fn a_click_opens_my_profiles(panels: &mut crate::panels::Panels) {
     assert!(page() && look::searched(state().as_ref().unwrap()).is_none());
     press(0x1B);
     assert!(!page() && menu_open());
+}
+
+/// Row `at` of page `tab`, pressed once: what that left behind. All of it is taken back.
+fn pressed(tab: usize, at: usize, press: impl Fn(&mut State, overlay::dmenu::Hit)) -> String {
+    fn clean(s: &mut State) {
+        look::stop_finding(s);
+        menu::stop_rebind(s);
+        tools::close_list();
+        if look::tools_open(s) {
+            look::act_on(s, BACK);
+        }
+        s.menu.note = None;
+    }
+    let mut guard = state();
+    let s = guard.as_mut().unwrap();
+    clean(s);
+    let hit = look::point_to(s, tab, at);
+    press(s, hit);
+    let left = look::left_by(s);
+    clean(s);
+    left
+}
+
+/// (Part of the test below: the menu is open.) Whatever a row opens, asks or starts, the mouse does it too. Until 4.3.0 a click came as Right, which does
+/// nothing on "Tune my PC".
+fn a_click_on_a_row_does_what_enter_does(output: [u32; 2]) {
+    use look::Item;
+    use overlay::dmenu::{Hit, hit_at};
+    let was_expert = state().as_ref().unwrap().menu.look.expert;
+    if !was_expert {
+        look::toggle_expert(state().as_mut().unwrap());
+    }
+    let rows = || look::all_rows(state().as_ref().unwrap());
+    let place = |wanted: Item| rows().into_iter().find(|&(.., item)| item == wanted).map(|(tab, at, _)| (tab, at));
+
+    // The rows that open a page or a list, ask for a second press, or wait for a key or a button. (Not those that write files or open a window.)
+    let a_bind = rows().into_iter().map(|(.., item)| item).find(|item| matches!(item, Item::Bind(_)));
+    let opens = [Item::Tune, Item::Benchmark, Item::MyProfiles, Item::KeybindPresets, Item::ResetControls, Item::PadFind, Item::PadMap];
+    let mut compared = Vec::new();
+    for item in opens.into_iter().chain(a_bind) {
+        let Some((tab, at)) = place(item) else { continue };
+        let nothing = pressed(tab, at, |_, _| ());
+        let enter = pressed(tab, at, |s, _| look::act_on(s, CONFIRM));
+        assert_ne!(enter, nothing, "{item:?}: Enter");
+        assert_eq!(pressed(tab, at, |s, hit| look::click(s, hit)), enter, "{item:?}");
+        compared.push(item);
+    }
+    // (With TrueKeys the page leaves out the rows of our own controls: `base::ready::left_out`.)
+    let there = |item: &Item| compared.contains(item) || base::ready::left_out(*item);
+    assert!([Item::Tune, Item::MyProfiles, Item::KeybindPresets, Item::ResetControls].iter().all(there), "{compared:?}");
+
+    // Off and on: both turn it over, once.
+    let vignette = extra::start("vignette").unwrap();
+    let changes = !extra::fixed(vignette) && base::ready::not_ready(state().as_ref().unwrap(), Item::Start(vignette)).is_none();
+    if changes
+        && let Some((tab, at)) = place(Item::Start(vignette))
+    {
+        let now = || extra::current(state().as_ref().unwrap(), vignette);
+        let before = now();
+        pressed(tab, at, |s, _| look::act_on(s, CONFIRM));
+        let other = now();
+        assert_ne!(other, before);
+        pressed(tab, at, |s, hit| look::click(s, hit));
+        assert_eq!(now(), before);
+        pressed(tab, at, |s, hit| look::click(s, hit));
+        assert_eq!(now(), other);
+        extra::clear(state().as_mut().unwrap(), vignette);
+    }
+
+    // Of many values a click takes the next, and Enter opens their list, where a click takes the one it is on.
+    let crowd = state().as_ref().unwrap().opts.iter().position(|o| o.def.key == "crowd_density").unwrap();
+    if state().as_ref().unwrap().opts[crowd].env.is_none() {
+        let (tab, at) = place(Item::Opt(crowd)).expect("the crowd has a row");
+        let wanted = || state().as_ref().unwrap().opts[crowd].wanted;
+        menu::change(state().as_mut().unwrap(), crowd, None);
+        pressed(tab, at, |s, hit| look::click(s, hit));
+        assert_ne!(wanted(), None);
+        menu::change(state().as_mut().unwrap(), crowd, None);
+        pressed(tab, at, |s, _| {
+            look::act_on(s, CONFIRM);
+            assert!(s.menu.look.choosing.is_some() && s.opts[crowd].wanted.is_none());
+            look::click(s, Hit::Value(2));
+            assert!(s.menu.look.choosing.is_none());
+        });
+        assert_eq!(wanted(), menu::pick(2));
+        menu::change(state().as_mut().unwrap(), crowd, None);
+    }
+
+    // The whole way, from the window's message on: found in the picture, clicked there.
+    let point_to = |item: Item| {
+        let (tab, at) = place(item).unwrap_or_else(|| panic!("{item:?} is on no page"));
+        look::point_to(state().as_mut().unwrap(), tab, at)
+    };
+    let click_on = |hit: Hit| {
+        menu::show(state().as_ref().unwrap());
+        let pane = overlay::painted((output[0], output[1])).unwrap();
+        let points = (0..pane.size[1]).step_by(6).flat_map(|y| (0..pane.size[0]).step_by(40).map(move |x| (x, y)));
+        let (x, y) = points.map(|(x, y)| (pane.at[0] + x, pane.at[1] + y)).find(|&point| hit_at(point) == Some(hit)).expect("the row is in the picture");
+        let click = ((x as i32, y as i32), (output[0] as i32, output[1] as i32));
+        base::mouse::clicked(click);
+        input_with_state(0, 0, &[]);
+        click
+    };
+    // A second press on the same place, so long after the first. (The picture takes its own time, so the first is put so far back.)
+    let again = |click: base::mouse::MenuClick, after: std::time::Duration| {
+        overlay::painted((output[0], output[1])).unwrap();
+        look::last_press_was(state().as_mut().unwrap(), after);
+        base::mouse::clicked(click);
+        input_with_state(0, 0, &[]);
+    };
+    let at_once = std::time::Duration::ZERO;
+    let note = || state().as_ref().unwrap().menu.note.clone();
+
+    // A double click on a row that asks leaves the question standing.
+    let click = click_on(point_to(Item::ResetControls));
+    assert_eq!(note().as_deref(), Some(i18n::text("look.reset_controls.again")));
+    again(click, at_once);
+    assert_eq!(note().as_deref(), Some(i18n::text("look.reset_controls.again")));
+    // So it does on a page of the tools, and a click after the time of a double click is the answer. (The section has its defaults already.)
+    point_to(Item::Opt(crowd));
+    look::click(state().as_mut().unwrap(), Hit::More);
+    let click = click_on(Hit::Row { row: 6, back: false, tag: false });
+    let question = note();
+    assert!(look::studio::asks(state().as_ref().unwrap()) && question.is_some());
+    again(click, at_once);
+    assert!(look::studio::asks(state().as_ref().unwrap()) && note() == question);
+    again(click, look::double_click());
+    assert!(!look::studio::asks(state().as_ref().unwrap()) && note().is_some() && note() != question, "{:?}", note());
+    look::act_on(state().as_mut().unwrap(), BACK);
+
+    // A double click on a key's row makes no button its key, and it still listens.
+    if let Some(Item::Bind(control)) = a_bind {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
+        const NO_KEYS: &[u8] = &[];
+        let keys = || base::mouse::format_binding(base::mouse::CONTROLS[control].key);
+        let listens = || menu::rebinding(state().as_ref().unwrap());
+        let before = keys();
+        click_on(point_to(Item::Bind(control)));
+        let counts = base::mouse::live_enabled() && base::ready::not_ready(state().as_ref().unwrap(), Item::Bind(control)).is_none();
+        if !counts {
+            // (The row only says why then. The listening is the same.)
+            assert_eq!(listens(), None);
+            menu::start_rebind(state().as_mut().unwrap(), control, false);
+        }
+        assert_eq!(listens(), Some(control));
+        menu::mouse_began_rebind(state().as_mut().unwrap());
+        xiaohu_native_input::window_message(0, WM_LBUTTONDOWN, 0, 0);
+        for held in [NO_KEYS, b"K", NO_KEYS] {
+            input_with_state(0, 0, held);
+            assert_eq!((listens(), keys()), (Some(control), before.clone()));
+        }
+        // After that it takes one: here Esc, which ends it.
+        menu::double_click_is_over(state().as_mut().unwrap());
+        for held in [NO_KEYS, &[0x1b], NO_KEYS, NO_KEYS] {
+            input_with_state(0, 0, held);
+        }
+        assert_eq!((listens(), keys()), (None, before));
+    }
+    if !was_expert {
+        look::toggle_expert(state().as_mut().unwrap());
+    }
+
+    // In the menu as it is for everybody. (The second press of a double click is not one on the page that is there now.)
+    let open = || look::tools_open(state().as_ref().unwrap());
+    for item in [Item::Tune, Item::MyProfiles] {
+        assert!(!open());
+        let click = click_on(point_to(item));
+        assert!(open(), "{item:?}");
+        let left = || look::left_by(state().as_ref().unwrap());
+        let before = left();
+        again(click, at_once);
+        assert!(open() && left() == before, "{}", left());
+        look::act_on(state().as_mut().unwrap(), BACK);
+    }
 }
 
 /// (Part of the test below: the menu is open.) In the middle and at a side.
@@ -375,6 +561,177 @@ fn the_mouse_reaches_the_lines_of_a_list(output: [u32; 2]) {
     tools::open_import_of(&["one.zip"]);
     look::click(state().as_mut().unwrap(), Hit::Tab(0));
     assert_eq!(picked(), None);
+}
+
+/// (Part of the test below: the menu is open.) F1 opens on its first page. Each row there is a row of the pages behind it: what is set here is set there, and
+/// the other way round; by keys, a pad's buttons (which come as the same presses) and the mouse.
+fn the_first_page_does_what_the_other_pages_do(output: [u32; 2], pictures: Option<&Path>) {
+    use look::Item;
+    use overlay::dmenu::{Hit, hit_at};
+    let with = |act: &mut dyn FnMut(&mut State)| act(state().as_mut().unwrap());
+    let press = |what| with(&mut |s| look::act_on(s, what));
+    let page = || look::page_now(state().as_ref().unwrap());
+    let again = || {
+        with(&mut |s| {
+            menu::close(s);
+            menu::open_now(s);
+        });
+    };
+    let paints = |name: &str| {
+        menu::show(state().as_ref().unwrap());
+        let pane = overlay::painted((output[0], output[1])).expect("the page can be painted");
+        if let Some(to) = pictures {
+            png(&to.join(format!("front-{name}.png")), output, &pane);
+        }
+        pane
+    };
+    let option = |key: &str| state().as_ref().unwrap().opts.iter().position(|o| o.def.key == key).unwrap();
+    let start = |key: &str| extra::start(key).unwrap();
+    let rows = || look::all_rows(state().as_ref().unwrap());
+    let here = || rows().into_iter().filter(|(tab, ..)| *tab == 0).map(|(.., item)| item).collect::<Vec<_>>();
+    let goes_to = |item: Item| {
+        let (tab, at, _) = rows().into_iter().find(|&(tab, _, there)| tab == 0 && there == item).unwrap_or_else(|| panic!("{item:?} is not on the first page"));
+        look::point_to(state().as_mut().unwrap(), tab, at)
+    };
+
+    again();
+    assert_eq!(page(), 0, "F1 opens on its first page");
+    let (fg, reflex) = (Item::Opt(option("frame_generation")), Item::Opt(option("reflex")));
+    let mut expected = vec![Item::Tune, Item::Start(start("fps60")), Item::Start(start("extra_fps")), Item::Sharp, Item::Way, Item::Rays, fg, reflex, Item::Screen, Item::AllSettings];
+    // (Reflex is NVIDIA's.)
+    if !base::begin::nvidia_draws() {
+        expected.retain(|item| *item != reflex);
+    }
+    assert_eq!(here(), expected);
+    // What is not one of its own is the row of another page itself, and that page still has it.
+    for item in [fg, reflex, Item::Start(start("fps60")), Item::Start(start("extra_fps")), Item::Tune] {
+        assert!(rows().iter().any(|&(tab, _, there)| tab > 0 && there == item), "{item:?}");
+    }
+    // Every row is in the picture, for the mouse.
+    let pane = paints("page");
+    let points = (0..pane.size[1]).step_by(6).flat_map(|y| (0..pane.size[0]).step_by(40).map(move |x| (pane.at[0] + x, pane.at[1] + y)));
+    let hit: std::collections::BTreeSet<usize> = points.filter_map(hit_at).filter_map(|hit| if let Hit::Row { row, .. } = hit { Some(row) } else { None }).collect();
+    assert_eq!(hit, (0..expected.len()).collect());
+
+    // "Sharper or faster" is the render scale.
+    let scale = option("upscaler_mode");
+    let offered = |item| look::front::values(state().as_ref().unwrap(), item);
+    let free = |o: usize| state().as_ref().unwrap().opts[o].env.is_none();
+    if free(scale) && offered(Item::Sharp).is_some() {
+        let wanted = || state().as_ref().unwrap().opts[scale].wanted;
+        let mode = |percent| render_scale::pick(&SETTINGS[scale], percent);
+        // A percent of the player's own stays at a click, Left and Right: each opens the list, and only what is picked there counts.
+        with(&mut |s| menu::change(s, scale, mode(100)));
+        let row = goes_to(Item::Sharp);
+        let lists = || state().as_ref().unwrap().menu.look.choosing;
+        for what in [None, Some(LEFT), Some(RIGHT)] {
+            match what {
+                None => with(&mut |s| look::click(s, row)),
+                Some(key) => press(key),
+            }
+            assert_eq!((lists(), wanted()), (Some(3), mode(100)), "{what:?}");
+            press(BACK);
+            assert_eq!((lists(), wanted()), (None, mode(100)), "{what:?}");
+        }
+        for (at, percent) in [67, 58, 50].into_iter().enumerate() {
+            press(CONFIRM);
+            assert!(state().as_ref().unwrap().menu.look.choosing.is_some());
+            with(&mut |s| look::click(s, Hit::Value(at)));
+            assert_eq!((wanted(), offered(Item::Sharp)), (mode(percent), Some((3, at))));
+        }
+        // Left goes to the sharper ones, a click to the next, round at the end.
+        press(LEFT);
+        assert_eq!(wanted(), mode(58));
+        let row = goes_to(Item::Sharp);
+        for percent in [50, 67] {
+            with(&mut |s| look::click(s, row));
+            assert_eq!(wanted(), mode(percent));
+        }
+        // A percent of another page is shown as the player's own choice, and the list does not change it.
+        with(&mut |s| menu::change(s, scale, mode(71)));
+        assert_eq!(offered(Item::Sharp), Some((4, 3)));
+        press(CONFIRM);
+        paints("sharp");
+        press(CONFIRM);
+        assert_eq!(wanted(), mode(71));
+        press(RESET);
+        assert_eq!(wanted(), None);
+    }
+    // "Change" opens the list of what works here, and Left and Right do nothing on it.
+    let upscaler = option("upscaler");
+    if free(upscaler) {
+        let wanted = || state().as_ref().unwrap().opts[upscaler].wanted;
+        let before = wanted();
+        goes_to(Item::Way);
+        for what in [LEFT, RIGHT] {
+            press(what);
+            assert_eq!(wanted(), before);
+        }
+        press(CONFIRM);
+        paints("change");
+        let (n, _) = offered(Item::Way).unwrap();
+        with(&mut |s| look::click(s, Hit::Value(n - 1)));
+        if n > 1 {
+            assert_eq!(wanted().map(|i| SETTINGS[upscaler].choices[i].text), Some("off"), "the last is the game's own way");
+        }
+        press(RESET);
+        assert_eq!(wanted(), None);
+    }
+    // Ray tracing, as on or off.
+    let rays = start("ray_tracing");
+    if offered(Item::Rays).is_some() {
+        let word = || extra::STARTS[rays].values[extra::shown(state().as_ref().unwrap(), rays)].0;
+        let row = goes_to(Item::Rays);
+        let was = word() != "off";
+        press(CONFIRM);
+        assert_eq!(word(), if was { "off" } else { "hardware" });
+        with(&mut |s| look::click(s, row));
+        assert_eq!(word(), if was { "hardware" } else { "off" });
+        press(RESET);
+    }
+    // The screen has a page of its own, and back leads to the row that opened it; once more, and the menu is closed.
+    goes_to(Item::Screen);
+    press(CONFIRM);
+    assert_eq!(here(), [Item::Opt(option("resolution")), Item::Start(start("hdr")), Item::Opt(option("frame_rate")), Item::ToFront]);
+    paints("screen");
+    // In words for players: no "title", and nothing of back buffers.
+    let (values, says) = look::reads(state().as_ref().unwrap());
+    assert!(values.iter().all(|value| !value.to_lowercase().starts_with("title")), "{values:?}");
+    assert_eq!(says, i18n::text("look.front.size.about"));
+    press(BACK);
+    assert!(menu_open() && here() == expected);
+    press(CONFIRM);
+    for _ in 0..3 {
+        press(DOWN);
+    }
+    press(CONFIRM);
+    assert!(menu_open() && here() == expected);
+    press(BACK);
+    assert!(!menu_open());
+    with(&mut |s| menu::open_now(s));
+    // The search finds the rows of the other pages by their names here.
+    for (words, label) in [("sharper or faster", menu::setting_label(&SETTINGS[scale])), ("real light", extra::words("ray_tracing", "label")), ("extra-smooth", menu::setting_label(&SETTINGS[option("frame_generation")]))] {
+        with(&mut |s| {
+            look::search_input(s, &[0xBF]);
+            look::typed(s, words);
+        });
+        assert!(look::found(state().as_ref().unwrap()).iter().any(|name| name == label), "{words}: {label}");
+        with(&mut |s| {
+            look::search_input(s, &[0x1B]);
+        });
+    }
+    // "All settings" leads to the pages as they were.
+    goes_to(Item::AllSettings);
+    press(CONFIRM);
+    assert_eq!(page(), 1);
+    // Who wants it opens F1 on the page he left.
+    let opens = start("menu_opens");
+    for (to, comes) in [(1, 3), (0, 0)] {
+        with(&mut |s| extra::set(s, opens, to));
+        with(&mut |s| look::click(s, Hit::Tab(3)));
+        again();
+        assert_eq!(page(), comes);
+    }
 }
 
 /// (Part of the test below: the menu is open.) The first switch for mods asks, and only a clear yes is one.
@@ -458,8 +815,11 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     words_of_an_input_method_reach_the_search(&mut panels);
     the_search_leads_to_the_benchmark(&mut panels);
     a_click_opens_my_profiles(&mut panels);
+    a_click_on_a_row_does_what_enter_does(output);
     the_mouse_reaches_the_lines_of_a_list(output);
     mods_are_asked_about_first(&folder);
+    the_first_page_does_what_the_other_pages_do(output, pictures.as_deref());
+    super::tune::runs_are_taken_kept_and_undone(output, pictures.as_deref());
     let mut key = |vk, down| panels.turn(Some(crate::panels::Event::Key { vk, down }), std::time::Instant::now());
     let page = || look::page_now(state().as_ref().unwrap());
     let before = page();
@@ -693,8 +1053,8 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         assert!(!crate::render::generate::keeps_room());
     }
     // "60 fps" and the two rows it takes with it: off by themselves, one line each in the menu's file, and no other row is written.
-    if ["XIAOHU_NATIVE_FPS60", "XIAOHU_NATIVE_OPTIMISED", "XIAOHU_NATIVE_REFLEX_OWN_LEAD"].iter().all(|v| std::env::var_os(v).is_none()) {
-        for key in ["fps60", "optimised", "reflex_own_lead"] {
+    if ["XIAOHU_NATIVE_FPS60", "XIAOHU_NATIVE_OPTIMISED"].iter().all(|v| std::env::var_os(v).is_none()) {
+        for key in ["fps60", "optimised"] {
             let row = extra::start(key).unwrap();
             // ("60 fps" is for some cards alone, and says so on the others.)
             let works = base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(row)).is_none();
@@ -722,6 +1082,16 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
             assert_eq!((menus(), kept()), before, "{key}");
         }
     }
+    // "Reflex timing" is "More fps" by itself with NVIDIA's cards. Either choice is written down, and put back it has no line.
+    if std::env::var_os(crate::render::reflex::TIMING).is_none() {
+        let row = extra::start(base::begin::TIMING).unwrap();
+        for (to, line) in [(0, "reflex_own_lead = 0"), (1, "reflex_own_lead = 1")] {
+            extra::set(state().as_mut().unwrap(), row, to);
+            assert!(menus().contains(line) && extra::current(state().as_ref().unwrap(), row) == to, "{}", menus());
+        }
+        assert!(extra::clear(state().as_mut().unwrap(), row) && !menus().contains("reflex_own_lead"), "{}", menus());
+        assert_eq!(extra::STARTS[row].values[extra::current(state().as_ref().unwrap(), row)].0, by_itself(base::begin::TIMING));
+    }
     // "More fps with ray tracing" keeps an Off that was chosen: "Faster ray tracing on NVIDIA" leaves it out then.
     if std::env::var_os("XIAOHU_NATIVE_RT_FASTER").is_none() {
         let row = extra::start("rt_faster").unwrap();
@@ -744,7 +1114,7 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
         assert!(!menus().contains("rt_faster") && !menus().contains("faster_rays"), "{}", menus());
         assert_eq!(extra::STARTS[faster].values[extra::current(state().as_ref().unwrap(), faster)].0, by_itself("faster_rays"));
     }
-    for key in ["fps60", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "sharp_at_speed", "far_detail", "crisp_shadows", "more_shaders", "shorter_waits", "light_halves", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
+    for key in ["fps60", "extra_fps", "optimised", "reflex_own_lead", "second_queue", "rt_faster", "eight_gb", "sharp_at_speed", "far_detail", "crisp_shadows", "more_shaders", "shorter_waits", "light_halves", "aniso", "recording_threads", "stream_budget", "texture_store", "mip_bias", "ray_tracing", "hdr", "rr_raw", "weather", "fg_backend", "ultrawide"] {
         assert!(extra::start(key).is_some() && extra::from_next_start(key), "{key} is read once, at the start");
     }
     for key in ["vignette", "lens_flare", "ray_reconstruction", "rr_preset", "water_light", "dlss_preset", "stretch", "sensitivity", "vibration_strength", "stats_fps"] {
@@ -753,7 +1123,7 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     for key in ["look.section.sun_shadows", "look.start.crisp_shadows.label", "look.start.crisp_shadows.about", "look.start.eight_gb.label", "look.start.eight_gb.about", "look.start.sharp_at_speed.label", "look.start.sharp_at_speed.about", "look.start.far_detail.label", "look.start.far_detail.about", "look.start.rt_faster.label", "look.start.rt_faster.about", "look.start.fps60.label", "look.start.fps60.about", "look.start.optimised.about", "look.start.reflex_own_lead.about", "advice.fps60.card", "menu.choice.optimised_all", "menu.choice.optimised_small"] {
         assert!(i18n::lookup(key).is_some(), "{key}");
     }
-    for key in ["advice.fg_memory.head", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about", "look.start.fg_room.label", "look.start.fg_room.about"] {
+    for key in ["advice.fg_memory.head", "look.value.timing_nvidia", "look.value.timing_more_fps", "look.start.reflex_own_lead.about", "advice.fg_memory.rests", "look.start.fg_keep_full.label", "look.start.fg_keep_full.about", "look.start.fg_room.label", "look.start.fg_room.about"] {
         assert!(i18n::lookup(key).is_some(), "{key}");
     }
     mine::checks(crowd);

@@ -245,8 +245,9 @@ pub(super) fn post_draw_rests(title: &str, phase: Option<u32>) -> bool {
 }
 
 /// Whether a compute dispatch in phase 36 (`sky and environment prepass`) or phase 18 (`reflection map`) is an explicitly named sky/cloud/atmosphere
-/// prepass shader (`SKY_REST`). Excludes skinning, culling, GI probes, unnamed shaders, and phase 11 (`scene, water`, handled by `FOG_REST`).
-pub(super) fn sky_compute_rests(title: &str, phase: Option<u32>) -> bool {
+/// prepass shader: which of them may rest says `engine/sky_rest.rs`. Excludes skinning, culling, GI probes, unnamed shaders, and phase 11
+/// (`scene, water`, handled by `FOG_REST`).
+pub(super) fn is_of_the_sky(title: &str, phase: Option<u32>) -> bool {
     matches!(phase, Some(18 | 36)) && of_program(title) == AIR
 }
 
@@ -453,12 +454,12 @@ mod tests {
         assert!(!post_draw_rests("PS_Composite", Some(15)));
         assert!(!post_draw_rests("PS_BlitColour", Some(15)));
         // Sky prepass compute: named AIR shaders in phases 36 and 18 only.
-        assert!(sky_compute_rests("CS_CloudDensityField", Some(36)));
-        assert!(sky_compute_rests("CS_SkyTransmittanceLut", Some(18)));
-        assert!(!sky_compute_rests("CS_Gather_Classified_2", Some(11)));
-        assert!(!sky_compute_rests("CS_InterpolateStrands", Some(36)));
-        assert!(!sky_compute_rests("CS_BatchCullMeshlets", Some(36)));
-        assert!(!sky_compute_rests("CS_ScreenProbes_TemporalResolve", Some(18)));
-        assert!(!sky_compute_rests("", Some(36)));
+        assert!(is_of_the_sky("CS_CloudDensityField", Some(36)));
+        assert!(is_of_the_sky("CS_SkyTransmittanceLut", Some(18)));
+        assert!(!is_of_the_sky("CS_Gather_Classified_2", Some(11)));
+        assert!(!is_of_the_sky("CS_InterpolateStrands", Some(36)));
+        assert!(!is_of_the_sky("CS_BatchCullMeshlets", Some(36)));
+        assert!(!is_of_the_sky("CS_ScreenProbes_TemporalResolve", Some(18)));
+        assert!(!is_of_the_sky("", Some(36)));
     }
 }

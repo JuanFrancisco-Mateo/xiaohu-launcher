@@ -69,6 +69,59 @@ struct Pc {
     mods: bool,
     /// [`FEW_TOO`] is said: few processors do not keep it away.
     few_too: bool,
+    /// [`GENERATED_TOO`] is said: generated pictures do not.
+    generated_too: bool,
+    /// An RTX 30 and an RTX 50, by name.
+    rtx_30: bool,
+    rtx_50: bool,
+    /// What [`MORE_PCS`] says.
+    also: Also,
+}
+
+/// `XIAOHU_NATIVE_SECOND_QUEUE_FOR=<words>`: the rule holds for these PCs too, so that the queue is on by itself there if all the rest of it holds. Words with
+/// commas between: `mods`, `rtx30`, `rtx50` (both from [`LEAST_MB`] on, as the RTX 40), `rayless`. Nothing by itself: none of them has been measured.
+///
+/// * `mods`: they were left out because some look for the title's queue by a list that goes out, and might find one for compute. So with them no pass goes
+///   there before the world has been drawn for [`LOOKS_FOR`] frames, and again for as long after a mod came in play ([`mod_came`]).
+/// * `rayless`: they were left out because hardly anything was thought to be left to do. On 1 Jan 2027 (RTX 4070, 1704x960, rays on) the passes there came to
+///   1.7 ms a frame, and 0.8 of them had to do with the structures for rays: finding out what is seen, skin, hair and wind are there without rays as well.
+const MORE_PCS: &str = "XIAOHU_NATIVE_SECOND_QUEUE_FOR";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Also {
+    mods: bool,
+    rtx_30: bool,
+    rtx_50: bool,
+    rayless: bool,
+}
+
+impl Also {
+    /// The words it knows, and those it does not.
+    fn of(text: &str) -> (Also, Vec<&str>) {
+        let (mut also, mut unknown) = (Also::default(), Vec::new());
+        for word in text.split(',').map(str::trim).filter(|word| !word.is_empty()) {
+            match word.to_ascii_lowercase().as_str() {
+                "mods" => also.mods = true,
+                "rtx30" => also.rtx_30 = true,
+                "rtx50" => also.rtx_50 = true,
+                "rayless" => also.rayless = true,
+                _ => unknown.push(word),
+            }
+        }
+        (also, unknown)
+    }
+}
+
+fn also() -> Also {
+    static ALSO: OnceLock<Also> = OnceLock::new();
+    *ALSO.get_or_init(|| {
+        let said = std::env::var(MORE_PCS).unwrap_or_default();
+        let (also, unknown) = Also::of(&said);
+        if !unknown.is_empty() {
+            tracing::warn!("recording threads: {MORE_PCS} knows mods, rtx30, rtx50 and rayless, not {}", unknown.join(", "));
+        }
+        also
+    })
 }
 
 /// `XIAOHU_NATIVE_SECOND_QUEUE_FEW=1`: a PC with twelve fast processors or fewer has it by itself too, if the rest of the rule holds. Off by itself: it
@@ -76,10 +129,17 @@ struct Pc {
 /// (`XIAOHU_NATIVE_PC_PARTS=second_queue,nothing:60`, rays on) has shown that it wins there as well: then this becomes the rule.
 const FEW_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_FEW";
 
+/// `XIAOHU_NATIVE_SECOND_QUEUE_GENERATED=1`: a start that asks for generated pictures has it by itself too, if the rest of the rule holds. Off by itself. It was
+/// left out there by reasoning, not by a run: the window's queue has the same high rank. Two runs of 28 Dec 2026 with it (RTX 4070, DLSS 2x, 1920x1080, the last
+/// minute of one drive) had 60.0 and 60.2 real frames a second, four without it 55.6 to 58.1, and the pictures came no less evenly; a third with it, whose lists had
+/// names besides, had 55.8. What settles it are turns in one drive (`XIAOHU_NATIVE_PC_PARTS=second_queue,nothing:60` with generated pictures).
+const GENERATED_TOO: &str = "XIAOHU_NATIVE_SECOND_QUEUE_GENERATED";
+
 /// The PCs on which it is on by itself once [`BY_ITSELF`] says so: the class it was measured on, and no other.
 fn is_for(pc: Pc) -> bool {
-    let card = pc.rtx_40 && pc.card.is_some_and(|(maker, memory)| maker == NVIDIA && memory >= LEAST_MB);
-    card && (!pc.few || pc.few_too) && pc.rays && !pc.generates && !pc.mods
+    let kind = pc.rtx_40 || (pc.rtx_30 && pc.also.rtx_30) || (pc.rtx_50 && pc.also.rtx_50);
+    let card = kind && pc.card.is_some_and(|(maker, memory)| maker == NVIDIA && memory >= LEAST_MB);
+    card && (!pc.few || pc.few_too) && (pc.rays || pc.also.rayless) && (!pc.generates || pc.generated_too) && (!pc.mods || pc.also.mods)
 }
 
 /// Why it is on or off.
@@ -128,9 +188,12 @@ fn this_pc() -> Pc {
     static PC: OnceLock<Pc> = OnceLock::new();
     *PC.get_or_init(|| {
         let [rays, generates] = crate::render::rays_and_pictures_wanted();
-        let rtx_40 = crate::render::card_to_be().is_some_and(|(_, name, _)| crate::render::is_rtx_40(&name));
+        let name = crate::render::card_to_be().map(|(_, name, _)| name).unwrap_or_default();
+        let (rtx_40, rtx_30) = (crate::render::is_rtx_40(&name), crate::render::is_rtx_30(&name));
+        let rtx_50 = !rtx_40 && crate::render::is_rtx_40_or_50(&name);
         let few_too = xiaohu_native_core::switch::on(FEW_TOO);
-        let pc = Pc { card: crate::render::first_card(), rtx_40, few: super::parts::few(), rays, generates, mods: MODS.load(Ordering::Relaxed), few_too };
+        let generated_too = xiaohu_native_core::switch::on(GENERATED_TOO);
+        let pc = Pc { card: crate::render::first_card(), rtx_40, few: super::parts::few(), rays, generates, mods: MODS.load(Ordering::Relaxed), few_too, generated_too, rtx_30, rtx_50, also: also() };
         let here = if is_for(pc) { "on this PC" } else { "but not on this PC" };
         tracing::info!("recording threads: where nobody chose, the title's compute goes beside its draws, {here} ({pc:?}; {BY_ITSELF}=0: nowhere)");
         pc
@@ -785,6 +848,10 @@ pub(super) fn keep(base: usize) -> Result<(), String> {
             Err(e) => SECOND_QUEUE.is_not(&format!("the passes of a frame at title+{TAKES_OVER:#x} not taken over: {e}; it is on all the time")),
         }
     }
+    if also().mods && MODS.load(Ordering::Relaxed) {
+        LOOKS.store(LOOKS_FOR, Ordering::Relaxed);
+        tracing::info!("async compute: mods are on: nothing goes there before the world has been drawn for {LOOKS_FOR} frames ({MORE_PCS})");
+    }
     let _ = KEPT.set(());
     tracing::info!(
         "async compute kept on with {} threads: indices {}, compute ids {}-{}, records [{}][n] ({SWITCH})",
@@ -819,6 +886,31 @@ const THERE: usize = 0xA94_3959;
 /// The passes that may go there while the part is held off.
 static HELD_BACK: AtomicU32 = AtomicU32::new(0);
 
+/// So many frames of the world a mod has to find the title's queue by the lists that go out, while only those with draws do: 10 s at 60 frames a second.
+/// (The one mod whose code was read for this keeps the last queue that draws, and lost the card some 2 s after it began where that was the wrong one.)
+const LOOKS_FOR: u32 = 600;
+/// Those that are left.
+static LOOKS: AtomicU32 = AtomicU32::new(0);
+
+/// A mod has been switched on or loaded in play: it looks now. Only where [`MORE_PCS`] has `mods`.
+pub(crate) fn mod_came() {
+    if kept() && also().mods {
+        LOOKS.store(LOOKS_FOR, Ordering::Relaxed);
+        tracing::info!("async compute: a mod came: the title's compute stays beside its draws for {LOOKS_FOR} frames ({MORE_PCS})");
+    }
+}
+
+/// Whether a mod may still look in the frame that is prepared now. A frame counts once the world has been drawn: a mod may wait for it.
+fn still_looks(left: &AtomicU32, world: bool) -> bool {
+    if left.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    if world && left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)) == Ok(1) {
+        tracing::info!("async compute: mods have had their time to look for the title's queue: its compute goes to its own from here on");
+    }
+    true
+}
+
 /// None goes there any more in this run ([`stops`]).
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
@@ -839,14 +931,24 @@ extern "system" fn taken_over() {
         let (allowed, go) = ((live.base + ALLOWED) as *mut u32, (live.base + GO) as *mut u32);
         let now = allowed.read();
         go.write(if ((live.base + THERE) as *const u8).read() != 0 { now } else { 0 });
-        let next = allowed_next(now, &HELD_BACK, SECOND_QUEUE.works() && !STOPPED.load(Ordering::Relaxed));
+        let looks = still_looks(&LOOKS, crate::render::frames::world_drawn());
+        let next = allowed_next(now, &HELD_BACK, SECOND_QUEUE.works() && !STOPPED.load(Ordering::Relaxed) && !looks);
         // (What stays back is held back too: it may go again when its turn is over.)
         allowed.write(match without() {
             Some(w) if next != 0 => {
-                let more = more_now();
+                let (stands, runs) = more_now();
+                let world = crate::render::frames::world_drawn();
+                let more = more_goes(stands, runs, made(live.base), world);
+                if world && runs & !more != 0 {
+                    tell_of_unmade(runs & !more);
+                }
+                // (What goes before there is a world to see is no more than the title's setting up: it is not counted.)
+                if world && more & WATER != 0 && super::water_rest::goes_beside(live.base) {
+                    WATER_FRAMES.fetch_add(1, Ordering::Relaxed);
+                }
                 let (goes, back) = shared_out(next, w.now(FRAMES.fetch_add(1, Ordering::Relaxed), next), more);
                 HELD_BACK.fetch_or(back, Ordering::Relaxed);
-                if more != 0 {
+                if world && more != 0 {
                     for ((_, kind), frames) in MORE.iter().zip(&MORE_FRAMES) {
                         if goes & more & kind != 0 {
                             frames.fetch_add(1, Ordering::Relaxed);
@@ -936,9 +1038,32 @@ fn without() -> Option<&'static Without> {
 /// The kinds of passes that stay beside the draws by themselves ([`NOT_SHORTER`], [`LIGHTS_WATER`]), each with the part that lets it go to the queues after all
 /// (`XIAOHU_NATIVE_PC_PARTS=queue_more_4,queue_more_8,queue_more_200,queue_more_8000,nothing:60` says in one run what each is worth). Nothing new goes
 /// there: every one of them is in the title's own word of what may ([`ALLOWED`]), and went there in every run before `XIAOHU_NATIVE_SECOND_QUEUE_FEWER`.
+///
+/// What each is, and where the title waits for it (read in its code, build 1.0.2.1, 1 Jan 2027; [`WATER`] has the longest story):
+/// * `4`, the particles are moved on, made and sorted: sent by the last pass of the g-buffer, or by a shadow pass, and waited for in the lighting behind the
+///   shadow maps (`+0x3375C50`, `+0x3375FD0`).
+/// * `8`, the light on the particles' pictures: sent at the end of the lighting, waited for as the see-through things begin (`+0x3373CE0`, `+0x3373EB0`).
+/// * `8000`, which of the far glowing windows are seen: sent as the lighting begins, waited for in it in front of their draws (`+0x35D4C60`, `+0x35D5180`).
+///
+/// `4`, `8` and `200` need things the title makes only as it sets itself up ([`Needs`]).
 static MORE: [(&Part, u32); 5] = [(&QUEUE_MORE_4, 0x4), (&QUEUE_MORE_8, 0x8), (&QUEUE_MORE_200, 0x200), (&QUEUE_MORE_8000, 0x8000), (&QUEUE_MORE_400, LIGHTS_WATER)];
 /// Frames prepared with each of them gone there.
 static MORE_FRAMES: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+/// Of these the working out of the water (`queue_more_200`): the waves, the shallow water around what stirs it, and the sea's.
+///
+/// **The order is the title's own, also by the sea** (read in its code, build 1.0.2.1, 1 Jan 2027). Once a frame it writes down whether this kind may go
+/// (`+0xF6AFE0`, the byte `super::water_rest` calls `SECOND_QUEUE`), and all that follows goes by that byte:
+/// 1. Render phase 17 draws what stirs the water, signals, and has the dispatches recorded for a queue of its compute, behind a wait for that signal
+///    (`+0x2623BD0`); they end in a signal of their own.
+/// 2. Render phase 66, the first of the g-buffer, waits for it before anything that could read the water (`+0x2624040`), and only then lets particles and
+///    the processor's heights be made from it (`+0x2623DB0`), on the graphics queue. So no surface is drawn beside it.
+/// 3. Phase 82, the last of the g-buffer, sends what the drawing of the water needs the same way (`+0x2623A60`) while water is in the picture, and the
+///    lighting, phase 1, waits for that in front of it (`+0x26229F0`).
+///
+/// Inside a building without water both sides are left out by one byte. So it needs no queue of ours.
+const WATER: u32 = 0x200;
+/// Frames in which it went there and there was water to work out. ([`MORE_FRAMES`] counts those in which it might.)
+static WATER_FRAMES: AtomicU32 = AtomicU32::new(0);
 /// `XIAOHU_NATIVE_SECOND_QUEUE_MORE_ANY_CARD=1`: those parts on a card that is not NVIDIA's, too.
 const MORE_ANY_CARD: &str = "XIAOHU_NATIVE_SECOND_QUEUE_MORE_ANY_CARD";
 
@@ -961,15 +1086,87 @@ pub(super) fn puts_more(queues: bool) {
     let not = more_may_not(queues, nvidia, xiaohu_native_core::switch::on(MORE_ANY_CARD));
     for (part, kind) in wanted {
         match not {
-            None => part.is_there(&format!("the title's passes of kind {kind:#x} go to the queues of its compute too, not beside the draws")),
+            None => part.is_there(&format!(
+                "the title's passes of kind {kind:#x}{} go to the queues of its compute too, not beside the draws",
+                if *kind == WATER { " (the water is worked out)" } else { "" }
+            )),
             Some(why) => part.is_not(why),
         }
     }
 }
 
-/// The kinds that go there after all just now: those whose part is in place and not held off.
-fn more_now() -> u32 {
-    MORE.iter().filter(|(part, _)| part.is_in_place() && part.works()).fold(0, |all, (_, kind)| all | kind)
+/// The kinds whose part is in place, and those of them that are not held off just now.
+fn more_now() -> (u32, u32) {
+    MORE.iter().filter(|(part, _)| part.is_in_place()).fold((0, 0), |(stands, runs), (part, kind)| (stands | kind, if part.works() { runs | kind } else { runs }))
+}
+
+/// Every kind of [`MORE`].
+fn all_more() -> u32 {
+    MORE.iter().fold(0, |all, (_, kind)| all | kind)
+}
+
+/// What the title makes for a kind **once, as it sets itself up**: a place of its code that makes it, compared before it is believed, and the word it leaves.
+/// It makes the four signals of the water and the two marks of the particles only if the kind may go just then. Without the signals its own code would signal
+/// with nothing there, without the mark it never sends the kind again. (Of [`MORE`]'s others: the two signals of the glowing windows are made in any case,
+/// those of the water's light wherever there is such water.)
+struct Needs {
+    kind: u32,
+    /// `lea rcx, [word]` in front of the making of a signal, or `mov byte ptr [word], al` behind the question.
+    code: (usize, &'static [u8]),
+    word: usize,
+    /// A pointer, or else a byte that is 1.
+    pointer: bool,
+}
+const NEEDS: [Needs; 8] = [
+    Needs { kind: 0x4, code: (0x577_9E49, &[0x88, 0x05, 0xE1, 0xF0, 0x65, 0x04]), word: 0x9DD_8F30, pointer: false },
+    Needs { kind: 0x8, code: (0x577_9E54, &[0x88, 0x05, 0xD7, 0xF0, 0x65, 0x04]), word: 0x9DD_8F31, pointer: false },
+    Needs { kind: WATER, code: (0x262_0A25, &[0x48, 0x8D, 0x0D, 0x24, 0x35, 0x09, 0x05]), word: 0x76B_3F50, pointer: true },
+    Needs { kind: WATER, code: (0x262_0A3C, &[0x48, 0x8D, 0x0D, 0x15, 0x35, 0x09, 0x05]), word: 0x76B_3F58, pointer: true },
+    Needs { kind: WATER, code: (0x262_0A53, &[0x48, 0x8D, 0x0D, 0x06, 0x35, 0x09, 0x05]), word: 0x76B_3F60, pointer: true },
+    Needs { kind: WATER, code: (0x262_0A6A, &[0x48, 0x8D, 0x0D, 0xF7, 0x34, 0x09, 0x05]), word: 0x76B_3F68, pointer: true },
+    Needs { kind: LIGHTS_WATER, code: (0x587_52F7, &[0x48, 0x8D, 0x0D, 0x9A, 0x4B, 0x32, 0x02]), word: 0x7B9_9E98, pointer: true },
+    Needs { kind: LIGHTS_WATER, code: (0x587_530E, &[0x48, 0x8D, 0x0D, 0x8B, 0x4B, 0x32, 0x02]), word: 0x7B9_9EA0, pointer: true },
+];
+
+/// The kinds of `all` that have everything of [`NEEDS`] they need (`there`: whether the one with this number is).
+fn made_of(all: u32, there: impl Fn(usize) -> bool) -> u32 {
+    NEEDS.iter().enumerate().filter(|(n, _)| !there(*n)).fold(all, |made, (_, needs)| made & !needs.kind)
+}
+
+/// The kinds of [`MORE`] for which the title has made what they need, by now. None where its code is not the one expected.
+///
+/// # Safety
+/// `base`: where the title's program is mapped.
+unsafe fn made(base: usize) -> u32 {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    // SAFETY: code and data of the program mapped at `base`, by contract; the data are whole words of the title's.
+    unsafe {
+        if !*KNOWN.get_or_init(|| NEEDS.iter().all(|n| std::slice::from_raw_parts((base + n.code.0) as *const u8, n.code.1.len()) == n.code.1)) {
+            return 0;
+        }
+        made_of(all_more(), |n| {
+            let at = base + NEEDS[n].word;
+            if NEEDS[n].pointer { (at as *const usize).read_volatile() != 0 } else { (at as *const u8).read_volatile() == 1 }
+        })
+    }
+}
+
+/// The kinds of [`MORE`] that go in the frame prepared next. `stands`: those whose part is in place; `runs`: those of them not held off just now; `made`:
+/// those the title has made everything for; `world`: the world has been drawn once in this run.
+///
+/// Until then a part in place lets its kind go whether it is its turn or not, as the title does by itself: so the title makes what it needs ([`Needs`]).
+/// From then on the turns count, and a kind without what it needs never goes.
+fn more_goes(stands: u32, runs: u32, made: u32, world: bool) -> u32 {
+    if world { stands & runs & made } else { stands }
+}
+
+/// Says once in a run of each of these kinds that it stays beside the draws.
+fn tell_of_unmade(kinds: u32) {
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    let new = kinds & !TOLD.fetch_or(kinds, Ordering::Relaxed);
+    for (_, kind) in MORE.iter().filter(|(_, kind)| new & kind != 0) {
+        tracing::warn!("async compute: the title has not made what its passes of kind {kind:#x} need: they stay beside the draws, and the part that lets them go is NOT at work");
+    }
 }
 
 /// Of the passes `next` that may go to the queues, those of `back` stay beside the draws, but for those of `more`: what goes, and what is held back (it may
@@ -980,8 +1177,10 @@ fn shared_out(next: u32, back: u32, more: u32) -> (u32, u32) {
 }
 
 /// What the watch's line says of them: nothing where none is in place.
-fn more_said(frames: [u32; 5], in_place: [bool; 5]) -> String {
-    let each: Vec<_> = MORE.iter().zip(frames).zip(in_place).filter(|(_, there)| *there).map(|(((_, kind), frames), _)| format!("{kind:#x} in {frames} frames")).collect();
+fn more_said(frames: [u32; 5], in_place: [bool; 5], water: u32) -> String {
+    let water = |kind: u32| if kind == WATER { format!(" (with water to work out in {water})") } else { String::new() };
+    let each: Vec<_> =
+        MORE.iter().zip(frames).zip(in_place).filter(|(_, there)| *there).map(|(((_, kind), frames), _)| format!("{kind:#x} in {frames} frames{}", water(*kind))).collect();
     if each.is_empty() { String::new() } else { format!("; more kinds of passes went to the queues: {}", each.join(", ")) }
 }
 
@@ -1051,7 +1250,7 @@ fn watch() {
                 RECORDS[0].load(Ordering::Relaxed) / 1024,
                 RECORDS[2].load(Ordering::Relaxed),
                 most_subresources(),
-                more_said(std::array::from_fn(|i| MORE_FRAMES[i].load(Ordering::Relaxed)), std::array::from_fn(|i| MORE[i].0.is_in_place()))
+                more_said(std::array::from_fn(|i| MORE_FRAMES[i].load(Ordering::Relaxed)), std::array::from_fn(|i| MORE[i].0.is_in_place()), WATER_FRAMES.load(Ordering::Relaxed))
             );
             if broken.is_empty() && RECORDS[2].load(Ordering::Relaxed) == 0 {
                 tracing::info!("{line}");
@@ -1103,7 +1302,7 @@ mod tests {
     /// With few processors it is on by itself only where somebody says that few may have it, and then by the rest of the rule as ever.
     #[test]
     fn few_processors_have_it_by_itself_only_where_that_is_said() {
-        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, few: false, rays: true, generates: false, mods: false, few_too: false };
+        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, few: false, rays: true, generates: false, mods: false, few_too: false, ..Pc::default() };
         let few = Pc { few: true, ..ours };
         assert!(is_for(ours) && !is_for(few) && is_for(Pc { few_too: true, ..few }) && is_for(Pc { few_too: true, ..ours }));
         for other in [Pc { rtx_40: false, ..few }, Pc { rays: false, ..few }, Pc { generates: true, ..few }, Pc { mods: true, ..few }, Pc { card: Some((NVIDIA, 8_100)), ..few }] {
@@ -1112,6 +1311,58 @@ mod tests {
         assert_eq!(decide(None, false, true, Pc { few_too: true, ..few }, false, false), Why::Card(true));
         assert_eq!(decide(None, false, true, few, false, false), Why::Card(false));
         assert!(!Pc::default().few_too);
+    }
+
+    /// With generated pictures it is on by itself only where somebody says so, and then by the rest of the rule as ever.
+    #[test]
+    fn generated_pictures_have_it_by_itself_only_where_that_is_said() {
+        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, rays: true, ..Pc::default() };
+        let makes = Pc { generates: true, ..ours };
+        assert!(is_for(ours) && !is_for(makes) && is_for(Pc { generated_too: true, ..makes }) && is_for(Pc { generated_too: true, ..ours }));
+        for other in [Pc { rtx_40: false, ..makes }, Pc { few: true, ..makes }, Pc { rays: false, ..makes }, Pc { mods: true, ..makes }, Pc { card: Some((NVIDIA, 8_100)), ..makes }] {
+            assert!(!is_for(Pc { generated_too: true, ..other }), "{other:?}");
+        }
+        assert!(!Pc::default().generated_too);
+    }
+
+    /// Each word lets in the PCs it names and no others, and all the rest of the rule holds for them.
+    #[test]
+    fn more_pcs_have_it_by_itself_only_by_their_word() {
+        assert_eq!(Also::of(""), (Also::default(), vec![]));
+        assert_eq!(Also::of(" mods,RTX50 ,,rtx20"), (Also { mods: true, rtx_50: true, ..Also::default() }, vec!["rtx20"]));
+        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, rays: true, ..Pc::default() };
+        let all = Also { mods: true, rtx_30: true, rtx_50: true, rayless: true };
+        let others = [
+            (Pc { mods: true, ..ours }, Also { mods: true, ..Also::default() }),
+            (Pc { rtx_40: false, rtx_30: true, ..ours }, Also { rtx_30: true, ..Also::default() }),
+            (Pc { rtx_40: false, rtx_50: true, ..ours }, Also { rtx_50: true, ..Also::default() }),
+            (Pc { rays: false, ..ours }, Also { rayless: true, ..Also::default() }),
+        ];
+        for (i, (pc, _)) in others.iter().enumerate() {
+            assert!(!is_for(*pc));
+            for (j, (_, also)) in others.iter().enumerate() {
+                assert_eq!(is_for(Pc { also: *also, ..*pc }), i == j, "{pc:?} {also:?}");
+            }
+            for no in [Pc { few: true, ..*pc }, Pc { generates: true, ..*pc }, Pc { card: Some((NVIDIA, 8_100)), ..*pc }, Pc { card: Some((0x1002, 16_000)), ..*pc }] {
+                assert!(!is_for(Pc { also: all, ..no }), "{no:?}");
+            }
+        }
+        // (The second is an RTX 20, or a card with no name we know.)
+        assert!(is_for(Pc { also: all, ..ours }) && !is_for(Pc { rtx_40: false, also: all, ..ours }));
+    }
+
+    /// While mods may look nothing goes to the queues; that time begins with the world, ends by itself, and then all that was held back goes.
+    #[test]
+    fn nothing_goes_there_while_a_mod_may_still_look() {
+        let (left, held) = (AtomicU32::new(2), AtomicU32::new(0));
+        let mut now = 0xde4f;
+        for (world, goes) in [(false, 0), (false, 0), (true, 0), (true, 0), (true, 0xde4f), (false, 0xde4f)] {
+            now = allowed_next(now, &held, !still_looks(&left, world));
+            assert_eq!(now, goes);
+        }
+        // Another comes in play.
+        left.store(1, Ordering::Relaxed);
+        assert!(still_looks(&left, true) && !still_looks(&left, true));
     }
 
     /// A kind that stays beside the draws goes to the queues while its part works, alone, and stays again in the frame after; what is held back comes back
@@ -1139,8 +1390,61 @@ mod tests {
         assert!(more_may_not(true, true, false).is_none() && more_may_not(true, false, true).is_none());
         assert!(more_may_not(false, true, true).unwrap().contains("XIAOHU_NATIVE_SECOND_QUEUE"));
         assert!(more_may_not(true, false, false).unwrap().contains(MORE_ANY_CARD));
-        assert_eq!(more_said([7; 5], [false; 5]), "");
-        assert_eq!(more_said([1, 2, 3, 4, 5], [false, true, false, false, true]), "; more kinds of passes went to the queues: 0x8 in 2 frames, 0x400 in 5 frames");
+        assert_eq!(more_said([7; 5], [false; 5], 7), "");
+        assert_eq!(more_said([1, 2, 3, 4, 5], [false, true, false, false, true], 9), "; more kinds of passes went to the queues: 0x8 in 2 frames, 0x400 in 5 frames");
+        // Of the water it says besides in how many frames there was any.
+        assert_eq!(
+            more_said([0, 0, 300, 0, 0], [false, false, true, false, false], 280),
+            "; more kinds of passes went to the queues: 0x200 in 300 frames (with water to work out in 280)"
+        );
+    }
+
+    /// The water is the kind the title's own question at the start of a frame is for, it may go there, and it stays with the draws until its part says otherwise.
+    #[test]
+    fn the_water_is_the_kind_the_title_asks_for() {
+        // `mov ecx, 200h`, and on to the question of [`the_light_of_the_water_stays_where_it_is_to`].
+        const ASKS: usize = 0x6c_7060;
+        const CODE: [u8; 10] = [0xb9, 0x00, 0x02, 0x00, 0x00, 0xe9, 0x36, 0x6d, 0xb6, 0x04];
+        let word = |at: usize| u32::from_le_bytes(CODE[at..at + 4].try_into().unwrap());
+        assert_eq!((word(1), ASKS + CODE.len() + word(6) as usize), (WATER, 0x522_dda0));
+        assert!(MORE.iter().any(|(part, kind)| *kind == WATER && std::ptr::eq(*part, &QUEUE_MORE_200)));
+        let back = stays(None, true, true).map_or(0, |w| w.now(0, 0xde4f));
+        assert_eq!([shared_out(0xde4f, back, 0).0 & WATER, shared_out(0xde4f, back, WATER).0], [0, 0x5843 | WATER]);
+    }
+
+    /// Until the world is there a part in place lets its kind go, also when it is not its turn; from then on only in its turn, and only what the title has made.
+    #[test]
+    fn what_the_title_has_not_made_never_goes_in_the_world() {
+        let (both, all) = (0x8 | WATER, all_more());
+        for made in [0, WATER, all] {
+            assert_eq!([0, WATER, both].map(|runs| more_goes(both, runs, made, false)), [both; 3]);
+        }
+        assert_eq!([0, WATER, both].map(|runs| more_goes(both, runs, all, true)), [0, WATER, both]);
+        assert_eq!([0, 0x8, WATER].map(|made| more_goes(both, both, made, true)), [0, 0x8, WATER]);
+        // No part in place: nothing goes, whatever the title has made.
+        assert_eq!([false, true].map(|world| more_goes(0, 0, all, world)), [0; 2]);
+    }
+
+    /// One signal of the water's missing, and it stays; the windows need nothing that could be missing.
+    #[test]
+    fn a_kind_goes_only_with_all_it_needs() {
+        let all = all_more();
+        assert_eq!((made_of(all, |_| true), made_of(all, |_| false)), (all, 0x8000));
+        for (n, needs) in NEEDS.iter().enumerate() {
+            assert_eq!(made_of(all, |at| at != n), all & !needs.kind, "{n}");
+        }
+    }
+
+    /// The code that is compared names the word that is read.
+    #[test]
+    fn what_a_kind_needs_lies_where_the_code_says() {
+        for needs in &NEEDS {
+            let (rva, code) = needs.code;
+            let (names, way) = code.split_at(code.len() - 4);
+            let reached = (rva + code.len()).wrapping_add_signed(i32::from_le_bytes(way.try_into().unwrap()) as isize);
+            assert_eq!(reached, needs.word, "{rva:#x}");
+            assert_eq!(names, if needs.pointer { &[0x48, 0x8D, 0x0D][..] } else { &[0x88, 0x05][..] });
+        }
     }
 
     /// Its switch leaves the water's light with the draws and nothing else, and what somebody says in words goes first.
@@ -1182,7 +1486,7 @@ mod tests {
     /// On where somebody asks for it or it takes turns; by itself, once it may be, on the PCs it was measured on alone.
     #[test]
     fn it_is_on_where_it_is_asked_for_or_was_measured() {
-        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, few: false, rays: true, generates: false, mods: false, few_too: false };
+        let ours = Pc { card: Some((NVIDIA, 11_994)), rtx_40: true, few: false, rays: true, generates: false, mods: false, few_too: false, ..Pc::default() };
         assert_eq!([None, Some("auto"), Some("")].map(|said| decide(said, false, false, ours, false, false)), [Why::Unmeasured; 3]);
         for (turns, by_itself) in [(false, false), (true, false), (false, true), (true, true)] {
             let of = |said| decide(Some(said), turns, by_itself, Pc::default(), true, true).on();

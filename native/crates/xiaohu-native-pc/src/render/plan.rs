@@ -251,6 +251,12 @@ impl Plan {
         let (from, to) = range(&self.slot_ranges, slot);
         &self.slot_entries[from..to]
     }
+
+    /// Whether a pipeline with this plan can write no texture: it has no view in a table that shaders write through (a root's own view is a buffer's), and
+    /// takes no place in the view heap by a word, of which only the program knows what it does there.
+    pub fn writes_no_texture(&self) -> bool {
+        self.slot_entries.is_empty() && self.stages.iter().all(|s| s.uavs.is_empty())
+    }
 }
 
 /// For each slot of sorted `entries`, its range `(slot, first, end)`.
@@ -284,6 +290,45 @@ fn range(ranges: &[(u8, u32, u32)], slot: u8) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_says_whether_it_can_write_a_texture() {
+        let stage = |uavs: Vec<Run>, root_uavs: Vec<RootView>| StagePlan {
+            stage: Stage::Pixel,
+            words: None,
+            root_srvs: Vec::new(),
+            root_uavs,
+            root_cbvs: Vec::new(),
+            cbvs: Vec::new(),
+            raw_srvs: Vec::new(),
+            structures: Vec::new(),
+            pool: None,
+            srvs: vec![Run { param: 0, count: 1, views: Vec::new(), is_half: Vec::new() }],
+            uavs,
+            samplers: Vec::new(),
+            halves: Vec::new(),
+            half_ranges: Vec::new(),
+            halves_index: Default::default(),
+        };
+        let plan = |stages: Vec<StagePlan>, entries: &[(u8, u32)]| Plan {
+            slot_entries: entries.to_vec(),
+            slot_ranges: ranges(entries),
+            slot_index: SlotIndex::new(entries),
+            system: None,
+            heap_views: None,
+            stages,
+            dwords: 0,
+        };
+        let run = || Run { param: 1, count: 1, views: Vec::new(), is_half: Vec::new() };
+        // What only reads, and what writes a buffer through a view of the root's own, writes no texture.
+        assert!(plan(Vec::new(), &[]).writes_no_texture());
+        assert!(plan(vec![stage(Vec::new(), Vec::new())], &[]).writes_no_texture());
+        assert!(plan(vec![stage(Vec::new(), vec![RootView { slot: 0, param: 0 }])], &[]).writes_no_texture());
+        // A table of views that shaders write through may show one, in any stage; and so may a place in the view heap.
+        assert!(!plan(vec![stage(vec![run()], Vec::new())], &[]).writes_no_texture());
+        assert!(!plan(vec![stage(Vec::new(), Vec::new()), stage(vec![run()], Vec::new())], &[]).writes_no_texture());
+        assert!(!plan(vec![stage(Vec::new(), Vec::new())], &[(2, 1)]).writes_no_texture());
+    }
 
     #[test]
     fn a_slots_entries_are_found_by_its_range() {

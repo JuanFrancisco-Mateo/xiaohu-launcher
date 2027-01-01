@@ -163,6 +163,8 @@ pub(super) struct Bench {
     round: Option<usize>,
     /// "Tune my PC": it says what is measured, and none of the above is.
     tune: Option<tune::Tune>,
+    /// Since when its first round is over.
+    since: Option<Instant>,
 }
 
 impl Bench {
@@ -175,20 +177,25 @@ impl Bench {
         };
         let tuned: Vec<_> = modes.into_iter().chain(OTHERS).filter(|t| t.values[0].iter().all(|(key, _)| can(key))).collect();
         let mut fixed = vec![("frame_rate", "unlimited"), ("frame_generation", "off")];
-        match goal {
-            NATIVE => fixed.push(("upscaler_mode", "native")),
-            LOW_LATENCY => fixed.push(("reflex", "on")),
-            _ => {}
+        // (Reflex stays as the player has it, for Low latency too.)
+        if goal == NATIVE {
+            fixed.push(("upscaler_mode", "native"));
         }
         fixed.retain(|(key, _)| can(key));
         let others = tuned.iter().enumerate().flat_map(|(i, t)| (1..t.values.len()).map(move |v| (i, v)));
         let times = std::iter::once((0, 0)).chain(others).map(|which| (which, Vec::new())).collect();
-        Bench { goal, tuned, fixed, times, checks: Vec::new(), picks: None, file, round: None, tune: None }
+        Bench { goal, tuned, fixed, times, checks: Vec::new(), picks: None, file, round: None, tune: None, since: None }
     }
 
-    /// "Tune my PC": with the frames as fast as they come too, and none of them generated.
+    /// "Tune my PC": with the frames as fast as they come too, and none of them generated. Nor does "Stay under the screen's rate" hold them back: with it
+    /// a screen of 144 has 138 frames a second whatever is set, its own goal is never reached, and everything is lowered for nothing. (As every value of
+    /// a run it is tried out and not written: the player's game has it as it was.)
     fn of_tune(tune: tune::Tune, file: PathBuf, can: impl Fn(&str) -> bool) -> Bench {
-        Bench { tuned: Vec::new(), times: Vec::new(), tune: Some(tune), ..Bench::new(MOST_FPS, file, can) }
+        const UNDER_SCREEN: &str = "stay_under_screen";
+        let free = can(UNDER_SCREEN);
+        let mut bench = Bench { tuned: Vec::new(), times: Vec::new(), tune: Some(tune), ..Bench::new(MOST_FPS, file, can) };
+        bench.fixed.extend(free.then_some((UNDER_SCREEN, "off")));
+        bench
     }
 
     /// With the frames as fast as they come, and none of them generated.
@@ -253,10 +260,19 @@ impl Bench {
         steps
     }
 
+    /// A measure of so many milliseconds begins: "Tune my PC" has the card's clock run for it (`tune/knows.rs`).
+    pub(super) fn begins(&self, ms: u128) {
+        if self.tune.is_some() {
+            crate::render::card_round_begins(ms);
+        }
+    }
+
     /// The frames of one measure.
     pub(super) fn takes(&mut self, name: &str, times: Vec<f32>) {
         if let Some(tune) = &mut self.tune {
-            return tune.takes(name, &times, crate::render::card_memory_used());
+            tune.lasts(self.since.get_or_insert_with(Instant::now).elapsed());
+            tune.takes(name, &times, tune::knows::really_has(crate::render::card_memory_used(), crate::render::card_memory_gives_way()));
+            return tune.knows(name, tune::knows::Signs::now());
         }
         match name.parse::<usize>().ok().and_then(|i| self.times.get_mut(i)) {
             Some((_, all)) => all.extend(times),
@@ -415,7 +431,7 @@ pub(super) fn asked(data: &Path) -> Option<Result<Bench, String>> {
         let can = |key: &str| there.iter().any(|o| o.def.key == key && o.fixed.is_none());
         Ok(match (round, tune) {
             (Some(round), _) => Bench::of_mods(round, data.join(RESULTS), can),
-            (None, Some((fps, hand))) => Bench::of_tune(tune::Tune::new(fps, hand, tune::own), data.join(RESULTS), can),
+            (None, Some((fps, hand))) => Bench::of_tune(tune::Tune::of(fps, hand, tune::knows::own, tune::knows::Parts::asked()), data.join(RESULTS), can),
             (None, None) => Bench::new(goal, data.join(RESULTS), can),
         })
     })())
@@ -429,6 +445,20 @@ fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
         if entry.file_type()?.is_dir() { copy_folder(&entry.path(), &to)? } else { std::fs::copy(entry.path(), &to).map(|_| ())? }
     }
     Ok(())
+}
+
+/// Whether the player has a save the benchmark could play from: any file under `saves` of their data folder. None: nobody knows that folder yet.
+pub(crate) fn has_save() -> Option<bool> {
+    DATA.get().map(|own| any_file(&own.join("saves"), 0))
+}
+
+fn any_file(dir: &Path, depth: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => depth < 6 && any_file(&entry.path(), depth + 1),
+        Ok(kind) => kind.is_file(),
+        Err(_) => false,
+    })
 }
 
 /// Where the copy of `data` is, the folder all of the player's profiles share.
@@ -677,6 +707,11 @@ mod tests {
         let steps = bench.steps();
         // As every run: noon, fair weather, no limit and no generated frames; then one place, and it decides itself how it goes on.
         assert!(steps.contains(&Step::Set("frame_rate".into(), "unlimited".into())) && steps.contains(&Step::Set("frame_generation".into(), "off".into())));
+        // The screen's rate does not hold them back either, where nothing from outside says that it shall; and the other runs leave it alone.
+        let under = Step::Set("stay_under_screen".into(), "off".into());
+        assert!(steps.contains(&under) && crate::settings::named("stay_under_screen", "off").is_ok_and(|pick| pick.is_some()));
+        assert!(!Bench::of_tune(tune::Tune::new(60, false, fresh), PathBuf::new(), |key| key != "stay_under_screen").steps().contains(&under));
+        assert!(!Bench::of_mods(0, PathBuf::new(), |_| true).steps().contains(&under));
         assert_eq!(steps.iter().filter(|step| matches!(step, Step::Go(_))).count(), 1);
         assert_eq!(steps.last(), Some(&Step::Decide));
         assert!(bench.decide().is_err(), "nothing was measured");
@@ -686,6 +721,18 @@ mod tests {
                 assert!(ms * 2 < STUCK.as_millis());
             }
         }
+    }
+
+    #[test]
+    fn a_save_is_a_file_under_saves() {
+        let root = std::env::temp_dir().join(format!("xiaohu-native-bench-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("saves/a")).unwrap();
+        assert!(!any_file(&root.join("saves"), 0), "folders alone are no save");
+        assert!(!any_file(&root.join("none"), 0));
+        std::fs::write(root.join("saves/a/0"), "one").unwrap();
+        assert!(any_file(&root.join("saves"), 0));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

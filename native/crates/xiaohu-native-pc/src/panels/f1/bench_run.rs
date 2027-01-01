@@ -95,6 +95,7 @@ pub(super) fn tick(s: &mut State, fresh_keys: &[u8], fresh_actions: u32) -> bool
         super::bench_mods::take(s);
         super::tune::take(s);
     }
+    super::tune::at_start(s);
     super::tune::shows(s);
     false
 }
@@ -114,10 +115,13 @@ fn says(told: &bench::Told) -> String {
         let label = if key == "crowd_density" { tr("bench.step.density") } else { menu::setting_label(def) };
         Some(format!("{label}: {}", super::display_choice(def.target, value)))
     };
-    let what = match told.tries.first().and_then(named) {
-        Some(what) => what,
-        None if told.checks => tr("bench.trial.check").to_owned(),
-        None => tr("bench.trial.base").to_owned(),
+    let crowd = told.tries.iter().any(|(key, _)| *key == "crowd_density");
+    // ("Tune my PC" may try two things at once.)
+    let tries: Vec<String> = told.tries.iter().filter(|(key, _)| !(crowd && *key == "traffic_density")).filter_map(named).collect();
+    let what = match tries.join(", ") {
+        what if !what.is_empty() => what,
+        _ if told.checks => tr("bench.trial.check").to_owned(),
+        _ => tr("bench.trial.base").to_owned(),
     };
     fmt("bench.run.progress", &[&told.nth, &told.of, &what, &told.left_ms.div_ceil(60_000).max(1)])
 }
@@ -313,6 +317,8 @@ mod tests {
         let crowd = [("crowd_density", "65%"), ("traffic_density", "65%")];
         assert!(told(3, &[("draw_distance", "80%")], false, 61_000).contains("80%"));
         assert!(told(12, &crowd, false, 60_000).contains(tr("bench.step.density")));
+        let two = told(9, &[crowd[0], crowd[1], ("upscaler_mode", "balanced")], false, 60_000);
+        assert!(two.contains(tr("bench.step.density")) && two.matches("65%").count() == 1 && two.contains(", "), "{two}");
         let mods = |with| says(&bench::Told { nth: 2, of: 4, tries: Vec::new(), checks: false, mods: Some(with), left_ms: 0 });
         assert!(mods(true).contains(tr("mods.compare.with")) && mods(false).contains(tr("mods.compare.without")));
         assert_eq!(told(1, &[], false, 0), fmt("bench.run.progress", &[&1, &33, &tr("bench.trial.base"), &1]));

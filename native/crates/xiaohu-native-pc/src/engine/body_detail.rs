@@ -12,12 +12,23 @@
 //! screen's lines divided by [`CONSOLE_LINES`]: nobody changes while they are higher on the screen, in lines, than where the engine itself changes them on a
 //! console. How many may have each level stays the engine's own, and with 2160 lines or more nothing is changed.
 //!
+//! **In a crowd** (`XIAOHU_NATIVE_BODY_CROWD=1`; off, for nobody has run it). Only the numbers, and only where there are many people: behind the nearest ones,
+//! whose number with the best level stays the engine's own, no more than [`CROWD`] people have the second, third and fourth level, for joints and for looks. Who
+//! is over that gets the next one, the farthest first, as the engine does with its own numbers; where it has fewer, or few people are about, nothing changes.
+//! (Lists of frames in the city: of 283 to 306 draws of people 45 to 54 % touched no pixel, and all together had 12 to 24 triangles for each pixel
+//! of theirs.) Three numbers of one's own: `XIAOHU_NATIVE_BODY_CROWD=24,32,48`.
+//!
+//! **In a crowd** (`XIAOHU_NATIVE_CROWD_BODIES=1`; off, for nobody has run it). Where many people stand together a frame has twice the dispatches of a street
+//! and more (1,900 to 2,800 there; 5,700 to 7,000 in our logs and players'), and what people cost grows with them: skinning, their draws, their structures for
+//! rays. So while a frame has [`MANY`] or more ([`frame`]), distances and numbers go down to the share above, by a quarter of the way in half a second, and come
+//! back by one in two seconds once there are a quarter fewer. A street with few people stays as the engine has it. Seen: people a few steps away in a crowd.
+//!
 //! **To find out which of it is worth something**, each third is a part of its own too, with the share above: `XIAOHU_NATIVE_BODY_JOINTS` (the distances for
 //! joints), `XIAOHU_NATIVE_BODY_LOOKS` (those for looks) and `XIAOHU_NATIVE_BODY_COUNTS` (how many people).
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::parts::{BODY_BY_SCREEN, BODY_COUNTS, BODY_DETAIL, BODY_JOINTS, BODY_LOOKS, Part};
+use super::parts::{BODY_BY_SCREEN, BODY_COUNTS, BODY_CROWD, BODY_DETAIL, BODY_JOINTS, BODY_LOOKS, CROWD_BODIES, Part};
 
 /// The function: `push rsi; sub rsp, 20h; mov edx, [MODE]; ...`. The first two instructions are what the detour moves.
 const LOAD: (usize, &str) = (0x2BC_2DC0, "564883EC20 8B1505EF6806 8A0DFBEE6806 E8EA5CCE02");
@@ -60,11 +71,21 @@ const NEAREST_M: f32 = 6.0;
 /// The lines of the screen a console's picture is made for, and the least share a small screen comes to.
 const CONSOLE_LINES: f32 = 2160.0;
 const LEAST_BY_SCREEN: f32 = 0.4;
+/// In a crowd: at most so many people with the second, third and fourth level.
+const CROWD: [i32; 3] = [24, 32, 48];
 /// The engine's people: a pointer to a pool that is made once; in it (`u32`) how many places there are, and how many are taken.
 const PEOPLE: usize = 0xABB_6918;
 /// So often the screen's lines are asked for, and with turns the log is told how many people there are (frames).
 const ASK_EVERY: u32 = 64;
 const TELL_EVERY: u32 = 1800;
+
+/// Dispatches of a frame with a crowd. (`XIAOHU_NATIVE_CROWD_BODIES_FROM=<1000 to 50000>` for another number: to measure it in a street.)
+const MANY: u64 = 3500;
+/// The share is reached in so many steps: each has the engine load its numbers once, and only some of the people change with it.
+const STEPS: u32 = 4;
+/// So many frames more with a crowd than without take the next step, and so many calm ones take one back.
+const FULL: u32 = 30;
+const CALM: u32 = 120;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static LOAD_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -72,36 +93,115 @@ static AGAIN_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SHARE: AtomicU32 = AtomicU32::new(0);
 /// What the screen's lines come to (a float; nought: all of the engine's own).
 static BY_SCREEN: AtomicU32 = AtomicU32::new(0);
+/// The three numbers for a crowd; written once, before the detour stands.
+static MOST: OnceLock<[i32; 3]> = OnceLock::new();
+/// How many of [`STEPS`] the crowd has come to.
+static LEVEL: AtomicU32 = AtomicU32::new(0);
 /// What was asked for when the engine loaded them last (none: it has not yet).
 static LAST: Mutex<Option<Less>> = Mutex::new(None);
 static TOLD: AtomicU32 = AtomicU32::new(0);
 static FRAMES: AtomicU32 = AtomicU32::new(0);
 
-/// What is made smaller, each by its share (none: it stays the engine's own).
+/// What is made smaller, each by its share, and the most people a crowd may have with the levels behind the best (none: it stays the engine's own).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Less {
     joints: Option<f32>,
     looks: Option<f32>,
     counts: Option<f32>,
+    crowd: Option<[i32; 3]>,
 }
 
 impl Less {
-    /// `all`: the three with the share; `thirds`: each of them alone; `screen`: what the screen's lines come to, for the distances. The smaller one counts.
-    fn of(all: bool, thirds: [bool; 3], share: f32, screen: Option<f32>) -> Less {
-        let one = |third: bool, screen: Option<f32>| (all || third).then_some(share).into_iter().chain(screen).reduce(f32::min);
-        Less { joints: one(thirds[0], screen), looks: one(thirds[1], screen), counts: one(thirds[2], None) }
+    /// `all`: the three with the share; `thirds`: each of them alone; `screen`: what the screen's lines come to, for the distances; `crowd`: what a crowd
+    /// takes all three to. The smaller one counts.
+    fn of(all: bool, thirds: [bool; 3], share: f32, screen: Option<f32>, crowd: Option<f32>) -> Less {
+        let one = |third: bool, screen: Option<f32>| (all || third).then_some(share).into_iter().chain(screen).chain(crowd).reduce(f32::min);
+        Less { joints: one(thirds[0], screen), looks: one(thirds[1], screen), counts: one(thirds[2], None), crowd: None }
     }
 
     /// What is asked for just now.
     fn now() -> Less {
         let on = |part: &Part| part.is_in_place() && part.works();
         let screen = Some(f32::from_bits(BY_SCREEN.load(Relaxed))).filter(|&s| s > 0.0 && on(&BODY_BY_SCREEN));
-        Less::of(on(&BODY_DETAIL), [on(&BODY_JOINTS), on(&BODY_LOOKS), on(&BODY_COUNTS)], f32::from_bits(SHARE.load(Relaxed)), screen)
+        let share = f32::from_bits(SHARE.load(Relaxed));
+        let crowd = in_a_crowd(LEVEL.load(Relaxed), share).filter(|_| on(&CROWD_BODIES));
+        let less = Less::of(on(&BODY_DETAIL), [on(&BODY_JOINTS), on(&BODY_LOOKS), on(&BODY_COUNTS)], share, screen, crowd);
+        Less { crowd: MOST.get().copied().filter(|_| on(&BODY_CROWD)), ..less }
     }
 
     fn says(&self) -> String {
         let of = |share: Option<f32>| share.map_or("as they are".to_owned(), |s| format!("{:.0} %", s * 100.0));
-        format!("distances for joints {}, for looks {}, numbers {}", of(self.joints), of(self.looks), of(self.counts))
+        let crowd = self.crowd.map_or(String::new(), |most| format!(", at most {most:?} people with the levels behind the best"));
+        format!("distances for joints {}, for looks {}, numbers {}{crowd}", of(self.joints), of(self.looks), of(self.counts))
+    }
+}
+
+/// The share `level` of [`STEPS`] steps on the way to `share` (none: nothing is taken off).
+fn in_a_crowd(level: u32, share: f32) -> Option<f32> {
+    (level > 0).then(|| 1.0 - (1.0 - share) * level.min(STEPS) as f32 / STEPS as f32)
+}
+
+/// Whether there is a crowd, by the frames' dispatches.
+struct Crowd {
+    level: u32,
+    full: u32,
+    calm: u32,
+}
+
+impl Crowd {
+    const fn new() -> Crowd {
+        Crowd { level: 0, full: 0, calm: 0 }
+    }
+
+    /// A frame of `dispatches` is over, and `many` are a crowd's. (What simpler people save themselves must not end it: hence the quarter.)
+    fn frame(&mut self, dispatches: u64, many: u64) {
+        if dispatches >= many {
+            (self.full, self.calm) = (self.full + 1, 0);
+            if self.full >= FULL {
+                (self.level, self.full) = ((self.level + 1).min(STEPS), 0);
+            }
+        } else {
+            self.full = self.full.saturating_sub(1);
+            if dispatches < many - many / 4 {
+                self.calm += 1;
+                if self.calm >= CALM {
+                    (self.level, self.calm) = (self.level.saturating_sub(1), 0);
+                }
+            }
+        }
+    }
+}
+
+fn many(said: Option<&str>) -> u64 {
+    said.and_then(|s| s.trim().parse().ok()).filter(|n| (1000..=50_000).contains(n)).unwrap_or(MANY)
+}
+
+/// A frame is over; `all`: the dispatches since the start. (One thread says so. Held off for its turn it goes on counting.)
+pub(crate) fn frame(all: u64) {
+    static SEEN: Mutex<(Crowd, u64, u32)> = Mutex::new((Crowd::new(), 0, 0));
+    static FROM: OnceLock<u64> = OnceLock::new();
+    if !CROWD_BODIES.is_in_place() {
+        return;
+    }
+    let from = *FROM.get_or_init(|| many(std::env::var("XIAOHU_NATIVE_CROWD_BODIES_FROM").ok().as_deref()));
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (crowd, before, times) = &mut *seen;
+    let of_it = all.saturating_sub(std::mem::replace(before, all));
+    let was = crowd.level;
+    // (The first one has all since the start.)
+    if of_it == all || crate::script_watch::cutscene_plays() {
+        *crowd = Crowd::new();
+    } else {
+        crowd.frame(of_it, from);
+    }
+    LEVEL.store(crowd.level, Relaxed);
+    if crowd.level == STEPS && was < STEPS {
+        *times += 1;
+        if times.is_power_of_two() {
+            // SAFETY: the program is mapped there since the part was put in place.
+            let there = unsafe { people(BASE.load(Acquire)) }.map_or("?".to_owned(), |n| n.to_string());
+            tracing::info!("body detail: {of_it} dispatches a frame are a crowd (from {from} on), with {there} people in the world; {times} times so far");
+        }
     }
 }
 
@@ -134,6 +234,21 @@ fn fewer(count: i32, share: f32) -> i32 {
     if count <= 1 { count } else { ((count as f32 * share).ceil() as i32).clamp(1, count) }
 }
 
+/// The three numbers for a crowd: the player's own, if they are three from 1 on, else [`CROWD`].
+fn most(asked: Option<&str>) -> [i32; 3] {
+    let own: Option<Vec<i32>> = asked.and_then(|text| text.split(',').map(|n| n.trim().parse::<i32>().ok().filter(|n| (1..=10_000).contains(n))).collect());
+    own.and_then(|own| own.try_into().ok()).unwrap_or(CROWD)
+}
+
+/// The engine's count for `level` (0 to 3) in a crowd. The best level's stays (the engine makes room for that many, and the nearest keep what they have); below
+/// nought are all; and a level the engine gives to nobody stays nobody's.
+fn in_crowd(count: i32, level: usize, most: [i32; 3]) -> i32 {
+    match level.checked_sub(1).and_then(|i| most.get(i)) {
+        Some(&most) if count < 0 || count > most => most,
+        _ => count,
+    }
+}
+
 /// What the engine's function has just written is made smaller, each where it has a share. Answers what the engine's own is.
 ///
 /// # Safety
@@ -149,10 +264,14 @@ unsafe fn lower(base: usize, less: Less) -> String {
             }
             unit * step
         });
-        let many = [counts, counts + 4, counts + 8, counts + 12, all].map(|at| {
+        let many: [i32; 5] = std::array::from_fn(|level| {
+            let at = if level < 4 { counts + 4 * level } else { all };
             let own = place(at).load(Relaxed) as i32;
-            if let Some(share) = less.counts {
-                place(at).store(fewer(own, share) as u32, Relaxed);
+            let shared = less.counts.map_or(own, |share| fewer(own, share));
+            // (The last one, for all together, is no level: a crowd leaves it alone.)
+            let new = less.crowd.map_or(shared, |most| in_crowd(shared, level, most));
+            if new != own {
+                place(at).store(new as u32, Relaxed);
             }
             own
         });
@@ -204,7 +323,7 @@ extern "system" fn again() -> u8 {
     if frame.is_multiple_of(ASK_EVERY) && BODY_BY_SCREEN.is_in_place() {
         ask_screen();
     }
-    if frame % TELL_EVERY == TELL_EVERY - 1 && ALL.iter().any(|(part, _)| part.turns()) {
+    if frame % TELL_EVERY == TELL_EVERY - 1 && (CROWD_BODIES.is_in_place() || ALL.iter().any(|(part, _)| part.turns())) {
         // SAFETY: the program is mapped there, and this is a thread of its own.
         if let Some(people) = unsafe { people(BASE.load(Acquire)) } {
             tracing::info!("body detail: {people} people in the world");
@@ -215,12 +334,14 @@ extern "system" fn again() -> u8 {
 }
 
 /// Those that ask for less, and what each says when it is in place.
-static ALL: [(&Part, &str); 5] = [
+static ALL: [(&Part, &str); 7] = [
     (&BODY_DETAIL, "people a few steps away have fewer joints and a simpler look, and fewer have the best ones"),
     (&BODY_BY_SCREEN, "people change to fewer joints and a simpler look where they are as many lines high as on a console"),
     (&BODY_JOINTS, "people have fewer joints from a shorter distance on"),
     (&BODY_LOOKS, "people have a simpler look from a shorter distance on"),
     (&BODY_COUNTS, "fewer people at once have the best joints and looks"),
+    (&BODY_CROWD, "in a crowd only so many people behind the nearest have more than the simplest joints and look"),
+    (&CROWD_BODIES, "in a crowd people a few steps away have fewer joints and a simpler look, and fewer have the best ones"),
 ];
 
 /// # Safety
@@ -239,7 +360,9 @@ pub(super) unsafe fn install(base: usize) {
     let share = share(std::env::var("XIAOHU_NATIVE_BODY_DETAIL_SHARE").ok().as_deref());
     BASE.store(base, Release);
     SHARE.store(share.to_bits(), Release);
-    let screen = wanted.iter().any(|(part, _)| std::ptr::eq(*part, &BODY_BY_SCREEN));
+    MOST.get_or_init(|| most(std::env::var("XIAOHU_NATIVE_BODY_CROWD").ok().as_deref()));
+    let has = |one: &Part| wanted.iter().any(|(part, _)| std::ptr::eq(*part, one));
+    let (screen, crowd) = (has(&BODY_BY_SCREEN), has(&CROWD_BODIES));
     if screen {
         ask_screen();
     }
@@ -251,11 +374,11 @@ pub(super) unsafe fn install(base: usize) {
     }
     wanted.iter().for_each(|(part, what)| part.is_there(what));
     tracing::info!("body detail: asked for: {}", Less::now().says());
-    if screen || wanted.iter().any(|(part, _)| part.turns()) {
+    if screen || crowd || wanted.iter().any(|(part, _)| part.turns()) {
         // SAFETY: a whole instruction, just compared, that no branch goes to, with its displacement at 2; `again` has the function's signature.
         let placed = unsafe { xiaohu_native_loader::detour(base + AGAIN.0, &again_code[..AGAIN_ENTRY], &[2], again as *const () as usize, &AGAIN_ORIGINAL) };
         if let Err(e) = placed {
-            tracing::warn!("body detail: it cannot take turns, what \"parts:\" says of it is nothing, and another size of the picture counts from the next cutscene on: {e}");
+            tracing::warn!("body detail: it cannot take turns, what \"parts:\" says of it is nothing, and another size of the picture, or a crowd, counts from the next cutscene on: {e}");
         }
     }
 }
@@ -306,6 +429,44 @@ mod tests {
     }
 
     #[test]
+    fn a_crowd_has_its_most_and_few_people_stay_as_they_are() {
+        let all = |counts: [i32; 4]| std::array::from_fn::<i32, 4, _>(|level| in_crowd(counts[level], level, CROWD));
+        // More than ours, or all: ours. Fewer, or none: the engine's. The best level: always the engine's.
+        assert_eq!(all([40, 60, -1, 49]), [40, 24, 32, 48]);
+        assert_eq!(all([-1, 20, 0, 48]), [-1, 20, 0, 48]);
+        // In the engine's places: the distances stay, and so does the number of all together.
+        let places = [const { AtomicU32::new(0) }; 80];
+        let base = (places.as_ptr() as usize).wrapping_sub(METRES);
+        let at = |rva: usize| &places[(rva - METRES) / 4];
+        let set = || {
+            for (i, n) in [12i32, 60, -1, -1].into_iter().enumerate() {
+                at(JOINT_COUNTS + 4 * i).store(n as u32, Relaxed);
+                at(LOOK_COUNTS + 4 * i).store(n as u32, Relaxed);
+                at(JOINT_STEPS + 4 * i).store(1.5f32.to_bits(), Relaxed);
+            }
+            for all in [JOINTS_ALL, LOOKS_ALL] {
+                at(all).store(-1i32 as u32, Relaxed);
+            }
+        };
+        let of = |counts: usize| [0, 1, 2, 3].map(|i| at(counts + 4 * i).load(Relaxed) as i32);
+        set();
+        // SAFETY: all places lie in the array.
+        unsafe { lower(base, Less { crowd: Some(CROWD), ..Less::default() }) };
+        assert_eq!((of(JOINT_COUNTS), of(LOOK_COUNTS)), ([12, 24, 32, 48], [12, 24, 32, 48]));
+        assert_eq!([JOINTS_ALL, LOOKS_ALL].map(|all| at(all).load(Relaxed) as i32), [-1; 2]);
+        assert_eq!(f32::from_bits(at(JOINT_STEPS).load(Relaxed)), 1.5);
+        // Beside the share the smaller one counts.
+        set();
+        // SAFETY: as above.
+        unsafe { lower(base, Less { counts: Some(0.5), crowd: Some([40, 32, 48]), ..Less::default() }) };
+        assert_eq!(of(LOOK_COUNTS), [6, 30, 32, 48]);
+        assert_eq!([None, Some("1"), Some("on"), Some("8,9"), Some("8,0,9"), Some("8,x,9")].map(most), [CROWD; 6]);
+        assert_eq!(most(Some(" 16, 24,40 ")), [16, 24, 40]);
+        let says = Less { crowd: Some(CROWD), ..Less::default() }.says();
+        assert!(says.ends_with("numbers as they are, at most [24, 32, 48] people with the levels behind the best"), "{says}");
+    }
+
+    #[test]
     fn on_a_small_screen_people_change_at_the_height_they_change_at_on_a_console() {
         let near = |a: Option<f32>, b: f32| assert!(a.is_some_and(|a| (a - b).abs() < 1e-4), "{a:?} is not {b}");
         near(by_screen(Some(1440)), 0.6667);
@@ -320,15 +481,41 @@ mod tests {
     #[test]
     fn each_part_takes_its_own_and_the_smaller_share_counts() {
         let (none, own) = ([false; 3], Less::default());
-        assert_eq!(Less::of(false, none, 0.6, None), own);
-        assert_eq!(Less::of(true, none, 0.6, None), Less { joints: Some(0.6), looks: Some(0.6), counts: Some(0.6) });
+        assert_eq!(Less::of(false, none, 0.6, None, None), own);
+        assert_eq!(Less::of(true, none, 0.6, None, None), Less { joints: Some(0.6), looks: Some(0.6), counts: Some(0.6), crowd: None });
         // The screen leaves the numbers alone.
-        assert_eq!(Less::of(false, none, 0.6, Some(0.5)), Less { joints: Some(0.5), looks: Some(0.5), counts: None });
-        assert_eq!(Less::of(true, none, 0.6, Some(0.75)), Less { joints: Some(0.6), looks: Some(0.6), counts: Some(0.6) });
-        assert_eq!(Less::of(false, [true, false, false], 0.6, None), Less { joints: Some(0.6), ..own });
-        assert_eq!(Less::of(false, [false, true, false], 0.6, None), Less { looks: Some(0.6), ..own });
-        assert_eq!(Less::of(false, [false, false, true], 0.6, Some(0.5)), Less { joints: Some(0.5), looks: Some(0.5), counts: Some(0.6) });
+        assert_eq!(Less::of(false, none, 0.6, Some(0.5), None), Less { joints: Some(0.5), looks: Some(0.5), counts: None, crowd: None });
+        assert_eq!(Less::of(true, none, 0.6, Some(0.75), None), Less { joints: Some(0.6), looks: Some(0.6), counts: Some(0.6), crowd: None });
+        assert_eq!(Less::of(false, [true, false, false], 0.6, None, None), Less { joints: Some(0.6), ..own });
+        assert_eq!(Less::of(false, [false, true, false], 0.6, None, None), Less { looks: Some(0.6), ..own });
+        assert_eq!(Less::of(false, [false, false, true], 0.6, Some(0.5), None), Less { joints: Some(0.5), looks: Some(0.5), counts: Some(0.6), crowd: None });
+        // A crowd takes all three down, and nothing that is lower up.
+        assert_eq!(Less::of(false, none, 0.6, None, Some(0.9)), Less { joints: Some(0.9), looks: Some(0.9), counts: Some(0.9), crowd: None });
+        assert_eq!(Less::of(false, none, 0.6, Some(0.5), Some(0.9)), Less { joints: Some(0.5), looks: Some(0.5), counts: Some(0.9), crowd: None });
         assert_eq!(Less { looks: Some(0.5), ..own }.says(), "distances for joints as they are, for looks 50 %, numbers as they are");
+    }
+
+    #[test]
+    fn a_crowd_takes_the_detail_down_by_steps_and_gives_it_back() {
+        let mut c = Crowd::new();
+        let run = |c: &mut Crowd, dispatches, frames| (0..frames).for_each(|_| c.frame(dispatches, MANY));
+        let share = |c: &Crowd| in_a_crowd(c.level, 0.6).unwrap_or(1.0);
+        run(&mut c, 2800, 5000);
+        assert_eq!(in_a_crowd(c.level, 0.6), None, "a street is no crowd");
+        run(&mut c, 7000, FULL - 1);
+        assert_eq!(c.level, 0, "a few heavy frames are none either");
+        run(&mut c, 2800, FULL);
+        run(&mut c, 7000, FULL);
+        assert!(c.level == 1 && (share(&c) - 0.9).abs() < 1e-6, "{}", share(&c));
+        run(&mut c, 7000, 10 * FULL);
+        assert!(c.level == STEPS && (share(&c) - 0.6).abs() < 1e-6, "{}", share(&c));
+        run(&mut c, 2700, 10 * CALM);
+        assert_eq!(c.level, STEPS, "what it saves itself does not end it");
+        run(&mut c, 2000, STEPS * CALM - 1);
+        assert_eq!(c.level, 1);
+        run(&mut c, 2000, 1);
+        assert_eq!(c.level, 0);
+        assert_eq!([None, Some("2500"), Some(" 9000 "), Some("12"), Some("many")].map(many), [MANY, 2500, 9000, MANY, MANY]);
     }
 
     #[test]

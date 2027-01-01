@@ -16,7 +16,7 @@ Say (-not $errs.Count -and -not ([IO.File]::ReadAllBytes($file) | Where-Object {
 Say ($script:GetReadyOffered -is [bool] -and $null -eq $script:Ready -and $null -eq $script:ReadyTimer) "loading it begins nothing (offered: $script:GetReadyOffered)"
 
 # The words.
-$wrong = @(foreach ($t in 'en', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW') {
+$wrong = @(foreach ($t in 'en', 'cs', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW') {
         $m = ([IO.File]::ReadAllText((Join-Path $repo "locales\$t.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
         foreach ($k in $script:GetReadyEnglish.Keys) {
             $x = "$($m."launcher.ready.$k")"

@@ -28,16 +28,23 @@ pub fn begin() -> usize {
         // (It was started to do something for the game, and that is done.)
         Ok(Ok(None)) => system::gone(0),
         Ok(Err(why)) => why,
-        // (What it was stands in the panic's own message.)
-        Err(_) => "something of ours failed while starting".into(),
+        // (Where it was stands in the log above: `logging::init` has every panic written down.)
+        Err(panic) => failed(xiaohu_native_core::logging::said_by(&*panic)),
     };
     tracing::error!("the game cannot start: {why}");
     crate::safe_start::never_began();
+    settings::tries::not_to_blame();
     // (Without what was to be compiled before play it starts all the same, and is waiting.)
     if render::only_compiles().is_none() {
         tell(&why);
     }
     system::gone(1)
+}
+
+/// A panic of ours ended the start: why, as far as it said so.
+fn failed(said: Option<String>) -> String {
+    let what = "something of ours failed while starting";
+    said.map_or_else(|| what.to_owned(), |said| format!("{what}: {said}"))
 }
 
 /// Says it in a window if nobody can read the log.
@@ -217,6 +224,8 @@ fn set_up() -> Result<Option<usize>, String> {
     unsafe { xiaohu_native_input::look_for_others(base) };
     // (Only with `XIAOHU_NATIVE_SAFE_START`. Before anybody reads what the player chose.)
     crate::safe_start::begins(&at.data, || panels::speaks(&at.data.join("settings.ini")));
+    // (Only with `XIAOHU_NATIVE_TRY_CHOICES`: a choice the last run ended badly in goes back, before anybody reads it.)
+    settings::tries::begins(&at.data.join("settings.ini"));
     panels::before_settings(&at.data.join("settings.ini"));
     settings::load(at.data.join("settings.ini"));
     crate::safe_start::settings_are_read();
@@ -238,7 +247,8 @@ fn set_up() -> Result<Option<usize>, String> {
         render::card()?;
         scale::install(base)?;
         let hooks = xiaohu_native_game::hooks::hooks(title::BUILD).ok_or("the engine: there is no table for this build")?;
-        render::upscaler::install(base, hooks, settings::upscaler_kept())?;
+        render::upscaler::install(base, hooks, settings::upscaler_kept() || settings::tries::libraries_stay_out())?;
+        settings::tries::libraries_are_in();
         render::reflex::install(base, hooks);
         xiaohu_native_sound::install(base, xiaohu_native_sound::Host::from_env())?;
         engine::install(base)?;
@@ -371,6 +381,13 @@ fn crashes(at: &Folders, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_that_failed_says_why() {
+        let caught = |work: fn()| failed(xiaohu_native_core::logging::said_by(&*std::panic::catch_unwind(work).unwrap_err()));
+        assert_eq!(caught(|| panic!("no {}", "disk")), "something of ours failed while starting: no disk");
+        assert_eq!(caught(|| std::panic::panic_any(1)), "something of ours failed while starting");
+    }
 
     #[test]
     fn the_room_of_unpacked_textures_comes_back_and_nothing_else_goes() {

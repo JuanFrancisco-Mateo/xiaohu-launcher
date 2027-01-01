@@ -49,6 +49,8 @@ struct Asked {
     sky: SkyPlan,
     /// The title draws its small map in the game that is loaded, and is waited for until it does.
     map: bool,
+    /// The camera is put behind the player again behind every bend ([`title::Ahead`]).
+    ahead: bool,
     /// Stars, once the way is over (nought: none), and so long the player stands there in peace before.
     wanted: u32,
     peace: Duration,
@@ -58,7 +60,8 @@ struct Asked {
 /// `x/y/z+x/y/z+...`), `way` (`slide`), `seat` (`foot`), `speed` (m/s), `after`, `stand` and `for` (seconds), `time` (`HH:MM`), `clock` (`stop`, `run`),
 /// `weather`, `map` (`no`: the loaded game has no small map, so nobody waits for it), `wanted` (1 to 5: the police come behind the way's end, for a
 /// gunfight), `peace` (seconds at the way's end before they come, 45: what is measured there is what the fight is held against). Classic's grammar
-/// without its cars, weapons and slow motion.
+/// without its cars, weapons and slow motion; and two things of this engine's own: `look` (`ahead`: the camera is put behind the player again behind every bend,
+/// [`title::Ahead`]; `first`, as ever: it keeps the heading of the first stretch), and a `speed` from 1 m/s on, a walk (Classic: from 5).
 fn parse(text: &str) -> Result<Asked, String> {
     let (name, more) = text.trim().split_once(',').map_or((text.trim(), None), |(name, more)| (name.trim(), Some(more)));
     let line = scenes::line(name).ok_or_else(|| format!("no scene '{name}', there are {}", scenes::NAMES.join(", ")))?;
@@ -70,7 +73,7 @@ fn parse(text: &str) -> Result<Asked, String> {
         "stay" => Where::Stay,
         points => way(points)?,
     };
-    let (mut sky, mut map, mut wanted, mut peace) = (SkyPlan::default(), true, 0, None);
+    let (mut sky, mut map, mut ahead, mut wanted, mut peace) = (SkyPlan::default(), true, false, 0, None);
     let mut plan = Plan {
         to,
         start: None,
@@ -124,9 +127,16 @@ fn parse(text: &str) -> Result<Asked, String> {
                     _ => return Err(wrong()),
                 }
             }
+            "look" => {
+                ahead = match value {
+                    "ahead" => true,
+                    "first" => false,
+                    _ => return Err(wrong()),
+                }
+            }
             "wanted" => wanted = number(1.0, 5.0)? as u32,
             "peace" => peace = Some(Duration::from_secs_f32(number(1.0, 600.0)?)),
-            "speed" => plan.speed = number(5.0, 80.0)?,
+            "speed" => plan.speed = number(1.0, 80.0)?,
             "after" => plan.after = Duration::from_secs_f32(number(1.0, 600.0)?),
             "stand" => plan.stand = Duration::from_secs_f32(number(0.0, 600.0)?),
             "for" => plan.lasts = Duration::from_secs_f32(number(5.0, 3600.0)?),
@@ -143,7 +153,7 @@ fn parse(text: &str) -> Result<Asked, String> {
     if plan.to != Where::Stay && (plan.driver || plan.seat != Seat::Foot) {
         return Err("Native goes on foot only: add seat=foot, for both engines".into());
     }
-    Ok(Asked { scene: name.to_owned(), plan, sky, map, wanted, peace: peace.unwrap_or(Police::PEACE) })
+    Ok(Asked { scene: name.to_owned(), plan, sky, map, ahead, wanted, peace: peace.unwrap_or(Police::PEACE) })
 }
 
 /// Points `x/y/z+x/y/z+...`, two at least.
@@ -363,7 +373,7 @@ pub(crate) unsafe fn install(base: usize) {
     let var = |name: &str| std::env::var(name).ok();
     meter::begins();
     shots::begins();
-    let Asked { scene, plan, sky, map, wanted, peace } = match asked(var) {
+    let Asked { scene, plan, sky, map, ahead, wanted, peace } = match asked(var) {
         None => return,
         Some(Err(why)) => return tracing::warn!("test drive: REFUSED ({SCENE}): {why}"),
         Some(Ok(asked)) => asked,
@@ -386,9 +396,12 @@ pub(crate) unsafe fn install(base: usize) {
         }
     }
     tracing::warn!("test drive: {scene}: {plan:?}, {sky:?}; no game save is written in this run");
+    if ahead {
+        tracing::warn!("test drive: the camera is put behind the player again behind every bend (look=ahead)");
+    }
     NO_SAVES.store(true, Relaxed);
     let _ = RUNNING.set(Mutex::new(Running {
-        title: Title { base, map },
+        title: Title { base, map, ahead: ahead.then(|| title::Ahead::new(plan.speed)) },
         course: Course::new(plan),
         scene: Scene { name: scene, sky: Sky::new(sky), said: false, idled: 0, police: Police { wanted, peace, next: None, asked: false } },
         began: Instant::now(),
@@ -420,6 +433,14 @@ mod tests {
         for scene in scenes::NAMES {
             assert!(parse(&format!("{scene},seat=foot")).is_ok(), "{scene}");
         }
+    }
+
+    #[test]
+    fn the_camera_looks_ahead_only_where_the_line_says_so_and_a_walk_is_a_speed() {
+        assert!(!parse("city-day,seat=foot").unwrap().ahead && !parse("city-day,seat=foot,look=ahead,look=first").unwrap().ahead);
+        assert!(parse("city-day,seat=foot,look=ahead").unwrap().ahead && parse("city-day,seat=foot,look=back").is_err());
+        assert_eq!([parse("city-day,seat=foot,speed=2").unwrap().plan.speed, parse("city-day,seat=foot,look=ahead,speed=1").unwrap().plan.speed], [2.0, 1.0]);
+        assert!(parse("city-day,seat=foot,speed=0.5").is_err() && parse("city-day,seat=foot,speed=81").is_err());
     }
 
     #[test]

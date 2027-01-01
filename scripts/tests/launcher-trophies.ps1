@@ -19,7 +19,7 @@ $gui = [Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'l
 Test-That ($errors.Count -eq 0) "launcher-gui.ps1 parses ($($errors.Count) errors)"
 $take = 'Write-AtomicUtf8File', 'ConvertTo-SettingEntry', 'Read-SettingsFile', 'Write-SettingsFile', 'Set-SettingEntry', 'Remove-SettingEntry', 'Get-EntriesKeyMap', 'Resolve-LocaleTag', 'Read-LocaleCatalog', 'Expand-VersionTokens', 'Resolve-LocaleText', 'ConvertTo-XmlText'
 foreach ($f in $gui.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $take }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }
-$SupportedLocales = @('en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru', 'it')
+$SupportedLocales = @('en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru', 'it', 'cs')
 $script:XiaohuVersion = ''
 $SettingsName = 'victory-settings.txt'
 $page = Join-Path $scripts 'launcher-trophies.ps1'

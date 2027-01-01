@@ -39,6 +39,7 @@ const WITHOUT: &[(&str, &str)] = &[
     ("XIAOHU_NATIVE_EIGHT_GB_MODE", "0"),
     ("XIAOHU_NATIVE_FAR_DETAIL", "0"),
     ("XIAOHU_NATIVE_FPS60", "0"),
+    ("XIAOHU_NATIVE_EXTRA_FPS", "0"),
     ("XIAOHU_NATIVE_FASTER_RAYS", "0"),
     ("XIAOHU_NATIVE_LEANER_OBJECTS", "0"),
     ("XIAOHU_NATIVE_PC_SOFT_MEMORY", "0"),
@@ -46,6 +47,7 @@ const WITHOUT: &[(&str, &str)] = &[
     ("XIAOHU_NATIVE_PC_LIGHT_HALVES", "0"),
     ("XIAOHU_NATIVE_RAYLESS_LIGHT", "0"),
     ("XIAOHU_NATIVE_PC_FILES_HEAP_MEND", "0"),
+    (crate::render::reflex::TIMING, "0"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1217,6 +1217,61 @@ public static class XiaohuCloudTest {
             (@($xAskOk.Ask | Where-Object { $_.Id -eq 'xess_fg' }).Count -eq 0) -and
             (@($xAskDef.Ask | Where-Object { $_.Id -eq 'xess_fg' }).Count -eq 0)) 'missing XeSS FG files warn in plain words only when XeSS is chosen'
 
+    # ---- Tune my PC, begun from the launcher ----
+    $tRepo = Join-Path $root 'tune\app'; $tPlace = @{ Title = "$root\tune\data\$NativeTitle"; Data = "$root\tune\data"; Cache = "$root\tune\cache"; Trouble = '' }
+    [void][IO.Directory]::CreateDirectory($tPlace.Title)
+    $tKept = $env:XIAOHU_NATIVE_TUNE_AT_START
+    try {
+        Stop-NativeTune
+        Test-That ((Get-NativeTuneGoals 0) -join ',' -ceq '60,40' -and (Get-NativeTuneGoals 60) -join ',' -ceq '60,40' -and (Get-NativeTuneGoals 165) -join ',' -ceq '60,165,40' -and (Get-NativeTuneGoals 999) -join ',' -ceq '60,40') 'the goals are 60, the screen''s rate over 60, and 40'
+        # No program yet, no save yet: it says why, in words, and may not be asked for.
+        $t0 = Get-NativeTuneState $tRepo $tPlace 165 'en'
+        Test-That (-not $t0.CanRun -and -not $t0.Built -and -not $t0.HasSave -and $t0.Why -ceq $NativeEnglish.tune_old -and $t0.Said -ceq $NativeEnglish.tune_never -and $null -eq $t0.Last -and $t0.Goals.Count -eq 3 -and $t0.What -match '5 minutes') 'without a Native that knows of it the page says where it starts today'
+        Put "$tRepo\target\native\xiaohu-native.exe" 'starter'; Put "$tRepo\target\native\native\xiaohu_native.dll" "before XIAOHU_NATIVE_TUNE_AT_START after"
+        $t1 = Get-NativeTuneState $tRepo $tPlace 165 'en'
+        Test-That ($t1.Built -and -not $t1.CanRun -and -not $t1.HasSave -and $t1.Why -ceq $NativeEnglish.tune_no_save) 'without a saved game it is not offered, and the words say what to do'
+        [void][IO.Directory]::CreateDirectory("$($tPlace.Title)\saves\u\s")
+        Test-That (-not (Get-NativeTuneState $tRepo $tPlace 0 'en').HasSave) 'folders alone are no save'
+        Put "$($tPlace.Title)\saves\u\s\slot\v1\manifest" 'm'
+        $t2 = Get-NativeTuneState $tRepo $tPlace 0 'en'
+        Test-That ($t2.CanRun -and $t2.HasSave -and -not $t2.Why -and -not $t2.Asked) 'with a save and a Native that knows of it, it can run'
+        $tOld = Join-Path $root 'tune\old'; Put "$tOld\target\native\xiaohu-native.exe" 'starter'; Put "$tOld\target\native\native\xiaohu_native.dll" 'a Native from before'
+        Test-That (-not (Get-NativeTuneState $tOld $tPlace 0 'en').CanRun) 'a Native from before it is not asked'
+        # Asking: a variable of this process, with a stamp of its own each time; the start hands it on; the game's word that it took it up ends it.
+        $tA = Start-NativeTune 60 $false; Start-Sleep -Milliseconds 20; $tB = Start-NativeTune 165 $true
+        Test-That ($tA -match '^60 0 [0-9a-f]+$' -and $tB -match '^165 1 [0-9a-f]+$' -and ($tA -split ' ')[2] -cne ($tB -split ' ')[2] -and $env:XIAOHU_NATIVE_TUNE_AT_START -ceq $tB) 'each asking has a stamp of its own'
+        Test-That ((Start-NativeTune 10) -ceq '' -and (Start-NativeTune 900) -ceq '' -and $env:XIAOHU_NATIVE_TUNE_AT_START -ceq $tB) 'a goal the game does not take is not asked for'
+        $t3 = Get-NativeTuneState $tRepo $tPlace 165 'en'
+        Test-That ($t3.Asked -and $t3.AskedFps -eq 165 -and $t3.Next -ceq 'The next start tunes for 165 fps.') 'the page knows that the next start tunes'
+        $tPsi = New-NativeStart "$tRepo\target\native\xiaohu-native.exe" '' @{ Data = $tPlace.Data; Cache = $tPlace.Cache; Home = "$root\tune"; ClassicData = ''; ClassicIni = ''; ClassicLines = '' } '' @{} '' $null
+        Test-That ("$($tPsi.EnvironmentVariables['XIAOHU_NATIVE_TUNE_AT_START'])" -ceq $tB) 'the start of Native gets it'
+        Put "$($tPlace.Title)\tune-state.txt" "asked = $(($tB -split ' ')[2])`n"
+        Test-That (-not (Get-NativeTuneState $tRepo $tPlace 165 'en').Asked) 'once the game has taken it up, the next start plays'
+        Stop-NativeTune
+        Test-That (-not $env:XIAOHU_NATIVE_TUNE_AT_START -and -not (Get-NativeTuneState $tRepo $tPlace 165 'en').Asked) 'Just play takes the asking back'
+        # What came of the last run, in words, from the game's own lines.
+        $tSay = { param($lines) Put "$($tPlace.Title)\tune-state.txt" ($lines -join "`n"); Get-NativeTuneState $tRepo $tPlace 0 'en' }
+        $t4 = & $tSay @('when = 2027-01-01 08-30-05', 'goal = 60', 'result = reached', 'before = 52 44', 'after = 63 53', 'changed = 1', 'rough = 0')
+        Test-That ($t4.Said -ceq 'Last run, 2027-01-01 08:30: the goal of 60 fps was reached (52 fps before, 63 after).' -and $t4.Result -ceq 'reached' -and $t4.Last -eq [datetime]'2027-01-01T08:30:05') "a run that reached its goal ($($t4.Said))"
+        $t5 = & $tSay @('when = 2027-01-01 08-30-05', 'goal = 165', 'result = offered', 'before = 52 44', 'after = 74 62', 'rough = 1')
+        Test-That ($t5.Said -like 'Last run, 2027-01-01 08:30: the goal of 165 fps was not reached. The nearest settings (74 fps, 52 before) wait on the card*' -and $t5.Said.EndsWith($NativeEnglish.tune_rough)) "a run that missed it, with rough numbers ($($t5.Said))"
+        $tWords = @(foreach ($r in 'already', 'nearest', 'nothing', 'processor', 'cut', 'back', 'failed', 'no-save', 'a word of tomorrow', 'held') { (& $tSay @('when = 2027-01-01 08-30-05', 'goal = 60', "result = $r", 'before = 52 44', 'after = 52 44', 'rough = 1')).Said })
+        Test-That (@($tWords | Where-Object { -not $_ -or $_ -match '\{\d\}' }).Count -eq 0 -and $tWords[4] -notmatch 'close other' -and $tWords[7] -ceq $NativeEnglish.tune_no_save -and $tWords[8] -like '*did not finish*' -and $tWords[9] -like '*held the frame rate at 52 fps*') 'every word of the game''s has words for the player, and an unknown one is not shown raw'
+        Put "$($tPlace.Title)\tune-state.txt" "no line of pairs`n= x`n"
+        Test-That ((Get-NativeTuneState $tRepo $tPlace 0 'en').Said -ceq $NativeEnglish.tune_never) 'a file without lines of its kind is as none'
+        $tBad = Get-NativeTuneState $tRepo @{ Title = ''; Trouble = 'x' } 0 'en'
+        Test-That (-not $tBad.CanRun -and $tBad.Why -ceq $NativeEnglish.tune_not_here) 'where Native''s folders are not known it says so'
+        # Every language has every text, with its numbers.
+        $tLacks = @(Get-ChildItem (Join-Path $tree 'locales') -Filter *.json | ForEach-Object {
+                $m = ([IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8) | ConvertFrom-Json).messages; $f = $_.Name
+                foreach ($k in @($NativeEnglish.Keys | Where-Object { $_ -like 'tune_*' })) {
+                    $want = @([regex]::Matches($NativeEnglish[$k], '\{\d\}') | ForEach-Object { $_.Value } | Sort-Object -Unique) -join ''
+                    $has = @([regex]::Matches("$($m."launcher.native.$k")", '\{\d\}') | ForEach-Object { $_.Value } | Sort-Object -Unique) -join ''
+                    if (-not "$($m."launcher.native.$k")" -or $want -cne $has) { "$f $k" }
+                } })
+        Test-That ($tLacks.Count -eq 0 -and @($NativeEnglish.Keys | Where-Object { $_ -like 'tune_*' }).Count -eq 17) "every language has the tune's texts with their numbers ($($tLacks -join ', '))"
+    } finally { $env:XIAOHU_NATIVE_TUNE_AT_START = $tKept }
+
     # ---- Intel's frame generation, fetched when the player says yes ----
     # Which cards it is offered to by itself.
     $xkCards = 'NVIDIA GeForce RTX 3060', 'NVIDIA GeForce RTX 2070 SUPER', 'NVIDIA GeForce GTX 1660 Ti', 'NVIDIA RTX A4000', 'Quadro RTX 4000', 'NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 5080',
@@ -1295,9 +1350,11 @@ public static class XiaohuCloudTest {
     $sixtyOf = { '{"managed_keys":["A"],"pages":[1],"settings":[{"id":"x"},{"id":"console","page":"p","section":"visual","section_label_key":"k","section_label_fallback":"f"},{"id":"upscaler_mode"}]}' | ConvertFrom-Json }
     $sixty = Add-NativeOnlyRows (Add-NativeOnlyRows (& $sixtyOf))
     $sixtyRow = @($sixty.settings | Where-Object { $_.id -eq 'fps60' })
-    Test-That ((@($sixty.settings | ForEach-Object { $_.id }) -join ' ') -ceq 'x fps60 console upscaler_mode' -and $sixtyRow.Count -eq 1 -and $sixtyRow[0].section -eq 'visual' -and
-        $sixtyRow[0].default -eq 'off' -and (@($sixty.managed_keys) -join ' ') -ceq 'A XIAOHU_FPS60') '60 fps is one row beside the console, off by itself'
+    Test-That ((@($sixty.settings | ForEach-Object { $_.id }) -join ' ') -ceq 'x fps60 extra_fps console upscaler_mode' -and $sixtyRow.Count -eq 1 -and $sixtyRow[0].section -eq 'visual' -and
+        $sixtyRow[0].default -eq 'off' -and (@($sixty.managed_keys) -join ' ') -ceq 'A XIAOHU_FPS60 XIAOHU_EXTRA_FPS') '60 fps is one row beside the console, off by itself'
     Test-That ((@($sixtyRow[0].values | ForEach-Object { "$($_.id):$($_.writes[0].key)=$($_.writes[0].value)" }) -join ' ') -ceq 'off:XIAOHU_FPS60=0 on:XIAOHU_FPS60=1') '60 fps writes its own line and no other'
+    $extraRow = @($sixty.settings | Where-Object { $_.id -eq 'extra_fps' })
+    Test-That ($extraRow.Count -eq 1 -and $extraRow[0].section -eq 'visual' -and $extraRow[0].default -eq 'fastest' -and (@($extraRow[0].values | ForEach-Object { "$($_.id):$($_.writes[0].key)=$($_.writes[0].value)" }) -join ' ') -ceq 'off:XIAOHU_EXTRA_FPS=0 faster:XIAOHU_EXTRA_FPS=1 fastest:XIAOHU_EXTRA_FPS=2') 'Extra fps is one row behind it, Fastest by itself, and writes its own line'
     $sixtyCards = @('NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 4060 Laptop GPU', 'NVIDIA GeForce RTX 4070 Ti SUPER', 'NVIDIA GeForce RTX 5080', 'NVIDIA GeForce RTX 3080', 'NVIDIA GeForce RTX 2060',
         'Quadro RTX 4000', 'Quadro RTX 5000', 'AMD Radeon RX 7800 XT', 'AMD Radeon RX 9070 XT', 'AMD Radeon(TM) RX 6800S', 'NVIDIA GeForce GTX 1660 Ti', 'Intel(R) Arc(TM) B580 Graphics',
         'AMD Radeon RX 5700 XT', 'AMD Radeon RX 580', 'AMD Radeon(TM) Graphics', 'AMD Radeon 780M Graphics', 'AMD Radeon PRO W7900', 'AMD Radeon RX', '' | ForEach-Object { [int](Test-NativeSixtyCard $_) }) -join ''
@@ -1352,9 +1409,79 @@ public static class XiaohuCloudTest {
     Test-That ($said -ceq '00100110') "60 fps: it is known whether a variable from outside holds ray tracing on ($said)"
     $sixtyText = ([IO.File]::ReadAllText((Join-Path $tree 'locales\en.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
     Test-That ($sixtyText.'setting.fps60.label' -ceq $NativeSixtyLabel -and $sixtyText.'setting.fps60.about' -ceq $NativeSixtyAbout) '60 fps says the same with and without the language files'
+    Test-That ($sixtyText.'setting.extra_fps.label' -ceq $NativeExtraLabel -and $sixtyText.'setting.extra_fps.about' -ceq $NativeExtraAbout) 'Extra fps says the same with and without the language files'
+    $extraMissing = @(foreach ($f in [IO.Directory]::GetFiles((Join-Path $tree 'locales'), '*.json')) { $said = ([IO.File]::ReadAllText($f, [Text.Encoding]::UTF8) | ConvertFrom-Json).messages; foreach ($k in 'setting.extra_fps.label', 'setting.extra_fps.about', 'menu.choice.extra_faster', 'menu.choice.extra_fastest') { if (-not "$($said.$k)".Trim()) { "$([IO.Path]::GetFileName($f)) $k" } } })
+    Test-That (-not $extraMissing.Count) "Extra fps is said in every language ($($extraMissing -join ', '))"
     $sixtyNone = Add-NativeOnlyRows ('{"pages":[1],"settings":[{"id":"x"}]}' | ConvertFrom-Json)
     Test-That (@($sixtyNone.settings).Count -eq 1) 'without those rows nothing is added'
+    # Who says what a row is while "60 fps" is on: a variable from outside, then the player's own change of the row, then "60 fps", then the player's files.
+    $who = @((Get-NativeSixtyWho 'rays' $false $true $false $true), (Get-NativeSixtyWho 'rays' $false $false $false $true), (Get-NativeSixtyWho 'rays' $true $true $false $true), (Get-NativeSixtyWho 'scale' $true $false $false $false),
+        (Get-NativeSixtyWho 'model' $false $false $false $false), (Get-NativeSixtyWho 'far' $false $true $false $false), (Get-NativeSixtyWho 'reconstruction' $false $true $true $true), (Get-NativeSixtyWho 'lead' $false $false $true $true)) -join ' '
+    Test-That ($who -ceq 'player sixty outside outside chosen player player sixty') "60 fps: the player's own change of a row wins over it, and a variable from outside over both ($who)"
+    # Ray tracing on a Radeon alone stays with "60 fps", changed or not: it has stopped those cards.
+    $who = @((Get-NativeSixtyWho 'rays' $false $true $true $true), (Get-NativeSixtyWho 'rays' $false $true $true $false), (Get-NativeSixtyWho 'rays' $true $true $true $true)) -join ' '
+    $mayNot = @(foreach ($radeon in $false, $true) { foreach ($word in $NativeSixtyWords) { if (-not (Test-NativeSixtyMay $word $radeon)) { "$word/$radeon" } } }) -join ' '
+    Test-That ($who -ceq 'sixty chosen outside' -and $mayNot -ceq 'rays/True') "60 fps: on a Radeon ray tracing stays with it, and nothing else does ($who; $mayNot)"
+    # The line that names the player's rows: each once and in the table's order, however it is written; a word nobody knows is left out.
+    $words = @(' Scale ; ray_tracing, lead,nonsense,,far model', 'rays,rays,RAYS', '', 'reflex_own_lead optimised ray_reconstruction' | ForEach-Object { (ConvertTo-NativeSixtyWords $_) -join ',' }) -join ' | '
+    Test-That ($words -ceq 'rays,scale,model,far,lead | rays |  | reconstruction,far,lead') "60 fps: the line of the player's own rows is read however it is written ($words)"
+    # The same words and rows as the game has (ROWS in sixty_own.rs): whoever changes one there has to change it here.
+    $ownRs = Join-Path $tree 'native\crates\xiaohu-native-pc\src\panels\f1\base\sixty_own.rs'
+    if ([IO.File]::Exists($ownRs)) {
+        $ownText = [IO.File]::ReadAllText($ownRs)
+        $ownRows = @([regex]::Matches($ownText, '(?m)^\s*Row \{ word: "(\w+)", variable: \w+, row: "(\w+)"') | ForEach-Object { "$($_.Groups[1].Value)=$($_.Groups[2].Value)" })
+        $ownHere = @($NativeSixtyWords | ForEach-Object { $word = $_; "$word=$(@($NativeSixtyF1Rows.Keys | Where-Object { $NativeSixtyF1Rows[$_] -eq $word })[0])" })
+        Test-That ($ownRows.Count -eq 6 -and ($ownRows -join ' ') -ceq ($ownHere -join ' ') -and $ownText.Contains("pub(crate) const LINE: &str = `"$NativeSixtyMineKey`";")) "60 fps: the launcher and the game name the player's own rows by the same words, in the same line ($($ownRows -join ' '))"
+    }
+    # Whether 60 can be expected: the hopes of the game's own table, line by line (with ray tracing on and nothing else chosen).
+    if ([IO.File]::Exists($sixtyRs)) {
+        $hopeLines = @([regex]::Matches([IO.File]::ReadAllText($sixtyRs), '(?m)^\s*\("([^"]+)", (\d+), (?:None|Some\("\w"\)), (?:true|false), \[\(\w, (\w+)\), \(\w, (\w+)\), \(\w, (\w+)\), \(\w, (\w+)\)\]\),') | ForEach-Object { ,@($_.Groups | Select-Object -Skip 1 | ForEach-Object { $_.Value }) })
+        $hopeOff = @(foreach ($line in $hopeLines) {
+                $card, $mb = $line[0], (1024 * [int]$line[1])
+                $want = @($line[2..5] | ForEach-Object { @{ Sixty = 'yes'; Near = 'near'; Below = 'no' }[$_] }) -join ' '
+                # (An RTX 40 or 50 of 8 GB keeps the rays that were chosen, and the table's line is without them: so they are off here.)
+                $rays = -not ([int]$line[1] -le 8 -and $card -match 'RTX [45]0\d\d')
+                $is = @(foreach ($s in @(1920, 1080), @(2560, 1440), @(3440, 1440), @(3840, 2160)) { (Get-NativeSixtyPlan $card $mb $s[0] $s[1] $rays).Hope }) -join ' '
+                if ($is -cne $want) { "${card}: $is and not $want" }
+            })
+        Test-That ($hopeLines.Count -ge 21 -and -not $hopeOff.Count) "60 fps: whether 60 can be expected is the same in the launcher and in the game, line by line ($($hopeLines.Count)$(if ($hopeOff) { "; not $($hopeOff -join ', ')" }))"
+    }
+    # The player of 1 January 2027: an RTX 3060 Ti with 8 GB at 3840x2160, Quality, ray tracing and Ray Reconstruction on. It takes both and draws half the
+    # width, and 60 is not to be had. With the rays changed by himself they stay; with every row his own it changes nothing more.
+    $planOf = { param($p) if ($p) { "$($p.Sets -join '+')/$($p.Percent)/$($p.Hope)" } else { '-' } }
+    $ti = 'NVIDIA GeForce RTX 3060 Ti'
+    $plans = @((Get-NativeSixtyPlan $ti 8024 3840 2160 $true $true $false (2.0 / 3.0)), (Get-NativeSixtyPlan $ti 8024 3840 2160 $true $true $false (2.0 / 3.0) @('rays')), (Get-NativeSixtyPlan $ti 8024 3840 2160 $true $true $false (2.0 / 3.0) @('rays', 'reconstruction', 'scale', 'far')),
+        (Get-NativeSixtyPlan $ti 8024 3840 2160 $true $false $false 0 @() $true), (Get-NativeSixtyPlan $ti 8024 1920 1080 $false $false), (Get-NativeSixtyPlan 'NVIDIA GeForce GTX 1080' 8192 1920 1080) | ForEach-Object { & $planOf $_ }) -join ' '
+    Test-That ($plans -ceq 'size+far+rays+rr/50/no size+far+rr/50/no /67/no size+far/50/no size+far/58/no -') "60 fps: what it changes on a PC, and what it leaves to a player who changed the row himself ($plans)"
+    # What the card says of it: what it changes, whether 60 can be expected, and what is left to the player. English here; the languages are looked at below.
+    $p3060 = Get-NativeSixtyPlan $ti 8024 3840 2160 $true $true $false (2.0 / 3.0)
+    $p3060Rays = Get-NativeSixtyPlan $ti 8024 3840 2160 $true $true $false (2.0 / 3.0) @('rays')
+    $names = @{ rays = 'Ray Tracing'; scale = 'Upscaler Mode' }
+    $saids = @((Get-NativeSixtySaid $p3060 @() $names $false 'en'), (Get-NativeSixtySaid $p3060Rays @('rays') $names $false 'en'), (Get-NativeSixtySaid $p3060Rays @('rays') $names $true 'en'), (Get-NativeSixtySaid $null @('rays') $names $false 'en'))
+    Test-That ($saids[0] -ceq 'On this PC: draws 50 % of the width, simpler far things, ray tracing off, Ray Reconstruction off. 60 is not to be expected here, only more than without it.' -and
+        $saids[1] -ceq 'On this PC: draws 50 % of the width, simpler far things, Ray Reconstruction off. 60 is not to be expected here, only more than without it. Left to you, because you changed it: Ray Tracing.' -and
+        $saids[2] -cnotmatch 'expected' -and $saids[3] -ceq '') "60 fps: the card says what it does on this PC and whether 60 can be expected ($($saids -join ' | '))"
+    # One line under each row it sets; the player's own row says so; a row it has nothing to do with says nothing.
+    $rowsSaid = { param($plan, $mine, $model) (@(foreach ($row in 'ray_tracing', 'dlss_rr_shadows', 'upscaler_mode', 'dlss_preset', 'frame_generation') {
+                    $line = Get-NativeSixtyRowSaid $row $plan $mine $model 'en'
+                    if (-not $line) { '-' } elseif ($line -ceq $NativeEnglish.sixty_mine) { 'mine' } elseif ($line -ceq $NativeEnglish.sixty_held) { 'held' } elseif ($line -ceq $NativeEnglish.sixty_held_rays) { 'radeon' } elseif ($line -match 'draws (\d+) %') { $Matches[1] } else { $line } }) -join ',') }
+    $rowsAre = @((& $rowsSaid $p3060 @() 'e'), (& $rowsSaid $p3060Rays @('rays') ''), (& $rowsSaid (Get-NativeSixtyPlan 'NVIDIA GeForce RTX 4070' 12282 2560 1440 $true $false $false 0.5) @() ''),
+        (& $rowsSaid (Get-NativeSixtyPlan 'AMD Radeon RX 9070 XT' 16304 1920 1080 $true) @() ''), (& $rowsSaid $null @('rays') '')) -join ' '
+    Test-That ($rowsAre -ceq 'held,held,50,-,- mine,held,50,held,- -,-,-,held,- radeon,-,67,-,- -,-,-,-,-') "60 fps: each row it sets says so in one line, and the player's own says that ($rowsAre)"
+    # The word "faster" is that model or a lighter one, so it stays as E does (costs_less in begin.rs); "sharper" gives way as a letter does.
+    $modelAre = @(foreach ($word in 'e', 'faster', 'sharper', 'm') { if (Get-NativeSixtyRowSaid 'dlss_preset' $p3060 @() $word 'en') { 'held' } else { '-' } }) -join ','
+    Test-That ($modelAre -ceq '-,-,held,held') "60 fps: a DLSS model that costs no more stays, and the row does not say otherwise ($modelAre)"
+    # Whether the player has rays and Ray Reconstruction at all: by his files, and by himself on a large RTX 50 alone; a Radeon's in Native's own file only.
+    $hp = @{ Title = (Join-Path $root 'sixty-has\title'); ClassicIni = (Join-Path $root 'sixty-has\classic.ini') }; Put $hp.ClassicIni "ray_tracing = on`r`ndlss_rr_shadows = on`r`n"; $np = @{ Title = (Join-Path $root 'sixty-has\none'); ClassicIni = '' }
+    $has = (@((Test-NativeHasRays $rtx '3' 12282 @{} $hp), (Test-NativeHasRays $rtx '3' 12282 @{} $hp $true), (Test-NativeHasRays $rtx '3' 12282 @{} $np), (Test-NativeHasRays 'NVIDIA GeForce RTX 5080' '3' 16303 @{} $np), (Test-NativeHasRays 'NVIDIA GeForce RTX 5060' '3' 8151 @{} $np),
+                (Test-NativeHasRr @{} $hp), (Test-NativeHasRr @{} $np), (Test-NativeRebuildsRays $rtx '3' 12282 @{} $hp)) | ForEach-Object { [int]$_ }) -join ''
+    Test-That ($has -ceq '10010101') "60 fps: it is known whether the player has ray tracing and Ray Reconstruction on ($has)"
+    # An RTX 4070 at 2560x1440 has what was measured; a Radeon's rays go off though the line names them; a smaller picture of the player's own stays.
+    $plans = @((Get-NativeSixtyPlan 'NVIDIA GeForce RTX 4070' 12282 2560 1440 $true), (Get-NativeSixtyPlan 'NVIDIA GeForce RTX 4070' 12282 1920 1080 $true $false $false 0.5), (Get-NativeSixtyPlan 'AMD Radeon RX 9070 XT' 16304 1920 1080 $true $false $false 0 @('rays')),
+        (Get-NativeSixtyPlan 'NVIDIA GeForce RTX 4070' 12282 1920 1080 $true $false $true), (Get-NativeSixtyPlan 'NVIDIA GeForce RTX 4070' 12282 0 0 $true) | ForEach-Object { & $planOf $_ }) -join ' '
+    Test-That ($plans -ceq 'size+far/58/yes far/50/yes size+far+rays/67/near size+far/58/near size+far/58/yes') "60 fps: the plan for a card that reaches 60, for a Radeon, and beside generated frames ($plans)"
     if ([IO.File]::Exists($real)) { Test-That (-not (Get-NativeRowNote (Read-NativeTable $tree) 'fps60' '1' 'On' 'en').Dim) 'Native has 60 fps' }
+    if ([IO.File]::Exists($real)) { Test-That (-not @('1', '2' | Where-Object { (Get-NativeRowNote (Read-NativeTable $tree) 'extra_fps' $_ 'x' 'en').Dim }).Count) 'Native has both steps of Extra fps' }
 
     # ---- Native on a Radeon: which PC, which card, and what is said where not ----
     $n40 = 'NVIDIA GeForce RTX 4070', 12010; $r6 = 'AMD Radeon RX 6700 XT', 12272; $small = 'AMD Radeon(TM) Graphics', 512
@@ -1579,6 +1706,22 @@ public static class XiaohuCloudTest {
     $sixtyLost += (Clear-NativeSixtyKept $nc.Place $false), (Test-NativeSixtyLost $nc.Place), ([IO.File]::ReadAllText($nMenu) -cmatch 'fps60')
     $sixtyLost += (Clear-NativeSixtyKept $nc.Place $true), (Test-NativeSixtyLost $nc.Place), (Test-NativeSixtyLost $null)
     Test-That (($sixtyLost -join ' ') -ceq 'False plays True none True gone True False gone False False') "60 fps: turning it on takes the note of a lost Radeon away, turning it off leaves it ($($sixtyLost -join ' '))"
+    # A row changed in the launcher while "60 fps" is on is the player's own from then on: one line of Native's menu_style.ini, and no other line changes.
+    Put $nMenu "console = series-s`r`nfps60 = 1`r`n"
+    $holds = New-Object IO.FileStream("$($nc.Title)\playing", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try { $mineSaid = @(Add-NativeSixtyMine $nc.Place @('ray_tracing')) } finally { $holds.Dispose() }
+    $mineSaid += (Add-NativeSixtyMine $nc.Place @('ray_tracing')), (Add-NativeSixtyMine $nc.Place @('ray_tracing')), (Add-NativeSixtyMine $nc.Place @('upscaler_mode', 'dlss_rr_shadows', 'volume')), (Add-NativeSixtyMine $nc.Place @('volume', 'fps60')),
+        (Add-NativeSixtyMine $nc.Place @('ray_tracing') $true), (Add-NativeSixtyMine $null @('ray_tracing'))
+    $mineIs = [IO.File]::ReadAllText($nMenu)
+    $mineRead = "$((Get-NativeSixtyMine $nc.Place) -join ',') $((Get-NativeSixtyMine $nc.Place $true) -join ',') $(@(Get-NativeSixtyMine $null).Count)"
+    Test-That (($mineSaid -join ' ') -ceq 'plays kept none kept none none none' -and $mineIs -ceq "console = series-s`r`nfps60 = 1`r`nfps60_mine = rays,reconstruction,scale`r`n" -and $mineRead -ceq 'rays,reconstruction,scale reconstruction,scale 0') "60 fps: a row changed beside it in the launcher is the player's own from then on, and one line says so ($($mineSaid -join ' '); $mineRead)"
+    # A click on "60 fps" itself, off or on, takes that line out with F1's word: it has every row again. Off leaves no line of it behind.
+    $mineGone = @(Clear-NativeSixtyKept $nc.Place $false); $mineGone += [IO.File]::ReadAllText($nMenu) -ceq "console = series-s`r`n"
+    Put $nMenu "console = series-s`r`nfps60_mine = rays`r`n"; $mineGone += (Clear-NativeSixtyKept $nc.Place $true), ([IO.File]::ReadAllText($nMenu) -ceq "console = series-s`r`n"), (Clear-NativeSixtyKept $nc.Place $true)
+    Test-That (($mineGone -join ' ') -ceq 'gone True gone True none') "60 fps: a click on it forgets the player's own rows, and off leaves no line of it ($($mineGone -join ' '))"
+    # Where Native has not kept a row of its menu yet, the file is made with that one line.
+    [IO.File]::Delete($nMenu); $mineNew = @((Add-NativeSixtyMine $nc.Place @('dlss_preset')), ([IO.File]::ReadAllText($nMenu) -ceq "fps60_mine = model`n"))
+    Test-That (($mineNew -join ' ') -ceq 'kept True') "60 fps: the line is written where the menu has no file yet ($($mineNew -join ' '))"
     # (The window says which of the two it was.)
     Test-That ([IO.File]::ReadAllText((Join-Path $scripts 'launcher-gui.ps1')).Contains('("$($Choices[''fps60''].Value)" -eq ''on'')')) '60 fps: the window tells whether it was turned on'
     [IO.File]::Delete("$($nc.Title)\playing"); Put $nMenu $seedNMenu

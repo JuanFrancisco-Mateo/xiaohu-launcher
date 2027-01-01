@@ -158,6 +158,10 @@ fn crashed(at: usize) {
             if KNOWN_ENDS.iter().any(|stop| stop.0 == at.wrapping_sub(super::base())) || crate::mods::is_in_one(&xiaohu_native_loader::locate(at)) {
                 crate::engine::threads_async::has_no_part_in_it();
             }
+            // (Nor is what the player has just chosen, where the code is a mod's. A picture that needs too much room may well be.)
+            if crate::mods::is_in_one(&xiaohu_native_loader::locate(at)) {
+                crate::settings::tries::not_to_blame();
+            }
             // (Whole, for a player may send this log alone, or an empty `crashes.log` with it.)
             if let Some(report) = xiaohu_native_loader::last_report() {
                 if let Some(why) = &report.unwritten {
@@ -467,6 +471,7 @@ fn over(code: u32) -> ! {
     }
     crate::mods::ended(code);
     crate::safe_start::ended(code);
+    crate::settings::tries::ended(code);
     crate::engine::threads_async::ended(code);
     // (The game may have drawn on while its saves were waited for.)
     crate::render::drawn_is_written(Duration::from_millis(800), true);
@@ -643,6 +648,8 @@ pub(crate) fn again(with: Vec<(&'static str, String)>, without: Vec<String>) {
 }
 
 fn begin_anew(why: &str, with: impl FnOnce(&mut std::process::Command) + Send + 'static) {
+    // (Now, while the window stands, and once more for the new one alone.)
+    super::window::hands_on_the_front(None);
     end_then(why, move || {
         let begun = std::env::current_exe().and_then(|exe| {
             let mut new = std::process::Command::new(exe);
@@ -653,8 +660,9 @@ fn begin_anew(why: &str, with: impl FnOnce(&mut std::process::Command) + Send + 
             waits_for_us(&mut new);
             new.spawn()
         });
-        if let Err(e) = begun {
-            tracing::error!("the game could not begin anew: {e}");
+        match begun {
+            Ok(new) => super::window::hands_on_the_front(Some(new.id())),
+            Err(e) => tracing::error!("the game could not begin anew: {e}"),
         }
     });
 }

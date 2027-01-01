@@ -34,6 +34,8 @@ and ideas it builds on is named in [`CREDITS.md`](CREDITS.md). Your
 
 Download the Xiaohu ZIP from GitHub Releases and extract the whole ZIP into its own folder. Double-click **`Xiaohu-Launcher.cmd`**, open **This PC → Game Folder → Browse**, and select `game_scarlett_master.exe` in your unpacked game folder.
 
+**Since 4.3.1 the launcher looks different.** Where this page names one of its old pages (**Play** with the modes, **This PC**, **Settings**), you find that page under **Settings > Advanced**; the search there knows the old names too. Your saves and the game folder are under **Settings** as well. The launcher as it was opens under **Settings > Advanced > The old launcher**.
+
 - **Native engine by default:** **Native** (`target\native\xiaohu-native.exe`) is the main engine. The older **Classic** engine (`target\release\victory.exe`) is no longer developed and stays hidden under **Settings → Show the old Classic engine** as a fallback (or for Classic-only features like the camera suite). If you already chose Classic before updating, your choice stays as it is.
 - **Play (Mode 3 Recommended):** Pick a preset card and click **PLAY**.
   **Mode 3 (`Series S + DLSS/FSR Quality + frame gen`)** is preselected and
@@ -118,7 +120,7 @@ loading screen. Run once from an **Administrator PowerShell** (using
 ### Low Latency (NVIDIA Reflex & AMD Radeon Anti-Lag 2)
 
 - **Quicker controls, with a neural network** (every NVIDIA and AMD card, on by default): with frame generation the game reads your controls later, closer to the picture they appear in. A small neural network forecasts when your card will be done with a frame, learns while you play, and is used only while it is nearer than our simple rule. The network is young and its own share small so far. Off in `F1` or the launcher (`XIAOHU_BRAIN=0`, `XIAOHU_BRAIN_NEURAL=0`); [more](docs/help.md#quicker-controls-and-the-neural-network).
-- **NVIDIA Reflex** is enabled by default on NVIDIA GPUs (configurable in the `F1` menu or via `XIAOHU_REFLEX` / `VICTORY_REFLEX`: `off`, `on`, `boost`).
+- **NVIDIA Reflex** (NVIDIA GPUs) makes the controls answer sooner and costs some fps. Since 4.3.1 it starts switched off in Native: turn it on in the `F1` menu, and it stays on. In Classic it is on by default (`XIAOHU_REFLEX` / `VICTORY_REFLEX`: `off`, `on`, `boost`).
 - **AMD Radeon Anti-Lag 2** (DirectX 12, Adrenalin 24.7.1+ on RDNA 1 and newer) is available opt-in (off by default) via the **Radeon Anti-Lag 2** toggle in the `F1` menu / Launcher Settings, `antilag2 = on` in `settings.ini`, or `XIAOHU_ANTILAG2=1` (`VICTORY_ANTILAG2=1`). It paces the game tick right before input polling so queued work stays short. On non-AMD GPUs it performs no library probes and stays inactive.
 
 ---
@@ -176,6 +178,7 @@ offline, and if something breaks, switch mods off first and try again.
 | **[Did you know?](FAQ.md)** | Ten things players ask for that are already there: render scale, 60 fps, frame generation on any card, saves |
 | **[Community FAQ](docs/faq.md)** | UMA memory behavior, shader precompilation, display modes, and common questions |
 | **[Linux and Steam Deck](docs/linux.md)** | What to install and set under Proton, step by step (not tested by us) |
+| **[ReShade and the DLSS5 NR add-on](docs/reshade.md)** | Where it goes in Native, what to switch off, how to take it out again (experimental, not tried by us) |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Complete list of CLI subcommands and `XIAOHU_*` / `VICTORY_*` environment switches |
 
 ---

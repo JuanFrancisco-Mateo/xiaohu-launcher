@@ -22,12 +22,14 @@
 mod ahead;
 pub(crate) mod alias;
 mod alike;
+mod cadence;
 mod amds_files;
 mod antilag;
 mod apart;
 mod asked;
 mod astray;
 mod awake;
+mod ballast;
 mod arch;
 pub mod bindings;
 mod book;
@@ -38,6 +40,7 @@ mod cached;
 mod call_cost;
 mod carry;
 mod changed;
+mod backdrop;
 pub(crate) mod canvas;
 pub(crate) mod careful;
 mod card;
@@ -73,6 +76,7 @@ pub(crate) mod rr;
 pub mod values;
 pub(crate) mod decode;
 mod defer;
+mod delay;
 mod ends;
 mod even;
 pub(crate) mod engine;
@@ -86,15 +90,19 @@ mod finished;
 pub(crate) mod fog_rest;
 pub(crate) mod gather_rest;
 pub mod generate;
+mod gaps;
 mod given_back;
 mod gi_pace;
+mod grass_depth;
 mod guard;
 mod hair;
 mod half_gather;
+mod history_rest;
 pub(crate) mod files;
 pub(crate) mod host_cache;
 mod kin;
 mod files_card;
+mod files_census;
 mod files_heat;
 mod leave;
 mod files_tiles;
@@ -134,6 +142,7 @@ mod objects;
 mod on256;
 mod orderly;
 pub(crate) mod idle;
+mod hollow;
 mod mvfg;
 pub(crate) mod outputrate;
 mod pace;
@@ -146,6 +155,8 @@ pub(crate) mod pressure;
 mod purpose;
 mod reactive_mask;
 mod reflection_depth;
+mod smoke_light;
+mod sun_chequered;
 mod listing;
 mod looks;
 mod room_left;
@@ -166,7 +177,9 @@ pub(crate) mod recorder;
 mod rectangles;
 mod relative;
 mod reset;
+mod rests;
 pub(crate) mod reflex;
+mod reflex_frames;
 pub(crate) mod records;
 pub(crate) mod renewed;
 pub(crate) mod resources;
@@ -190,11 +203,12 @@ mod thread_times;
 mod unbound;
 mod unseen;
 pub(crate) mod submit;
+mod tables_rest;
 pub(crate) mod targets;
 pub(crate) mod textures;
 /// Whether anything of ours asks which pages of the engine's pool lie behind an address ([`crate::system::memory::pool_pages_of`]).
 pub(crate) fn wants_pool_pages() -> bool {
-    textures::by_pages() || textures::proactive_dead() || alias::enabled() || textures::census_on()
+    textures::by_pages() || textures::proactive_dead() || alias::enabled() || alias::watches() || textures::census_on()
 }
 /// The number of the frame that is under way.
 pub(crate) fn frame_now() -> u32 {
@@ -387,6 +401,21 @@ pub(crate) fn is_rtx_40(name: &str) -> bool {
     arch::is_rtx_40(name)
 }
 
+/// Whether the card of this name reads textures slowly ([`arch::reads_slowly`]).
+pub(crate) fn reads_slowly(name: &str) -> bool {
+    arch::reads_slowly(name)
+}
+
+/// Whether the renderer's card is NVIDIA's. (Not before there is one.)
+pub(crate) fn is_nvidias() -> bool {
+    card::is_nvidias()
+}
+
+/// Whether the card of this name is an RTX 30.
+pub(crate) fn is_rtx_30(name: &str) -> bool {
+    arch::is_rtx_30(name)
+}
+
 /// Whether the player's settings want rays, and pictures generated. (Known once they are read, before there is a card.)
 pub(crate) fn rays_and_pictures_wanted() -> [bool; 2] {
     [light::wanted(), generate::is_on()]
@@ -405,6 +434,12 @@ pub(crate) fn card_names() -> Vec<String> {
 /// What the game has of the card's memory, and what it may have.
 pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
+}
+
+/// How many bytes of that give way to anything that wants them: textures nobody shows any more, and empty places in their heaps. (Under Wine empty
+/// heaps stay.)
+pub(crate) fn card_memory_gives_way() -> u64 {
+    handles::files().map_or(0, |files| files.kept_for_later() + if crate::panels::on_wine() { 0 } else { files.memory().1 })
 }
 
 /// Whether the card is currently short of memory ([`card::short`]).
@@ -485,6 +520,22 @@ pub(crate) fn card_busy() -> Option<f32> {
     // (NVIDIA's driver speaks of its own card, which may stand idle beside the one that draws.)
     let said = if card::is_amds() { None } else { driver_profile::busy() };
     work::busier(said, work::share())
+}
+
+/// A round of "Tune my PC" begins that lasts so many milliseconds: the card's clock runs for it ([`work`]).
+pub(crate) fn card_round_begins(ms: u128) {
+    work::round_begins(std::time::Duration::from_millis(ms.min(600_000) as u64));
+}
+
+/// That round is over: the milliseconds the card worked for a frame of it, by its own clock. (Our lists on the graphics queue alone: not what another
+/// program has the card do, and not the driver's word.)
+pub(crate) fn card_round() -> Option<f32> {
+    work::round()
+}
+
+/// The screen's rate, once it is known.
+pub(crate) fn screen_rate() -> Option<u32> {
+    frames::screen()
 }
 
 /// Where so many bytes of the game's files go that somebody wants at this address.

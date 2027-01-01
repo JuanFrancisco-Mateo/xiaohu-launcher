@@ -1,7 +1,7 @@
 // What paint that is not smooth, skin and cloth reflect without rays, in a room (src/render/estimate.rs, `Role::Gathers`). By Xiaohu's contributors,
 // GPL-3.0-or-later; the cells and points are those of estimate.hlsl, which is taken in whole: its own programs are made as before.
 //
-//   dxc -HV 2018 -T cs_6_6 -E <entry> -Fo estimate_<entry>.dxil estimate_shine.hlsl      for tell_rooms and hold_shine
+//   dxc -HV 2018 -T cs_6_6 -E <entry> -Fo estimate_<entry>.dxil estimate_shine.hlsl      for tell_rooms, hold_shine, tell_picture and hold_shine_once
 //
 // The engine sends no ray of reflections for such things. Its final gather gives them the light of the nearest probe from where the ray would go
 // (`CS_FinalGather_*`, the pictures at 12 and 13 of its table 1). Without rays a probe has the sky's light wherever the screen shows nothing, if the engine takes
@@ -36,10 +36,8 @@ groupshared float3 part_of[64];
 // How bright the picture is, and the share of its surfaces that have nothing from the probes: all of a room but such places, next to none outdoors.
 groupshared float2 picture;
 
-// `reflected`: what is reflected of the probes' light. Under the open sky it stays as it is.
-[RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void hold_shine(uint3 at : SV_DispatchThreadID, uint one : SV_GroupIndex) {
+// That, by the 64 threads of a group together.
+void look_at_picture(uint one) {
     // 64 places of the picture. (By the fourth root: what glows itself, a window or a lamp counts for little.)
     uint2 spot = uint2(one % 8, one / 8);
     float4 there = points[PROBES_AT + (spot.y * 11 + 6) * PX + spot.x * 20 + 10];
@@ -53,20 +51,23 @@ void hold_shine(uint3 at : SV_DispatchThreadID, uint one : SV_GroupIndex) {
         whole *= whole;
         picture = float2(whole * whole, sum.y > 0.0 ? sum.z / sum.y : 0.0);
     }
-    GroupMemoryBarrierWithGroupSync();
+}
+
+// `reflected`: what is reflected of the probes' light. Under the open sky it stays as it is. `picture`: as above.
+void hold(uint2 at, float2 picture) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
-    float3 was = reflected[at.xy];
+    float3 was = reflected[at];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     // Nothing was put there, as on most of the picture, or it is darker than the sky by day: that does not glow.
     if (has <= 0.02) return;
     float2 size = float2(width, height);
-    float z = seen(int2(at.xy), size).z;
+    float z = seen(int2(at), size).z;
     // Of the four points around: the brightest light the probes have, and the light around at the surface that is nearest to this one's depth.
-    int2 g0 = int2(floor((float2(at.xy) + 0.5) / size * float2(PX, PY) - 0.5));
+    int2 g0 = int2(floor((float2(at) + 0.5) / size * float2(PX, PY) - 0.5));
     float probes = 0.0, least = 1e9;
     uint from = 0;
     for (uint k = 0; k < 4; k++) {
@@ -90,8 +91,40 @@ void hold_shine(uint3 at : SV_DispatchThreadID, uint one : SV_GroupIndex) {
     // In a room from twice the light around on. Where the engine says nothing of a room, only where no sky could leave all there is so dark: outdoors by day
     // what is reflected is up to 20 times as bright as the picture, and 50 in the darkest corners.
     float room = smoothstep(0.3, 0.6, picture.y);
+#ifdef INSIDE_AT
+    // (estimate_inside.hlsl: the picture shows a room, whatever the engine takes it for. What is far is seen through its door or window.)
+    float inside = smoothstep(0.3, 0.7, points[INSIDE_AT].x) * (1.0 - smoothstep(25.0, 50.0, z));
+    room = max(room, inside);
+#endif
     // (There by what is around the surface itself: the street in a window keeps its sky.)
     float many = has / max(lerp(min(bright(around), picture.x), bright(around), room), 1e-4);
     float held = wide * smoothstep(lerp(30.0, 2.0, room), lerp(80.0, 6.0, room), many);
-    if (held > 0.0) reflected[at.xy] = lerp(was, around, held);
+#ifdef INSIDE_AT
+    // No sky at all in there, not a part of it either: from 1.5 times the light around on, and by less light of the probes, for a wall may have the sky from few sides.
+    held = max(held, inside * smoothstep(0.05, 0.15, probes / has) * smoothstep(1.5, 3.0, many));
+#endif
+    if (held > 0.0) reflected[at] = lerp(was, around, held);
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_shine(uint3 at : SV_DispatchThreadID, uint one : SV_GroupIndex) {
+    look_at_picture(one);
+    GroupMemoryBarrierWithGroupSync();
+    hold(at.xy, picture);
+}
+
+// The same in two programs, as what is asked of the picture is the same for all of it: `hold_shine` has each of its groups work it out, 51,000 times a frame at
+// 1704x960, and next to nobody goes on behind it. One group of this, behind `tell_rooms`, which leaves the place free (the end of its first point).
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void tell_picture(uint one : SV_GroupIndex) {
+    look_at_picture(one);
+    if (one == 0) points[PROBES_AT].zw = picture;
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_shine_once(uint3 at : SV_DispatchThreadID) {
+    hold(at.xy, points[PROBES_AT].zw);
 }

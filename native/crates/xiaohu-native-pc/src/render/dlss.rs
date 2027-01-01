@@ -296,6 +296,8 @@ struct Asked {
     flags: u32,
     most: [u32; 2],
     feature: Option<Feature>,
+    /// While the part `dlss_lighter` takes turns: the one of the other model, so that neither is made anew with every turn. Else none.
+    spare: Option<Feature>,
     /// The one that takes the noise out of rays too ([`super::rr`]), since when it has made every picture, and how many that were.
     rays: Option<Feature>,
     steady: Option<(Instant, u32)>,
@@ -447,7 +449,7 @@ pub(super) fn takes() -> Option<Old> {
     let mut ngx = super::reset::at_once(&CONTEXTS, |all| {
         let mut gone = Vec::new();
         for asked in all.iter_mut().flat_map(|all| all.values_mut()) {
-            gone.extend([asked.feature.take(), asked.rays.take()].into_iter().flatten().map(|f| (f.handle, f.params, f.measured_bytes)));
+            gone.extend([asked.feature.take(), asked.spare.take(), asked.rays.take()].into_iter().flatten().map(|f| (f.handle, f.params, f.measured_bytes)));
             (asked.last, asked.last_dispatch, asked.before, asked.steady) = (None, None, None, None);
         }
         gone
@@ -552,6 +554,7 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
     match held(&CONTEXTS).get_or_insert_default().remove(&name) {
         Some(asked) => {
             leave(asked.feature);
+            leave(asked.spare);
             leave(asked.rays);
             held(&LEFT_FSR).extend(asked.fsr.map(|(context, bytes)| (Instant::now(), context, bytes)));
         }
@@ -721,6 +724,7 @@ fn quality(part: f32) -> i32 {
 }
 
 const PRESET_E: u32 = 5;
+const PRESET_J: u32 = 10;
 const PRESET_K: u32 = 11;
 const PRESET_L: u32 = 12;
 const PRESET_M: u32 = 13;
@@ -730,6 +734,73 @@ static MODEL: AtomicU32 = AtomicU32::new(OURS);
 
 /// The library chooses the model by itself.
 const ITS_OWN: u32 = 0;
+
+/// The player's plain words for the model, in the row `dlss_preset` and in `XIAOHU_NATIVE_DLSS_PRESET` (`faster`, `sharper`): one model lighter or heavier
+/// than this card has by itself at the step that is drawn ([`stands_for`]). They are no numbers of the library's, whose letters end at 26.
+pub(crate) const FASTER: u32 = 100;
+pub(crate) const SHARPER: u32 = 101;
+
+/// One model lighter: E below K and J, K below M and L; below E there is none. By NVIDIA's own table (DLSS Programming Guide 310.6.0, "DLSS Execution Times
+/// & GPU RAM Usage", at Performance) K takes 2.0 to 2.9 times as long as E on every card, and M twice as long as K on an RTX 20 or 30, 1.2 to 1.3 times on
+/// an RTX 40 or 50; they keep 95, 144 and 204 MB of the card for a picture of 2560x1440, and 198, 307 and 456 MB for one of 3840x2160. Here, on an RTX
+/// 4070 at Quality to 2560x1440: E 0.55, K 1.21, M 2.30 ms.
+fn lighter(model: u32) -> u32 {
+    match model {
+        PRESET_M | PRESET_L => PRESET_K,
+        PRESET_K | PRESET_J => PRESET_E,
+        other => other,
+    }
+}
+
+/// One model heavier: K above E, M above K and J. Above M there is none: L is NVIDIA's for Ultra Performance alone and takes half as long again. At full
+/// size (`step` 5) K stays, as it is there by itself on every card: the model works on every pixel of the output there.
+fn heavier(model: u32, step: i32) -> u32 {
+    match model {
+        PRESET_E => PRESET_K,
+        PRESET_K | PRESET_J if step != 5 => PRESET_M,
+        other => other,
+    }
+}
+
+/// The model this card has at `step` where nobody chose one.
+fn by_itself(step: i32, tier: DlssTier, rule: DefaultRule) -> u32 {
+    match wished_of(OURS, step, tier, rule) {
+        OURS => hint(OURS, step),
+        model => model,
+    }
+}
+
+/// What a plain word ([`FASTER`], [`SHARPER`]) stands for on this card at `step`.
+fn stands_for(word: u32, step: i32, tier: DlssTier, rule: DefaultRule) -> u32 {
+    let own = by_itself(step, tier, rule);
+    if word == FASTER { lighter(own) } else { heavier(own, step) }
+}
+
+/// Whether the player's word for the model is `faster`. (AMD's upscaler asks when it is made: `render/fsr.rs`.)
+pub(super) fn faster_chosen() -> bool {
+    MODEL.load(Relaxed) == FASTER
+}
+
+/// The model in the place of nobody's choice: the player's, or [`FASTER`] while the part `dlss_lighter` is on (`XIAOHU_NATIVE_DLSS_LIGHTER=1`, off by
+/// itself; it can take turns in a run). What a player chose, by a letter or a plain word, stays whatever the part says.
+fn chosen_or(chosen: u32, part_on: bool) -> u32 {
+    if chosen == OURS && part_on { FASTER } else { chosen }
+}
+
+/// Said once for each model a plain word leads to.
+fn says_plain(word: u32, step: i32, own: u32, model: u32) {
+    static SAID: Mutex<Vec<(u32, i32, u32)>> = Mutex::new(Vec::new());
+    let mut said = held(&SAID);
+    if said.len() < 16 && !said.contains(&(word, step, model)) {
+        said.push((word, step, model));
+        let (name, than) = if word == FASTER { ("faster", "lighter") } else { ("sharper", "heavier") };
+        if model == own {
+            tracing::info!("DLSS: \"{name}\" changes nothing here: model {} is what this card has by itself, and there is none {than} (F1 > Picture > DLSS model)", letter(own));
+        } else {
+            tracing::info!("DLSS: \"{name}\": model {} in the place of {}, which this card has by itself (F1 > Picture > DLSS model, or XIAOHU_NATIVE_DLSS_PRESET)", letter(model), letter(own));
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DefaultRule {
@@ -811,10 +882,26 @@ fn default_preset_for_quality(part: i32, tier: DlssTier, rule: DefaultRule) -> u
     }
 }
 
+/// The model this card has at a size of `part` of the finished picture while nobody chose one, by the library's number; with `dlss_lighter` on, which
+/// counts where nobody chose, the lighter one it has then.
+pub(crate) fn model_by_itself(part: f32) -> u32 {
+    let (step, tier, rule) = (quality(part), dlss_tier(), default_rule());
+    match chosen_or(OURS, crate::engine::parts::DLSS_LIGHTER.on()) {
+        OURS => by_itself(step, tier, rule),
+        word => stands_for(word, step, tier, rule),
+    }
+}
+
+/// Whether the player chose the model by a plain word, `faster` or `sharper`, and not by its letter.
+pub(crate) fn plain_word_chosen() -> bool {
+    matches!(MODEL.load(Relaxed), FASTER | SHARPER)
+}
+
 /// The model a feature is made for, and asked for by from then on. By [`DefaultRule::Legacy`] that is [`OURS`], which stands for one model at each step
 /// ([`hint`]): where the size wanders over a step, what is there goes on, as in 4.1.0.
 fn wished_of(chosen: u32, step: i32, tier: DlssTier, rule: DefaultRule) -> u32 {
     match rule {
+        _ if matches!(chosen, FASTER | SHARPER) => stands_for(chosen, step, tier, rule),
         _ if chosen != OURS => chosen,
         DefaultRule::Legacy => OURS,
         DefaultRule::Older if matches!(tier, DlssTier::Blackwell | DlssTier::Other) => OURS,
@@ -826,6 +913,12 @@ fn wished_of(chosen: u32, step: i32, tier: DlssTier, rule: DefaultRule) -> u32 {
 fn hint(model: u32, part: i32) -> u32 {
     // (No card has another by that rule.)
     if model == OURS { default_preset_for_quality(part, DlssTier::Other, DefaultRule::Legacy) } else { model }
+}
+
+/// The library's number of the model a choice (none: nobody's) comes to on this card at a part of the output's size, for the menu.
+pub(crate) fn model_for(chosen: Option<u32>, part: f64) -> u32 {
+    let step = quality(part as f32);
+    hint(wished_of(chosen.unwrap_or(OURS), step, dlss_tier(), default_rule()), step)
 }
 
 /// The model the player wants, by the library's number. Another one than before is a new try, also for a DLSS that was given up: what was refused with the
@@ -1107,14 +1200,29 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     // (A larger one than it said counts from then on, too: with sizes that come and go over a step the model would change with each.)
     asked.most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
     let part = quality(asked.most[0] as f32 / output[0].max(1) as f32);
-    let raw_model = MODEL.load(Relaxed);
+    let lighter_part = &crate::engine::parts::DLSS_LIGHTER;
+    let raw_model = chosen_or(MODEL.load(Relaxed), lighter_part.on());
     let defaulted = raw_model == OURS;
     let rule = default_rule();
     let wished = wished_of(raw_model, part, dlss_tier(), rule);
+    if matches!(raw_model, FASTER | SHARPER) {
+        says_plain(raw_model, part, by_itself(part, dlss_tier(), rule), wished);
+    }
     let fits = |f: &Feature, model: u32| f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure);
-    if !asked.feature.as_ref().is_some_and(|f| fits(f, wished) && (f.part == part || !defaulted || matches!(rule, DefaultRule::Legacy | DefaultRule::Measured | DefaultRule::Older))) {
-        leave(asked.feature.take());
+    let right = |f: &Option<Feature>| f.as_ref().is_some_and(|f| fits(f, wished) && (f.part == part || !defaulted || matches!(rule, DefaultRule::Legacy | DefaultRule::Measured | DefaultRule::Older)));
+    if !right(&asked.feature) {
+        // (In turns the two models change places, so each is made once and not with every turn. Whichever is let go goes as every one does: [`leave`]
+        // puts it aside until the card is through with the lists that read it.)
+        if lighter_part.turns() {
+            std::mem::swap(&mut asked.feature, &mut asked.spare);
+        }
+        if !right(&asked.feature) {
+            leave(asked.feature.take());
+        }
         asked.last = asked.last.filter(|rays| *rays);
+    }
+    if !lighter_part.turns() {
+        leave(asked.spare.take());
     }
     if !rr::on() || !asked.rays.as_ref().is_some_and(|f| fits(f, rr::model())) {
         leave(asked.rays.take());
@@ -1607,6 +1715,46 @@ mod tests {
         assert_eq!(wished_of(PRESET_M, 2, DlssTier::Ada, DefaultRule::Older), PRESET_M);
         // The other rules are as they were.
         assert_eq!(parts.map(|step| wished_of(OURS, step, DlssTier::Ada, DefaultRule::Measured)), [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_M]);
+    }
+
+    #[test]
+    fn faster_and_sharper_are_one_model_from_the_cards_own() {
+        let parts = [5, 2, 1, 0, 3];
+        let by = |word: u32, tier: DlssTier| parts.map(|step| wished_of(word, step, tier, DefaultRule::Older));
+        // An RTX 20 and the smaller RTX 30 have E: nothing is lighter, and K is the next.
+        for tier in [DlssTier::Turing, DlssTier::AmpereLight] {
+            assert_eq!((by(FASTER, tier), by(SHARPER, tier)), ([PRESET_E; 5], [PRESET_K; 5]));
+        }
+        // An RTX 3070 to 3090 has K: E is lighter, M heavier, but not at full size.
+        assert_eq!(by(FASTER, DlssTier::AmpereDesktop), [PRESET_E; 5]);
+        assert_eq!(by(SHARPER, DlssTier::AmpereDesktop), [PRESET_K, PRESET_M, PRESET_M, PRESET_M, PRESET_M]);
+        // An RTX 40 has K, K, K, M, M.
+        assert_eq!(by(FASTER, DlssTier::Ada), [PRESET_E, PRESET_E, PRESET_E, PRESET_K, PRESET_K]);
+        assert_eq!(by(SHARPER, DlssTier::Ada), [PRESET_K, PRESET_M, PRESET_M, PRESET_M, PRESET_M]);
+        // An RTX 50 and a card nobody knows have K, M, M, M, M.
+        for tier in [DlssTier::Blackwell, DlssTier::Other] {
+            assert_eq!(by(FASTER, tier), [PRESET_E, PRESET_K, PRESET_K, PRESET_K, PRESET_K]);
+            assert_eq!(by(SHARPER, tier), [PRESET_K, PRESET_M, PRESET_M, PRESET_M, PRESET_M]);
+        }
+        // Where the library's own table counts, its L at Ultra Performance gives way to K.
+        assert_eq!(wished_of(FASTER, 3, DlssTier::Ada, DefaultRule::SdkPreset), PRESET_K);
+        // By every rule, on every card, at every step: a model the library has, "faster" never heavier than the card's own and "sharper" never lighter.
+        // (One step each, but from L, which has M between itself and K.)
+        let weight = |model: u32| [PRESET_E, PRESET_K, PRESET_M, PRESET_L].iter().position(|m| *m == model).expect("one of E, K, M, L");
+        for rule in [DefaultRule::Legacy, DefaultRule::SdkPreset, DefaultRule::Measured, DefaultRule::ByCard, DefaultRule::Older] {
+            for tier in [DlssTier::Blackwell, DlssTier::Ada, DlssTier::AmpereDesktop, DlssTier::AmpereLight, DlssTier::Turing, DlssTier::Other] {
+                for step in parts {
+                    let own = weight(by_itself(step, tier, rule));
+                    let (less, more) = (weight(wished_of(FASTER, step, tier, rule)), weight(wished_of(SHARPER, step, tier, rule)));
+                    assert!(less <= own && own <= more && more - own <= 1 && own - less <= if own == 3 { 2 } else { 1 }, "{rule:?}, {tier:?}, step {step}");
+                }
+            }
+        }
+        assert_eq!((lighter(PRESET_J), lighter(PRESET_L), heavier(PRESET_J, 2), heavier(PRESET_L, 2), heavier(PRESET_M, 0)), (PRESET_E, PRESET_K, PRESET_M, PRESET_L, PRESET_M));
+        // A letter stays what it is beside them, and the part for runs counts only where nobody chose.
+        assert_eq!(wished_of(PRESET_M, 2, DlssTier::Turing, DefaultRule::Older), PRESET_M);
+        assert_eq!([chosen_or(OURS, true), chosen_or(OURS, false), chosen_or(PRESET_M, true), chosen_or(SHARPER, true), chosen_or(ITS_OWN, true)], [FASTER, OURS, PRESET_M, SHARPER, ITS_OWN]);
+        assert!(letter(FASTER) != letter(PRESET_E) && !matches!(FASTER, 0..=26) && !matches!(SHARPER, 0..=26));
     }
 
     #[test]

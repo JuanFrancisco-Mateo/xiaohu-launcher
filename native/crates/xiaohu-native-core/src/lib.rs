@@ -1,5 +1,6 @@
 //! Shared plumbing for every crate here and tool.
 //!
+//! * [`aloud`]: lines for whoever started the program, which end nothing where nobody hears them.
 //! * [`cards`]: which of a PC's graphics cards is asked first.
 //! * [`awake`]: a clock that stands while the PC sleeps.
 //! * [`classic`]: what a player set in Classic, in Native's words.
@@ -16,6 +17,7 @@
 //! * [`text`]: text files players write in.
 //! * [`whole`]: files that are there as they were or as they are to be, whatever happens.
 
+pub mod aloud;
 pub mod cards;
 pub mod awake;
 pub mod classic;

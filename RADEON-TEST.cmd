@@ -174,10 +174,6 @@ $Switches = @(
        Says = 'a start fills the pipeline room'; Look = 'long frames, and how long the start takes'; Watch = 'how long it takes until the street is there' },
     @{ Id = 'fsr31'; Title = 'FSR 3.1 in the place of FSR 4 (RX 6000 and 7000)'; Env = @{ RADEON_FSR31_DEFAULT = '1' }; Only = '^RX (6000|7000)'; Why = 'does nothing on this card'
        Says = 'FSR: made for at most [^\r\n]*: 3\.1[\d.]*\s*$'; Look = 'upscaler'; Watch = 'thin lines and fences far away may shimmer a little more' },
-    @{ Id = 'post-rest'; Title = 'glow and brightness worked out every other pair of frames'; Env = @{ PC_POST_REST = '1' }
-       Says = 'the engine: post_rest: on'; Off = 'the engine: post_rest: off'; Look = 'after the picture'; Watch = 'the glow around lamps, and whether the brightness pumps' },
-    @{ Id = 'sky-rest'; Title = 'sky and clouds worked out every other pair of frames'; Env = @{ PC_SKY_REST = '1' }
-       Says = 'the engine: sky_rest: on'; Off = 'the engine: sky_rest: off'; Look = 'air and sky'; Watch = 'whether clouds and the sky move evenly' },
     @{ Id = 'discards'; Title = 'depth that is not needed any more is not copied'; Env = @{ PC_DISCARDS = '1' }
        Says = 'the engine: discards: on'; Off = 'the engine: discards: off'; Look = 'copies, back to the layouts'; Watch = 'holes, or things that show through others' },
     @{ Id = 'submit-batch'; Title = 'lists handed to the card several at a time'; Env = @{ PC_SUBMIT_BATCH = '1' }
@@ -1614,8 +1610,8 @@ function Invoke-KitSelfTest {
     Ensure-Dir $dir
     try {
         # 0. What is written behind the file's name.
-        $words = @(Split-KitLine '-GameDir "E:\Downloads\gta 6 dump\gta 6 dump" -XiaohuDir "C:\Games (x86)\Xiaohu [4.2.4] & more\" -Only ''near, sky-rest''  -SceneSeconds 150 -anycard')
-        & $is ($words.Count -eq 9 -and $words[1] -eq 'E:\Downloads\gta 6 dump\gta 6 dump' -and $words[3] -eq 'C:\Games (x86)\Xiaohu [4.2.4] & more\' -and $words[5] -eq 'near, sky-rest') 'a line is taken apart at spaces, but not inside quotes; brackets, an ampersand and a backslash at the end stay'
+        $words = @(Split-KitLine '-GameDir "E:\Downloads\gta 6 dump\gta 6 dump" -XiaohuDir "C:\Games (x86)\Xiaohu [4.2.4] & more\" -Only ''near, submit-batch''  -SceneSeconds 150 -anycard')
+        & $is ($words.Count -eq 9 -and $words[1] -eq 'E:\Downloads\gta 6 dump\gta 6 dump' -and $words[3] -eq 'C:\Games (x86)\Xiaohu [4.2.4] & more\' -and $words[5] -eq 'near, submit-batch') 'a line is taken apart at spaces, but not inside quotes; brackets, an ampersand and a backslash at the end stay'
         $read = Read-KitArguments $words
         & $is ($read -is [hashtable] -and $read.GameDir -eq 'E:\Downloads\gta 6 dump\gta 6 dump' -and $read.SceneSeconds -eq 150 -and $read.AnyCard -eq $true -and $read.Count -eq 5) 'the words become this file''s parameters'
         & $is ((Read-KitArguments @('-GameDir')) -like '?*needs something*' -and (Read-KitArguments @('-Nonsense')) -like '?*nothing this file knows*' -and (Read-KitArguments @('-SceneSeconds', 'dump\gta')) -like '?*needs a number*') 'what is wrong with them is said, not guessed'
@@ -1623,9 +1619,9 @@ function Invoke-KitSelfTest {
 
         # 1. The switches, and what runs on which PC.
         $count = $Switches.Count
-        & $is ($count -eq 9 -and @($Switches | ForEach-Object { $_.Id } | Select-Object -Unique).Count -eq $count) "there are nine switches, each with a name of its own ($count)"
+        & $is ($count -eq 7 -and @($Switches | ForEach-Object { $_.Id } | Select-Object -Unique).Count -eq $count) "there are seven switches, each with a name of its own ($count)"
         $off = Get-KitOffEnv
-        & $is ($off.Count -eq 12 -and @($off.Values | Where-Object { $_ -ne '0' }).Count -eq 0) "twelve variables are held off in every run ($($off.Count))"
+        & $is ($off.Count -eq 10 -and @($off.Values | Where-Object { $_ -ne '0' }).Count -eq 0) "ten variables are held off in every run ($($off.Count))"
         $sets = @($Switches | ForEach-Object { $_.Env.Keys }) -join ' '
         & $is ($sets -notmatch 'SECOND_QUEUE|COMPUTE_WAITS|EXACT_WAITS|WAITS_BUT_TARGETS|NOREBAR' -and $off.ContainsKey('XIAOHU_NATIVE_SECOND_QUEUE') -and $off.ContainsKey('XIAOHU_NATIVE_PC_EXACT_WAITS') -and $off.ContainsKey('XIAOHU_NATIVE_PC_COMPUTE_WAITS')) 'no run turns on what the notes warn of, and all of that is held off'
         $alone = $true
@@ -1637,11 +1633,11 @@ function Invoke-KitSelfTest {
         }
         & $is $alone 'a run sets one switch, or one and the one it needs'
         $runs = { param($fam, $only, $ram = 32000) @(Get-KitPlan $fam $only $false $ram | Where-Object { -not $_.Skip } | ForEach-Object { $_.Id }) -join ',' }
-        & $is ((& $runs 'RX 6000 (RDNA2)' '') -eq 'relatives,more-shaders,fsr31,post-rest,sky-rest,discards,submit-batch,near,near-written') 'an RX 6000 with 32 GB runs all nine, the two about long frames first'
-        & $is ((& $runs 'RX 6000 (RDNA2)' '' 16300) -eq 'relatives,fsr31,post-rest,sky-rest,discards,submit-batch,near,near-written') 'with 16 GB of memory no more shaders are loaded at the start'
-        & $is ((& $runs 'RX 9000 (RDNA4)' '') -eq 'relatives,more-shaders,post-rest,sky-rest,discards,submit-batch') 'an RX 9000 runs six: FSR 3.1 and the near layouts are not for it'
+        & $is ((& $runs 'RX 6000 (RDNA2)' '') -eq 'relatives,more-shaders,fsr31,discards,submit-batch,near,near-written') 'an RX 6000 with 32 GB runs all seven, the two about long frames first'
+        & $is ((& $runs 'RX 6000 (RDNA2)' '' 16300) -eq 'relatives,fsr31,discards,submit-batch,near,near-written') 'with 16 GB of memory no more shaders are loaded at the start'
+        & $is ((& $runs 'RX 9000 (RDNA4)' '') -eq 'relatives,more-shaders,discards,submit-batch') 'an RX 9000 runs four: FSR 3.1 and the near layouts are not for it'
         & $is ((& $runs 'RX 7000 (RDNA3)' 'near-written') -eq 'near,near-written') 'asked for alone, a switch brings the one it needs'
-        & $is ((& $runs 'RX 7000 (RDNA3)' 'sky-rest, relatives') -eq 'relatives,sky-rest') 'two asked for run in the kit''s order'
+        & $is ((& $runs 'RX 7000 (RDNA3)' 'submit-batch, relatives') -eq 'relatives,submit-batch') 'two asked for run in the kit''s order'
         & $is (@(Get-KitPlan 'Non-AMD' 'near' $true 32000 | Where-Object { -not $_.Skip }).Count -eq 1) 'with -AnyCard a switch runs on any card'
 
         # 2. Reading a log. 40 frames of 10 ms while Native marks every draw, then 299 of 20 ms and 4 long ones (150, 40, 60, 60 ms), then 2 behind
@@ -1655,8 +1651,8 @@ function Invoke-KitSelfTest {
             ((& $stamp 1) + '  INFO xiaohu_native_pc::start: the game''s files: D:\Games\' + $who + '\game; the player''s: C:\Users\mallory\AppData\Local\victory\data-native'),
             ((& $stamp 2) + '  INFO xiaohu_native_pc::render::fsr: FSR: ready (C:\Users\mallory\xiaohu\amd-sdk\amd_fidelityfx_loader_dx12.dll; versions: 4.0.2, 3.1.5; of frame generation: 3.1.5)'),
             ((& $stamp 3) + '  INFO xiaohu_native_pc::render::fsr: FSR: made for at most [1280, 720] to [1920, 1080], marks 0x3: FSR 3.1.5'),
-            ((& $stamp 4) + '  INFO xiaohu_native_pc::engine::parts: the engine: post_rest: on (XIAOHU_NATIVE_PC_POST_REST)'),
-            ((& $stamp 4) + '  INFO xiaohu_native_pc::engine::parts: the engine: sky_rest: off (XIAOHU_NATIVE_PC_SKY_REST)'),
+            ((& $stamp 4) + '  INFO xiaohu_native_pc::engine::parts: the engine: a_part: on (XIAOHU_NATIVE_PC_A_PART)'),
+            ((& $stamp 4) + '  INFO xiaohu_native_pc::engine::parts: the engine: submit_batch: off (XIAOHU_NATIVE_PC_SUBMIT_BATCH)'),
             ((& $stamp 8) + '  INFO xiaohu_native_pc::render::pipelines: PC renderer: ms=1111111111111111 ps=2222222222222222: a draw waited 900 ms for it (compiled); its thread was at work for 90 % of that'),
             ((& $stamp 5) + '  INFO xiaohu_native::host: ' + (& $frames 50 5000)),
             ((& $stamp 10) + '  WARN xiaohu_native_pc::test_drive: test scene: READY city-day: clock 12:00 stopped, weather sunny, rain 0.00'),
@@ -1679,7 +1675,7 @@ function Invoke-KitSelfTest {
         $path = Join-Path $dir 'native-1-2-game.log'
         Write-Utf8 $path ($log -join "`n")
         # (Few marks were seen at second 36: the list written at second 40 still has frames from before, the one at second 45 has none.)
-        $m = Parse-RunMetrics $path 85 $t0.AddSeconds(36) @('PC_POST_REST') 'the engine: post_rest: on'
+        $m = Parse-RunMetrics $path 85 $t0.AddSeconds(36) @('PC_A_PART') 'the engine: a_part: on'
         & $is ($m.ReadySeen -and $m.EndSeen) 'the drive''s beginning and end are seen'
         & $is ($m.Frames -eq 153) "frames before few marks and behind the drive's end are not counted (153: $($m.Frames))"
         & $is ([Math]::Abs($m.AvgMs - 20.65) -lt 0.011 -and $m.AvgFps -eq 48.4) "the mean is that of the counted frames (20.65 ms: $($m.AvgMs))"
@@ -1696,9 +1692,9 @@ function Invoke-KitSelfTest {
         & $is ($m.InForce) 'the log''s word that the switch is in force is found'
         & $is (@($m.Said | Where-Object { $_ -match 'amd-sdk|Users' }).Count -eq 0 -and @($m.Said | Where-Object { $_ -eq 'FSR: ready (versions: 4.0.2, 3.1.5; of frame generation: 3.1.5)' }).Count -eq 1) 'FSR''s line is kept without its folder'
         & $is (@($m.Said | Where-Object { $_ -match 'game''s files' }).Count -eq 0) 'lines nobody asked for are not kept'
-        $m2 = Parse-RunMetrics $path 0.3 $null @() 'the engine: sky_rest: on' @{ 'sky-rest' = 'the engine: sky_rest: off'; 'discards' = 'the engine: discards: off' }
+        $m2 = Parse-RunMetrics $path 0.3 $null @() 'the engine: submit_batch: on' @{ 'submit-batch' = 'the engine: submit_batch: off'; 'discards' = 'the engine: discards: off' }
         & $is ($m2.Frames -eq 303 -and -not $m2.InForce) "without the record's word, frames count from so many seconds behind READY (303: $($m2.Frames))"
-        & $is (@($m2.OffSeen).Count -eq 1 -and $m2.OffSeen[0] -eq 'sky-rest') 'a run of Native as it is says which switches the log names as off'
+        & $is (@($m2.OffSeen).Count -eq 1 -and $m2.OffSeen[0] -eq 'submit-batch') 'a run of Native as it is says which switches the log names as off'
         $other = Join-Path $dir 'native-3-4-game.log'
         Write-Utf8 $other (($log -join "`n") -replace '-900\.5/', '-901.5/')
         $m3 = Parse-RunMetrics $other 20
@@ -1735,7 +1731,7 @@ function Invoke-KitSelfTest {
         }
         $lost = Parse-RunMetrics $path 20
         $lost.Tail = @('2027-01-01T10:00:50Z ERROR x: host GPU device removed 0x887A0006 while C:\Users\mallory\AppData was open', 'the last pass: cs=0926a680fc26dcba')
-        $all = @((& $made 'base-first' 'OK' '' $m2 $false @('sky-rest', 'discards')), (& $made 'post-rest' 'OK' 'x' $m), (& $made 'near' 'LOST_CARD' 'y' $lost), (New-LeftOutRun 'near-written' 'a test' @{} 'left out: near did not come through'), (& $made 'relatives' 'OK' 'z' $m $true))
+        $all = @((& $made 'base-first' 'OK' '' $m2 $false @('submit-batch', 'discards')), (& $made 'fsr31' 'OK' 'x' $m), (& $made 'near' 'LOST_CARD' 'y' $lost), (New-LeftOutRun 'near-written' 'a test' @{} 'left out: near did not come through'), (& $made 'relatives' 'OK' 'z' $m $true))
         $all[3].Section = New-RunSection $all[3] $ctx
         # (One that the cleaning puts right, and one in a form it does not know: that one the last look must find.)
         $all[1].Section = @($all[1].Section) + @('  log: something that slipped through, in D:\Games\secret\place', '  log: copied to backup\\MALLORYNAS\secret')
@@ -1743,15 +1739,15 @@ function Invoke-KitSelfTest {
         $text = [IO.File]::ReadAllText($rep.Path)
         & $is ($rep.LeftOut -eq 1 -and $text -match 'Lines left out at the last look: 1\.') 'a line with a folder in it is left out of the report, and counted'
         & $is ($text -notmatch '(?i)mallory|[A-Z]:\\(?!<)|secret') 'the report has no name and no folder in it'
-        & $is ($text -match '(?m)^post-rest\s+OK\s+yes\s+48\.4\s+20\.65\s+25\.0\s+40\.00\s+4\s+3\s+1\s+150\.0\s+19\.00\s+2\.00\s+45\.0\s+95\s+same' -and $text -match '(?m)^near\s+LOST_CARD') 'the table has each run with its numbers, its long frames over 33, 50 and 100 ms and how long its start took'
+        & $is ($text -match '(?m)^fsr31\s+OK\s+yes\s+48\.4\s+20\.65\s+25\.0\s+40\.00\s+4\s+3\s+1\s+150\.0\s+19\.00\s+2\.00\s+45\.0\s+95\s+same' -and $text -match '(?m)^near\s+LOST_CARD') 'the table has each run with its numbers, its long frames over 33, 50 and 100 ms and how long its start took'
         & $is ($text -match '(?m)^relatives\s+OK\s+yes.*long frames 4/3/1, the base runs 4/3/1' -and $text -match 'Their long frames over 33/50/100 ms: 4/3/1\.') 'a switch that counts by long frames is held against the base runs'' long frames'
         & $is ($text -match 'long frames, the whole drive \(343 frames in [\d.]+ s\): 4 over 33 ms, 3 over 50 ms, 1 over 100 ms; the longest 150 ms' -and $text -match 'pipelines a draw stood for on the drive: 2 \(1 from disk, 1 compiled\), 155 ms in all, the longest 120 ms' -and $text -match 'log: PC renderer: pipelines: 90210 objects') 'each run says its long frames and the pipelines a draw stood for'
-        & $is ($text -match 'off, as the log says: sky-rest; the log does NOT name: discards') 'the base run says which switches the log names as off'
+        & $is ($text -match 'off, as the log says: submit-batch; the log does NOT name: discards') 'the base run says which switches the log names as off'
         & $is ($text -match '(?m)^Other cards:\s+AMD Radeon\(TM\) Graphics \(and 1 that is no card by its name\)' -and $text -notmatch 'Meta') 'of other adapters only real cards are named'
         & $is ($text -notmatch '(?m)^\s+crash:') 'no run has a crash line that is none'
         & $is ($text -match 'end of log: .*0x887A0006' -and $text -match 'cs=0926a680fc26dcba') 'a run that lost the card has the end of its log'
         & $is ($text -match '(?m)^near-written\s+LEFT_OUT' -and $text -match 'near did not come through') 'a run that was left out says why'
-        & $is ($text -match '(?m)^post-rest,OK,1,153,3\.2,48\.4,20\.65,25,16\.7,40,60,3,2,0,343,[\d.]+,4,3,1,150,2,155,120,19,2,45,95,1,\w{8},2100,0\r?$') 'the table for a program is there, with all of it'
+        & $is ($text -match '(?m)^fsr31,OK,1,153,3\.2,48\.4,20\.65,25,16\.7,40,60,3,2,0,343,[\d.]+,4,3,1,150,2,155,120,19,2,45,95,1,\w{8},2100,0\r?$') 'the table for a program is there, with all of it'
         & $is ($text -notmatch '[^\x00-\x7F]') 'the report is plain ASCII'
     } catch {
         $script:bad++

@@ -1,0 +1,491 @@
+//! The steady part of the sky's work rests in two of three frames (`XIAOHU_NATIVE_PC_SKY_REST=1`; off until jumps of the clock and the weather have shown no fault).
+//!
+//! In phases 36 (`sky and environment prepass`) and 18 (`reflection map`) the title makes its sky anew in every frame: where the clouds are and how dense, how
+//! much light comes through the air, the sky as it is seen from here, the clouds' shadow made soft. Most of that is worked out from the numbers of the frame
+//! alone, always the same programs in the same sizes into the same pictures ([`STEADY`]): left out in a frame, the pictures are as the last run left them.
+//!
+//! **What never rests** ([`NEVER`]). Some of it is done bit by bit, and the title counts the bits itself: the cache of light between the clouds takes a slice a
+//! frame and has two sides, the clouds' shadow every other point, the rain's map two sides; the wind is copied in some frames only; the air in front of the
+//! camera goes with the view. Until 1 January 2027 this part left those out too, in two of every four frames by the frame's number. A bit that always fell into a
+//! frame at rest was never done: after the clock had gone from 13:00 to 23:00 the sky stayed as by day, in some starts and not in others.
+//!
+//! **When not.** Nothing rests in a frame in which the sky's work is another than in the one before (a program more or less, or another size), nor for two
+//! seconds behind that, a cut, a load, a pause, a jump of the clock, lightning, a step into or out of a building or another weather; nor before the same work
+//! came [`SAME_FOR`] times in a row; nor under 40 frames a second or in cutscenes. Whether a frame rests is settled at the first of its programs and holds for all,
+//! for some go on from what others left. It counts from the last frame in which all of it ran, not by the frame's number. A program nobody here knows runs.
+//!
+//! Who says that something jumped is the update of the light caches ([`super::probe_rest`]), which asks the title so once a frame. Without it nothing rests.
+//! Should it say so behind the sky's work of its frame, that frame may have rested, and the next one makes all of it: no work is lost, it is a frame late.
+use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::{Mutex, PoisonError};
+
+use super::beats;
+use super::parts::SKY_REST;
+use super::probe_rest::Title;
+
+/// Programs that work from the numbers of the frame alone, in one size, into the same pictures: in none of 16 frames written down by day and night did that
+/// change. By their hashes.
+const STEADY: [u64; 12] = [
+    0xfd3c_748e_8403_37a9, // CS_DensityMap
+    0x1f69_e52b_2cb2_28b9, // CS_CloudMap
+    0x0908_c3a8_5098_c08c, // CS_CloudDensityField
+    0x53e3_931a_17a1_3ac5, // CS_Transmittance
+    0x5451_38fd_b1d9_4e1b, // CS_MultipleScattering
+    0x26b8_bbb2_e7ae_4dc6, // CS_SkyView
+    0xa5b1_c338_a960_7317, // CS_DirectionalLightTransmittanceLUT
+    0xe3d5_f313_df8f_0bd0, // CS_SkyAtmosphereLUT
+    0x4cee_f06f_ab7b_49dc, // CS_DensityShadowBlur_V
+    0xf42a_5dca_3107_b08e, // CS_DensityShadowBlur_H
+    0x5b2c_e592_c3a5_dd09, // CS_DensityShadowMapMips
+    0x8910_6710_b9d6_23ca, // CS_DensityShadowUpscale (twice a frame, into the picture it reads)
+];
+
+/// Programs that are known and always run: what they do is done once, bit by bit, or goes with the view. They say nothing about the others.
+const NEVER: [u64; 8] = [
+    0xa64f_464c_720e_baed, // CS_CloudMultiScatteringCache_TimeSliced
+    0xef05_293f_6107_fc99, // CS_DensityShadowMapCheckerboard
+    0x6336_cb37_69fc_53d7, // CS_RainMap
+    0x0016_7d58_cc5a_78d7, // CS_CopyLatestWindFieldForRenderingWithSmooth
+    0x5bb2_3d33_6331_db1d, // CS_CopyWindFieldBeforeUpdateWithSmooth
+    0xa4b6_503d_3708_7340, // CS_AerialPerspectiveVolumes
+    0x7ddd_1b51_1732_d145, // CS_WorldSpaceFogVolumeClusters
+    0x9381_f54e_c01b_7adb, // CS_FogVolumeMixer
+];
+
+/// The same work has to have come in so many frames in a row.
+const SAME_FOR: u32 = 16;
+/// So many frames rest behind one in which all ran.
+const MOST: u32 = 2;
+/// Behind something new all of it runs for so long; a frame that took so long is a pause; longer than this, and nothing rests (microseconds: as the light caches).
+const CALM_US: u64 = 2_000_000;
+const PAUSE_US: u64 = 100_000;
+const SLOW_US: u64 = 25_500;
+/// What was said about jumps is good for so long.
+const SAID_US: u64 = 250_000;
+
+// ---------------------------------------------------------------------------
+// What the title says.
+// ---------------------------------------------------------------------------
+
+/// The title's weather, in its image (`scene/world.rs` has all of it): the two kinds it lies between, how far it is from the one to the other, the forced kind.
+const KINDS: usize = 0xAB4_6140 + 0x50;
+const BLEND: usize = 0xAB4_6140 + 0x58;
+const FORCED: usize = 0xAB4_6140 + 0x8c;
+/// A weather goes over into another in minutes; in a frame by no more than this.
+const BLENDS: f32 = 0.02;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Weather {
+    kinds: [u32; 2],
+    blend: f32,
+    forced: i32,
+}
+
+/// Whether that is another weather, and not the same one a frame on. (Written so that a number that is none is another one.)
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+fn another(was: &Weather, is: &Weather) -> bool {
+    was.kinds != is.kinds || was.forced != is.forced || !((was.blend - is.blend).abs() <= BLENDS)
+}
+
+static WEATHER: Mutex<Option<Weather>> = Mutex::new(None);
+/// When somebody last said whether something had jumped, and when something last had; 0: never.
+static SAID: AtomicU64 = AtomicU64::new(0);
+static JUMPED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the sky's work is looked at: also while the part is held off, or it would begin anew with each of its turns.
+pub(crate) fn watches() -> bool {
+    SKY_REST.on() || SKY_REST.is_in_place()
+}
+
+/// Once a frame, from the update of the light caches: whether there was a cut, a jump of the clock, lightning or another room.
+///
+/// # Safety
+/// On the thread of that update, in a title it is made for.
+pub(super) unsafe fn told(title: Title, now_us: u64, jumped: bool) {
+    if !watches() {
+        return;
+    }
+    // SAFETY: by contract; plain numbers in the title's image, which its own natives write.
+    let weather = unsafe { Weather { kinds: title.read(KINDS), blend: title.read(BLEND), forced: title.read(FORCED) } };
+    let before = WEATHER.lock().unwrap_or_else(PoisonError::into_inner).replace(weather);
+    if jumped || before.is_some_and(|before| another(&before, &weather)) {
+        JUMPED.store(now_us.max(1), Relaxed);
+    }
+    SAID.store(now_us.max(1), Release);
+}
+
+// ---------------------------------------------------------------------------
+// Whose turn it is.
+// ---------------------------------------------------------------------------
+
+/// What a frame does with the steady programs, and why it runs them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// It is their turn.
+    Due,
+    /// Held off, or a cutscene.
+    Held,
+    /// Nobody says whether something jumped.
+    Untold,
+    /// The frame before had other work than the one before it, or a program nobody knows.
+    Another,
+    /// Within two seconds of that, of a jump or of a pause.
+    Calm,
+    /// A slow frame.
+    Slow,
+    /// The same work has not come often enough yet.
+    Soon,
+    Rests,
+}
+const WHYS: usize = Why::Rests as usize + 1;
+
+/// How often a steady program was asked for in a frame, and in what sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+    times: usize,
+    sizes: [[u32; 3]; TIMES],
+}
+const TIMES: usize = 4;
+const NOT: Asked = Asked { times: 0, sizes: [[0; 3]; TIMES] };
+
+impl Asked {
+    /// Whether the call number `n` of its frame had this size.
+    fn had(&self, n: usize, size: [u32; 3]) -> bool {
+        n < self.times.min(TIMES) && self.sizes[n] == size
+    }
+
+    fn add(&mut self, size: [u32; 3]) {
+        if let Some(place) = self.sizes.get_mut(self.times) {
+            *place = size;
+        }
+        self.times += 1;
+    }
+}
+
+/// What is known about jumps as a frame begins.
+#[derive(Clone, Copy, Debug)]
+struct Told {
+    said_us: u64,
+    jumped_us: u64,
+}
+
+struct Sky {
+    /// The frame that is being recorded, and what it does.
+    frame: Option<u64>,
+    why: Why,
+    /// What was asked for in it so far, and in the one before.
+    now: [Asked; STEADY.len()],
+    before: [Asked; STEADY.len()],
+    /// It had a program nobody knows, or one whose size cannot be told.
+    strange: bool,
+    /// So many frames in a row had the same work; so many rested since all ran.
+    same: u32,
+    rested: u32,
+    last_us: Option<u64>,
+    calm_until_us: u64,
+}
+
+impl Sky {
+    const fn new() -> Sky {
+        Sky { frame: None, why: Why::Soon, now: [NOT; STEADY.len()], before: [NOT; STEADY.len()], strange: false, same: 0, rested: 0, last_us: None, calm_until_us: 0 }
+    }
+
+    /// A frame's first program of the sky: what the frame does.
+    fn begins(&mut self, frame: u64, now_us: u64, told: Told, held: bool) {
+        // (A frame without any of the sky's work between the two is another work, too.)
+        let same = self.frame.is_some_and(|last| frame == last + 1) && !self.strange && self.now == self.before;
+        let took_us = self.last_us.replace(now_us).map_or(u64::MAX, |last| now_us.saturating_sub(last));
+        self.before = std::mem::replace(&mut self.now, [NOT; STEADY.len()]);
+        (self.frame, self.strange) = (Some(frame), false);
+        self.same = if same { self.same.saturating_add(1) } else { 0 };
+        if !same || took_us >= PAUSE_US {
+            self.calm_until_us = now_us + CALM_US;
+        }
+        if told.jumped_us != 0 {
+            self.calm_until_us = self.calm_until_us.max(told.jumped_us + CALM_US);
+        }
+        self.why = if held {
+            Why::Held
+        } else if told.said_us == 0 || now_us.saturating_sub(told.said_us) > SAID_US {
+            Why::Untold
+        } else if !same {
+            Why::Another
+        } else if now_us < self.calm_until_us {
+            Why::Calm
+        } else if took_us > SLOW_US {
+            Why::Slow
+        } else if self.same < SAME_FOR {
+            Why::Soon
+        } else if self.rested >= MOST {
+            Why::Due
+        } else {
+            Why::Rests
+        };
+        self.rested = if self.why == Why::Rests { self.rested + 1 } else { 0 };
+    }
+
+    /// Whether this program of the frame that has begun is left out. `size`: its groups; none: the card says how many.
+    fn leaves_out(&mut self, program: u64, size: Option<[u32; 3]>) -> bool {
+        let Some(at) = STEADY.iter().position(|steady| *steady == program) else {
+            self.strange |= !NEVER.contains(&program);
+            return false;
+        };
+        let Some(size) = size else {
+            self.strange = true;
+            return false;
+        };
+        // (One that is new in this frame, or has another size, runs whatever the frame does; the next frame then runs all.)
+        let known = self.before[at].had(self.now[at].times, size);
+        self.now[at].add(size);
+        known && self.why == Why::Rests
+    }
+}
+
+static SKY: Mutex<Sky> = Mutex::new(Sky::new());
+/// Since the last line: frames by [`Why`]; steady programs left out, and run; others that ran because they never rest, and because nobody knows them.
+static FRAMES: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
+static PROGRAMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The last one nobody knew.
+static UNKNOWN: AtomicU64 = AtomicU64::new(0);
+
+/// A program of the sky's in phase 36 or 18 is to be recorded in the frame of this number: whether it is left out. `size`: its groups, if they are known here.
+pub(crate) fn leaves_out(frame: u64, program: u64, size: Option<[u32; 3]>) -> bool {
+    let mut sky = SKY.lock().unwrap_or_else(PoisonError::into_inner);
+    if sky.frame != Some(frame) {
+        let told = Told { said_us: SAID.load(Acquire), jumped_us: JUMPED.load(Relaxed) };
+        sky.begins(frame, beats::now_us(), told, !SKY_REST.works() || crate::script_watch::cutscene_plays());
+        FRAMES[sky.why as usize].fetch_add(1, Relaxed);
+    }
+    let out = sky.leaves_out(program, size);
+    let kind = match (STEADY.contains(&program), out) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, _) if NEVER.contains(&program) => 2,
+        (false, _) => {
+            UNKNOWN.store(program, Relaxed);
+            3
+        }
+    };
+    PROGRAMS[kind].fetch_add(1, Relaxed);
+    out
+}
+
+/// For the log: what was left out since the last time, what ran, and why.
+pub(crate) fn line() -> Option<String> {
+    said(FRAMES.each_ref().map(|n| n.swap(0, Relaxed)), PROGRAMS.each_ref().map(|n| n.swap(0, Relaxed)), UNKNOWN.load(Relaxed))
+}
+
+fn said(frames: [u64; WHYS], [out, ran, never, unknown]: [u64; 4], which: u64) -> Option<String> {
+    let all: u64 = frames.iter().sum();
+    let of = |why: Why| frames[why as usize];
+    (all > 0).then(|| {
+        let mut line = format!(
+            "the sky: its steady programs rested in {} of {all} frames and ran in {} at their turn, {} behind other work than the frame before had, {} within two seconds of \
+             that, a cut, a pause or a jump of the clock or the weather, {} that were slow, {} before the same work had come {SAME_FOR} times, {} held off or in cutscenes and {} in which \
+             nobody said whether something had jumped; {out} times one was left out and {ran} times not; {never} times one ran that never rests",
+            of(Why::Rests),
+            of(Why::Due),
+            of(Why::Another),
+            of(Why::Calm),
+            of(Why::Slow),
+            of(Why::Soon),
+            of(Why::Held),
+            of(Why::Untold)
+        );
+        if unknown > 0 {
+            line.push_str(&format!(", and {unknown} times one nobody here knows (the last: {which:016x})"));
+        }
+        line
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME_US: u64 = 16_667;
+    const SIZE: [u32; 3] = [32, 32, 1];
+    const QUIET: Told = Told { said_us: u64::MAX, jumped_us: 0 };
+
+    /// What a made-up title has in its pictures: for each program the light of the day it last worked with.
+    struct Title {
+        sky: Sky,
+        frame: u64,
+        jumped_us: u64,
+        pictures: [u32; STEADY.len()],
+        /// The slices of what is done bit by bit, one a frame.
+        slices: [u32; 8],
+    }
+
+    impl Title {
+        /// Long enough at work that it rests.
+        fn at_work() -> Title {
+            let mut title = Title { sky: Sky::new(), frame: 0, jumped_us: 0, pictures: [0; STEADY.len()], slices: [0; 8] };
+            (0..200).for_each(|_| drop(title.frame(0, &[])));
+            assert!(matches!(title.sky.why, Why::Rests | Why::Due));
+            title
+        }
+
+        fn now_us(&self) -> u64 {
+            (self.frame + 1) * FRAME_US
+        }
+
+        /// A frame with this light, and with other programs behind the title's own. Those of `others` that ran.
+        fn frame(&mut self, light: u32, others: &[u64]) -> Vec<u64> {
+            let now_us = self.now_us();
+            self.sky.begins(self.frame, now_us, Told { said_us: now_us, jumped_us: self.jumped_us }, false);
+            for (at, program) in STEADY.iter().enumerate() {
+                if !self.sky.leaves_out(*program, Some(SIZE)) {
+                    self.pictures[at] = light;
+                }
+            }
+            if !self.sky.leaves_out(NEVER[0], Some(SIZE)) {
+                self.slices[self.frame as usize % 8] = light;
+            }
+            let ran = others.iter().copied().filter(|other| !self.sky.leaves_out(*other, Some(SIZE))).collect();
+            self.frame += 1;
+            ran
+        }
+    }
+
+    #[test]
+    fn two_of_three_frames_rest_and_all_of_a_frame_does_the_same() {
+        let mut title = Title::at_work();
+        let whys: Vec<_> = (0..300)
+            .map(|_| {
+                title.frame(0, &[]);
+                title.sky.why
+            })
+            .collect();
+        assert_eq!(whys.iter().filter(|why| **why == Why::Rests).count(), 200);
+        // By its own count: never three in a row, whatever the number of the frame.
+        assert!(whys.windows(3).all(|three| three.contains(&Why::Due)));
+        // In a frame all steady programs are left out or none.
+        for light in 1..40 {
+            let before = title.pictures;
+            title.frame(light, &[]);
+            assert!(title.pictures == before || title.pictures == [light; STEADY.len()]);
+        }
+    }
+
+    /// What the title does once in a while, or nobody here knows, is never left out, in whichever frame it falls.
+    #[test]
+    fn a_program_that_comes_once_in_sixteen_frames_is_never_left_out() {
+        for program in [NEVER[3], 0xdead_beef] {
+            for first in 0..16 {
+                let mut title = Title::at_work();
+                let mut rests = 0;
+                for n in 0..320 {
+                    let others: &[u64] = if n % 16 == first { &[program] } else { &[] };
+                    assert_eq!(title.frame(0, others), others, "{program:x}, frame {n}");
+                    rests += u32::from(title.sky.why == Why::Rests);
+                }
+                // One that is known takes nothing from the others; with one that is not, all of the sky runs.
+                assert!(if NEVER.contains(&program) { rests > 200 } else { rests <= first as u32 + 1 }, "{program:x}: {rests}");
+            }
+        }
+        // And a steady one that comes only now and then is none.
+        let mut sky = Sky::new();
+        for n in 0..400u64 {
+            sky.begins(n, (n + 1) * FRAME_US, Told { said_us: (n + 1) * FRAME_US, jumped_us: 0 }, false);
+            for program in &STEADY[1..] {
+                let _ = sky.leaves_out(*program, Some(SIZE));
+            }
+            assert!(n % 16 != 5 || !sky.leaves_out(STEADY[0], Some(SIZE)), "{n}");
+        }
+    }
+
+    /// A jump of the clock in whichever frame loses nothing: with word of it in time all is new in that frame, with word a frame late in the next, and without any
+    /// word at the next turn. What is done bit by bit is whole after as many frames as it has bits, always.
+    #[test]
+    fn a_jump_in_any_frame_loses_nothing() {
+        for at in 0..12 {
+            for word in [Some(0), Some(1), None] {
+                let mut title = Title::at_work();
+                (0..at).for_each(|_| drop(title.frame(0, &[])));
+                for n in 0..8 {
+                    if word == Some(n) {
+                        title.jumped_us = title.now_us();
+                    }
+                    title.frame(23, &[]);
+                    if n >= word.unwrap_or(u64::from(MOST)) {
+                        assert_eq!(title.pictures, [23; STEADY.len()], "jump behind {at}, word {word:?}, frame {n}");
+                    }
+                }
+                assert_eq!(title.slices, [23; 8], "jump behind {at}, word {word:?}");
+                // Behind a jump it was told of, all runs for two seconds.
+                if word.is_some() {
+                    assert!((0..100).all(|_| {
+                        title.frame(23, &[]);
+                        title.sky.why == Why::Calm
+                    }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_told_runs() {
+        let begins = |change: &dyn Fn(&mut Sky, u64) -> (u64, u64, Told, bool)| {
+            let mut title = Title::at_work();
+            // (From a frame in which all ran on, so that the next would rest.)
+            while title.sky.why != Why::Due {
+                title.frame(0, &[]);
+            }
+            let (frame, now_us, told, held) = change(&mut title.sky, title.frame);
+            title.sky.begins(frame, now_us, told, held);
+            title.sky.why
+        };
+        let now = |frame: u64| (frame + 1) * FRAME_US;
+        let told = |frame: u64| Told { said_us: now(frame), jumped_us: 0 };
+        assert_eq!(begins(&|_, n| (n, now(n), told(n), false)), Why::Rests);
+        assert_eq!(begins(&|_, n| (n, now(n), told(n), true)), Why::Held);
+        assert_eq!(begins(&|_, n| (n, now(n), Told { said_us: 0, jumped_us: 0 }, false)), Why::Untold);
+        assert_eq!(begins(&|_, n| (n, now(n), Told { said_us: now(n) - SAID_US - 1, jumped_us: 0 }, false)), Why::Untold);
+        assert_eq!(begins(&|_, n| (n, now(n), Told { said_us: now(n), jumped_us: now(n) }, false)), Why::Calm);
+        // A frame without the sky's work, a pause, a slow frame.
+        assert_eq!(begins(&|_, n| (n + 1, now(n), told(n), false)), Why::Another);
+        assert_eq!(begins(&|_, n| (n, now(n) + PAUSE_US, QUIET, false)), Why::Calm);
+        assert_eq!(begins(&|_, n| (n, now(n) + SLOW_US - FRAME_US + 1, QUIET, false)), Why::Slow);
+        // One program less in the frame before; one whose size the card says; one more.
+        let less = |sky: &mut Sky, n: u64| {
+            sky.now[3] = NOT;
+            (n, now(n), told(n), false)
+        };
+        let unsaid = |sky: &mut Sky, n: u64| {
+            assert!(!sky.leaves_out(STEADY[0], None));
+            (n, now(n), told(n), false)
+        };
+        let more = |sky: &mut Sky, n: u64| {
+            assert!(!sky.leaves_out(STEADY[0], Some(SIZE)));
+            (n, now(n), told(n), false)
+        };
+        assert_eq!([begins(&less), begins(&unsaid), begins(&more)], [Why::Another; 3]);
+        // Another size runs at once, in a frame at rest too.
+        let mut title = Title::at_work();
+        while title.sky.why != Why::Due {
+            title.frame(0, &[]);
+        }
+        title.sky.begins(title.frame, now(title.frame), told(title.frame), false);
+        assert!(title.sky.why == Why::Rests && !title.sky.leaves_out(STEADY[0], Some([64, 64, 1])) && title.sky.leaves_out(STEADY[1], Some(SIZE)));
+    }
+
+    #[test]
+    fn another_weather_is_a_jump_and_its_own_way_is_none() {
+        let sunny = Weather { kinds: [3, 4], blend: 0.5, forced: -1 };
+        assert!(!another(&sunny, &sunny) && !another(&sunny, &Weather { blend: 0.5005, ..sunny }));
+        for other in [Weather { kinds: [4, 4], ..sunny }, Weather { kinds: [3, 7], ..sunny }, Weather { forced: 7, ..sunny }, Weather { blend: 0.9, ..sunny }, Weather { blend: f32::NAN, ..sunny }] {
+            assert!(another(&sunny, &other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn every_program_stands_in_one_list_and_the_line_says_all() {
+        assert!(STEADY.iter().all(|program| !NEVER.contains(program)));
+        assert!(STEADY.iter().chain(&NEVER).enumerate().all(|(at, program)| STEADY.iter().chain(&NEVER).skip(at + 1).all(|other| other != program)));
+        assert_eq!(said([0; WHYS], [0; 4], 0), None);
+        let line = said([1, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11, 0], 0).unwrap();
+        assert!(line.contains("rested in 8 of 36 frames and ran in 1 at their turn") && line.contains("9 times one was left out and 10 times not") && !line.contains("nobody here knows"), "{line}");
+        assert!(said([1; WHYS], [0, 0, 0, 2], 0xdead).unwrap().ends_with("2 times one nobody here knows (the last: 000000000000dead)"));
+    }
+}

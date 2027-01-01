@@ -1300,6 +1300,12 @@ pub(crate) fn set_strength_option(key: &str, percent: f32) -> Result<PathBuf, St
     keep(key, &strength::text(now))
 }
 
+/// How a pad's sticks and triggers answer ([`xiaohu_native_input::sticks`]).
+pub(crate) fn set_stick_option(key: &str, value: &str) -> Result<PathBuf, String> {
+    let kept = xiaohu_native_input::sticks::set(key, value).ok_or_else(|| format!("{key} = {value}"))?;
+    keep(key, &kept)
+}
+
 pub(crate) fn set_vibration_option(key: &str, value: &str) -> Result<PathBuf, String> {
     if let Some(source) = vibration::source_of(key) {
         let on = vibration::parse_switch(value).ok_or_else(|| format!("{key} = {value}"))?;

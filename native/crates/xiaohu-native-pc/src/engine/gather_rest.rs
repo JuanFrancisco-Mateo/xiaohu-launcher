@@ -16,14 +16,24 @@
 //! more than in the frame before. A frame that brings more, or comes with a jolt, is traced at once, and those behind it; a cut, a jump of the clock and
 //! history the title throws away stop every rest for two seconds as before. In play the strict rule never rests (a drive on foot: 300 of 300 frames traced).
 //!
+//! **While the view turns a little** (`XIAOHU_NATIVE_PC_REST_TURN=1`, the part `rest_turn`; off by itself until a run and a film have shown it): this alone, not the
+//! reflections, rests by [`TURN`]: what the frames at rest bring new at an edge together stays within what our program looks around for, and the next
+//! traced frame begins anew there, for a point without an earlier light keeps none of what it was lent.
+//!
+//! **Without ray tracing** (`XIAOHU_NATIVE_PC_GATHER_REST_RAYLESS=1` beside the switch above, the part `gather_rest_rayless`; off by itself, a trial). The
+//! title runs these passes there as well: of those that rest, the gather and the filter alone take 1.2 ms of an RTX 4070's 22 with 2560x1440 drawn (run
+//! `opus-hitsrest-gpu`, 1 Jan 2027). Their rays find nothing, and `raise` of ours writes over the light in every frame, also in one that
+//! rests (`render/estimate.rs` follows the last step, which runs). What a rest leaves a frame old is what rough things reflect of the probes' light. Not
+//! beside what tells the sky by the engine's own light (`XIAOHU_NATIVE_REFLECT_SKY`, `XIAOHU_NATIVE_SKY_LIGHT`): in a frame at rest that would be ours.
+//!
 //! The places in the engine and the way are taken over from another project (`native/NOTICE.md`).
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
 
 use xiaohu_native_game::hooks::Function;
 
-use super::parts::{GATHER_REST, REST_WALK};
+use super::beats::{self, Who};
+use super::parts::{GATHER_REST, GATHER_REST_RAYLESS, REFLECT_SKY, REST_TURN, REST_WALK, SKY_LIGHT};
 use super::probe_rest::{Beat, CAMERA, CAMERA_IN_USE, CAMERAS, CUT, Change, RAYS, STEPS, Step, TIME_JUMPS, Title, leads};
 use crate::render::gather_rest as passes;
 
@@ -108,14 +118,20 @@ pub(super) struct Rule {
     settles: u32,
     /// So much more may be new than in the frame before: more is a jolt, and counts as a turn.
     uneven: f32,
+    /// So much may be new since the last traced frame, all frames at rest behind it taken together: with more this one is traced, and nothing settles.
+    together: f32,
 }
 
 /// The usual rule: what the title's 16-frame mean wants when a sharp edge comes in, and what [`super::mirror_rest`] keeps by itself.
-pub(super) const STRICT: Rule = Rule { unseen: UNSEEN, settles: SETTLES, uneven: f32::INFINITY };
+pub(super) const STRICT: Rule = Rule { unseen: UNSEEN, settles: SETTLES, uneven: f32::INFINITY, together: f32::INFINITY };
 /// For a drive (`XIAOHU_NATIVE_PC_REST_DRIVE=1`, off by itself; diffuse light alone): up to 0.8 % new at an edge (under half the 32-pixel search of the
 /// rested shader, and still under half across two rested frames at 90 fps), keeping [`NEAR`] at 5 m so parked cars and walls at 3 to 5 m do not smear on a
 /// sideways slide, and a 4-frame pause behind a fast turn.
-const DRIVE: Rule = Rule { unseen: 0.008, settles: 4, uneven: f32::INFINITY };
+const DRIVE: Rule = Rule { unseen: 0.008, settles: 4, uneven: f32::INFINITY, together: f32::INFINITY };
+/// While the view turns a little ([`REST_TURN`]; the light around alone): 1.5 % of the picture, 26 of 1704 drawn pixels, where the rested shader looks for a
+/// light up to 32 pixels off. At 60 frames a second that is a turn of some 45 degrees a second ([`STRICT`]: 8, [`DRIVE`]: 25). It holds for all frames at rest
+/// in a row together, so a higher frame rate does not widen the strip.
+const TURN: Rule = Rule { unseen: 0.015, settles: 4, uneven: f32::INFINITY, together: 0.015 };
 /// At a walk ([`REST_WALK`]): the share of the picture that may be new at an edge in a frame for the light around (as [`DRIVE`]'s, by the same reckoning:
 /// 6.8 of 1704 drawn pixels a frame, under half of the rested shader's search over two frames), and what the reflections take of it: they are shown where
 /// the surface went, not where what it mirrors did, so less has to do for them. `XIAOHU_NATIVE_PC_REST_WALK_EDGE=<0.0025 to 0.02>` says another share.
@@ -128,7 +144,7 @@ const MIRRORS_TAKE: f32 = 0.625;
 pub(super) fn walk_rule(said: Option<f32>, mirrors: bool) -> Rule {
     let edge = said.filter(|share| share.is_finite()).unwrap_or(WALK_EDGE).clamp(UNSEEN, 0.02);
     let unseen = if mirrors { (edge * MIRRORS_TAKE).max(UNSEEN) } else { edge };
-    Rule { unseen, settles: if mirrors { 6 } else { 4 }, uneven: 0.5 * unseen }
+    Rule { unseen, settles: if mirrors { 6 } else { 4 }, uneven: 0.5 * unseen, together: f32::INFINITY }
 }
 
 /// Whether the rests go on at a walk just now ([`REST_WALK`]), and then by which rule. Asked only where a rest is in place.
@@ -136,6 +152,12 @@ pub(super) fn walk(mirrors: bool) -> Option<Rule> {
     static SAID: OnceLock<Option<f32>> = OnceLock::new();
     REST_WALK.on().then(|| walk_rule(*SAID.get_or_init(|| std::env::var(WALK_EDGE_NAME).ok().and_then(|share| share.trim().parse().ok())), mirrors))
 }
+
+/// Whether the light around goes on resting while the view turns a little just now ([`REST_TURN`]), and then by which rule.
+fn turn() -> Option<Rule> {
+    REST_TURN.on().then_some(TURN)
+}
+
 const REST_DRIVE: &str = "XIAOHU_NATIVE_PC_REST_DRIVE";
 
 fn rule_of(drive: bool) -> Rule {
@@ -160,7 +182,7 @@ fn dot(a: Axis, b: Axis) -> f32 {
 }
 
 #[derive(Clone, Copy)]
-struct Eye {
+pub(super) struct Eye {
     axes: [Axis; 3],
     place: Axis,
     half: [f32; 2],
@@ -171,7 +193,7 @@ impl Eye {
     ///
     /// # Safety
     /// On the thread of the title's update.
-    unsafe fn of(title: Title) -> Option<Eye> {
+    pub(super) unsafe fn of(title: Title) -> Option<Eye> {
         // SAFETY: by contract; the camera in use of the title's two.
         let ([right, up, back, place], [_, _, degrees, aspect]) = unsafe {
             let camera = CAMERAS + (title.read::<u32>(CAMERA_IN_USE) & 1) as usize * CAMERA;
@@ -185,7 +207,7 @@ impl Eye {
     }
 
     /// How much of this eye's picture, at its edge and so far off, `other` did not see: 0, or the share of the picture (1: nothing of it was seen).
-    fn unseen_by(&self, other: &Eye, far: f32) -> f32 {
+    pub(super) fn unseen_by(&self, other: &Eye, far: f32) -> f32 {
         let unseen = |[x, y]: [f32; 2]| {
             let from_it: Axis = std::array::from_fn(|n| {
                 let ray = x * self.half[0] * self.axes[0][n] + y * self.half[1] * self.axes[1][n] - self.axes[2][n];
@@ -207,11 +229,13 @@ struct View {
     /// How much of the last frame's picture was new at an edge (1 where there was no camera before it), and whether there were two cameras to tell by.
     unseen: f32,
     told: bool,
+    /// What the frames since the last traced one brought new, added up.
+    carried: f32,
 }
 
 impl View {
     const fn new() -> View {
-        View { before: None, settles_in: 0, strict_in: 0, unseen: 0.0, told: false }
+        View { before: None, settles_in: 0, strict_in: 0, unseen: 0.0, told: false, carried: 0.0 }
     }
 
     /// A frame with this eye: whether the view turns or has turned just now, by `rule`.
@@ -224,7 +248,17 @@ impl View {
         let grew = unseen - std::mem::replace(&mut self.unseen, unseen);
         self.strict_in = if unseen > STRICT.unseen { STRICT.settles } else { self.strict_in.saturating_sub(1) };
         self.settles_in = if unseen > rule.unseen || grew > rule.uneven { rule.settles } else { self.settles_in.saturating_sub(1) };
-        self.settles_in > 0
+        if self.settles_in > 0 {
+            self.traced();
+            return true;
+        }
+        self.carried += unseen;
+        self.carried > rule.together
+    }
+
+    /// The frame is traced: what is new is counted from here on.
+    fn traced(&mut self) {
+        self.carried = 0.0;
     }
 
     #[cfg(test)]
@@ -278,10 +312,12 @@ unsafe fn frame(title: Title) {
     // SAFETY: by contract.
     let (step, wider, unseen) = unsafe {
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        let step = state.frame(title, GATHER_REST.works(), refused || !ready, (COUNT, APART), walk(false).unwrap_or_else(rule));
+        let rayless = may_rest_without_rays(GATHER_REST_RAYLESS.on(), REFLECT_SKY.is_in_place() || SKY_LIGHT.is_in_place());
+        let step = state.frame(title, GATHER_REST.works(), refused || !ready, (COUNT, APART), walk(false).or_else(turn).unwrap_or_else(rule), [rayless, beats::common()]);
         (step, state.rested_wider(), state.unseen())
     };
     passes::frame(step == Step::Rests);
+    beats::chose(Who::Gather, step);
     FRAMES[step as usize].fetch_add(1, Relaxed);
     if let Some(unseen) = unseen {
         let millionths = (unseen * 1e6) as u64;
@@ -290,6 +326,18 @@ unsafe fn frame(title: Title) {
         EDGE[2].fetch_max(millionths, Relaxed);
     }
     EDGE[3].fetch_add(wider.into(), Relaxed);
+}
+
+/// Whether the light around may rest in a run without ray tracing: where its own part says so, and nothing of ours tells the sky by the light these
+/// passes leave (in a frame at rest that is the light we wrote ourselves the frame before).
+fn may_rest_without_rays(asked: bool, sky_is_told: bool) -> bool {
+    asked && !sky_is_told
+}
+
+/// Whether what the title keeps of the frames before counts as new: behind a cut or a jump of the clock, and without rays, unless `rayless` says that a
+/// run without them may rest.
+fn begins_anew(cut: bool, jumps: bool, rays: bool, rayless: bool) -> bool {
+    cut || jumps || !(rays || rayless)
 }
 
 impl State {
@@ -309,18 +357,21 @@ impl State {
     }
 
     /// Whether the frame rests, and its number. `refuses`: what the title keeps of the frames before is not to be used, or nothing can rest. `count`: where the
-    /// title counts, and how far off a frame at rest is. `rule`: how much new edge starts a pause and how long that lasts.
+    /// title counts, and how far off a frame at rest is. `rule`: how much new edge starts a pause and how long that lasts. `rayless`: without ray tracing
+    /// it may rest too ([`may_rest_without_rays`]). `common`: its turns lie in the period that all share ([`beats`]).
     ///
     /// # Safety
     /// On the thread of the title's update, before the title counts the frame.
-    pub(super) unsafe fn frame(&mut self, title: Title, works: bool, refuses: bool, (count, apart): (usize, u32), rule: Rule) -> Step {
-        static BEGAN: OnceLock<Instant> = OnceLock::new();
-        let now_us = BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64;
+    pub(super) unsafe fn frame(&mut self, title: Title, works: bool, refuses: bool, (count, apart): (usize, u32), rule: Rule, [rayless, common]: [bool; 2]) -> Step {
+        let now_us = beats::now_us();
         // SAFETY: by contract; questions the title asks there itself, and its own data.
-        let (anew, eye, counted) = unsafe { (title.says(CUT) || title.says(TIME_JUMPS) || !title.says(RAYS), Eye::of(title), title.read::<u32>(count)) };
+        let (anew, eye, counted) = unsafe { (begins_anew(title.says(CUT), title.says(TIME_JUMPS), title.says(RAYS), rayless), Eye::of(title), title.read::<u32>(count)) };
         self.beat.frame(now_us, anew || refuses);
         let turns = self.view.turns_by(eye, rule);
-        let step = self.beat.choose(now_us, works && !crate::script_watch::cutscene_plays(), Change::Nothing, turns);
+        let step = self.beat.choose_in(now_us, works && !crate::script_watch::cutscene_plays(), Change::Nothing, turns, common);
+        if step != Step::Rests {
+            self.view.traced();
+        }
         self.wider = step == Step::Rests && self.view.strict_in > 0;
         let before = self.counted.before(counted, step == Step::Rests, apart);
         if before != counted {
@@ -383,9 +434,28 @@ pub(super) unsafe fn install(base: usize) {
     }
 }
 
+/// An eye that looks along `yaw` (degrees) from `place`, with the title's axes: for the tests here and of [`super::fog_trails`].
+#[cfg(test)]
+pub(super) fn looking(yaw: f32, place: Axis) -> Eye {
+    let (sine, cosine) = yaw.to_radians().sin_cos();
+    let high = 21.5f32.to_radians().tan();
+    Eye { axes: [[sine, -cosine, 0.0], [0.0, 0.0, 1.0], [-cosine, -sine, 0.0]], place, half: [high * 16.0 / 9.0, high] }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_rays_nothing_rests_unless_its_own_part_says_so_and_nobody_tells_the_sky_by_that_light() {
+        // As ever: a cut, a jump of the clock and a run without rays begin anew.
+        assert_eq!([begins_anew(false, false, true, false), begins_anew(true, false, true, false), begins_anew(false, true, true, false)], [false, true, true]);
+        assert!(begins_anew(false, false, false, false));
+        // With the part a run without rays is as one with them, and a cut stays a cut.
+        assert!(!begins_anew(false, false, false, true) && begins_anew(true, false, false, true) && begins_anew(false, true, false, true));
+        assert!(!begins_anew(false, false, true, true));
+        assert_eq!([may_rest_without_rays(false, false), may_rest_without_rays(true, false), may_rest_without_rays(true, true)], [false, true, false]);
+    }
 
     /// The title's own step behind ours: one more, in 5 bits or in 16.
     #[test]
@@ -409,11 +479,8 @@ mod tests {
         }
     }
 
-    /// An eye that looks along `yaw` (degrees) from `place`, with the title's axes.
     fn eye(yaw: f32, place: Axis) -> Option<Eye> {
-        let (sine, cosine) = yaw.to_radians().sin_cos();
-        let high = 21.5f32.to_radians().tan();
-        Some(Eye { axes: [[sine, -cosine, 0.0], [0.0, 0.0, 1.0], [-cosine, -sine, 0.0]], place, half: [high * 16.0 / 9.0, high] })
+        Some(looking(yaw, place))
     }
 
     fn still(yaw: f32) -> View {
@@ -492,6 +559,41 @@ mod tests {
         assert!(STRICT.uneven.is_infinite() && DRIVE.uneven.is_infinite());
         assert_eq!(edge_said(0, 5, 5, 5), "");
         assert_eq!(edge_said(4, 16_000, 9_000, 3), "; a frame brought 0.40 % of the picture new at an edge, 0.90 at the most; 3 rested by a wider rule alone");
+    }
+
+    #[test]
+    fn while_the_view_turns_a_little_the_light_rests_and_its_strip_never_adds_up() {
+        // 45 degrees a second at 60 frames a second, 1.4 % a frame: one frame rests, and with a second one it would be too much.
+        let mut view = still_by(0.0, TURN);
+        for n in 1..60 {
+            let turns = view.turns_by(eye(0.75 * n as f32, [0.0; 3]), TURN);
+            assert_eq!(turns, n % 2 == 0, "frame {n}: {}", view.unseen);
+            if turns {
+                view.traced();
+            }
+        }
+        // The same turn at 120: two rest before one is traced, and by the others' rules nothing adds up.
+        let mut view = still_by(0.0, TURN);
+        let mut in_a_row = (0, 0);
+        for n in 1..120 {
+            let turns = view.turns_by(eye(0.375 * n as f32, [0.0; 3]), TURN);
+            in_a_row.0 = if turns { 0 } else { in_a_row.0 + 1 };
+            in_a_row.1 = in_a_row.1.max(in_a_row.0);
+            if turns {
+                view.traced();
+            }
+        }
+        assert_eq!(in_a_row.1, 2);
+        assert!([STRICT, DRIVE, walk_rule(None, false), walk_rule(None, true)].iter().all(|rule| rule.together.is_infinite()));
+        // Looking around with 60 degrees a second is traced in every frame, and in those behind it.
+        let mut view = still_by(20.0, TURN);
+        assert!((1..30).all(|n| view.turns_by(eye(20.0 + n as f32, [0.0; 3]), TURN)));
+        let later: Vec<bool> = (0..TURN.settles + 2).map(|_| view.turns_by(eye(49.0, [0.0; 3]), TURN)).collect();
+        assert_eq!(later.iter().filter(|turns| **turns).count() as u32, TURN.settles - 1);
+        // So is a slide of 12 m/s along a wall 5 m off, as the bench's camera has it, and a frame without a camera.
+        let mut view = still_by(0.0, TURN);
+        assert!((1..30).all(|n| view.turns_by(eye(0.0, [0.0, -0.25 * n as f32, 0.0]), TURN)));
+        assert!(view.turns_by(None, TURN));
     }
 
     fn still_by(yaw: f32, rule: Rule) -> View {

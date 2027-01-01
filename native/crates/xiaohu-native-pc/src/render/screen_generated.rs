@@ -681,6 +681,7 @@ impl State {
         // (Reflex counts the engine's frames: this is where one is handed over.)
         let marked = reflex::present_begin();
         super::super::lead::whole(marked);
+        super::super::gaps::whole();
         let made = frame.made;
         self.generated.pace.plan(frame, each, made);
         if let Some([frames, pictures]) = self.generated.pace.left_out(Instant::now()) {

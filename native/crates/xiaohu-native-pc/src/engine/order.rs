@@ -39,6 +39,13 @@
 //! cores (six fast and eight slow have twenty usable processors) workers still look on and there are eight recording threads, so it stays off by itself there.
 //! It never stands as high as a long one: with 12 fast processors or fewer it goes no higher than the engine's workers do there.
 //!
+//! `XIAOHU_NATIVE_PC_SHORT_FIRST=1` (off until it is measured; the part `short_first`): the same on a PC where that switch is not on, and able to take turns.
+//! With sixteen processors the thirteen workers and eight recording threads are more than there are, and the workers stand higher. In four city drives on a
+//! quiet Ryzen 7 9800X3D (1 Jan 2027, 66 stretches of 300 frames) the recording of the slowest hundredth of the frames ended 1.6 ms behind the middle one's
+//! while the game's own threads had less than 8 processors, and 4.3 ms with more than 12.5, as where much is streamed; the slowest frames were 3.8 and
+//! 6.9 ms over the middle one. On a busy PC short jobs (the last effects, the interface, the sun's far shadows) ended some 45 of 100 frames.
+//! That those threads were pushed off their processors is reckoned from this; no log has it.
+//!
 //! `XIAOHU_NATIVE_PC_FULL_PC=1` (off; the part `full_pc`): so does it where short jobs do not go first all the time, while other programs leave no processor free
 //! (`render/meanwhile.rs`: over some twenty frames less than one was idle, and others had one or more). Then a short job's thread, which stands where theirs
 //! do, waits until Windows takes one of them off: a player's log had one or two frames of a hundred whose recording took 31 ms, not 9. Where short jobs go
@@ -77,7 +84,7 @@ use std::time::{Duration, Instant};
 
 use super::light_halves::{self, Half};
 use super::own_core;
-use super::parts::{FAST_CORES, FULL_PC, OWN_CORE, TAIL_FIRST};
+use super::parts::{FAST_CORES, FULL_PC, OWN_CORE, SHORT_FIRST, TAIL_FIRST};
 use crate::system::cores;
 use xiaohu_native_game::hooks::{Hooks, PhaseRing};
 use windows::Win32::System::Threading::{
@@ -225,6 +232,8 @@ struct State {
     half: unsafe fn(usize) -> Option<Half>,
     /// Whether [`TAIL_FIRST`] works just now.
     tail: fn() -> bool,
+    /// Whether short jobs go before the engine's other threads now ([`short_ones_now`]; a test says so itself).
+    short: fn() -> bool,
     others: AtomicU32,
     work: AtomicU32,
     /// Where there are slow cores, of the lighting since the last line: how often it was on a fast one at both ends and what that took (microseconds), and the
@@ -441,6 +450,11 @@ fn pc_full() -> bool {
     FULL_PC.is_in_place() && crate::render::pc_is_full()
 }
 
+/// Whether whoever records a short job goes before the engine's other threads just now: all the time, by [`SHORT_FIRST`], or while the PC is full.
+fn short_ones_now() -> bool {
+    short_ones_too() || (SHORT_FIRST.is_in_place() && SHORT_FIRST.works()) || (FULL_PC.works() && pc_full())
+}
+
 /// Whether short recording jobs go higher only because this process has twelve usable processors or fewer (not on Wine).
 pub(super) fn short_jobs_by_few() -> bool {
     STATE.get().is_some_and(|s| s.on) && std::env::var_os(SHORT_JOBS_SWITCH).is_none() && xiaohu_native_core::few::twelve_or_fewer()
@@ -488,6 +502,7 @@ impl State {
             halves: Default::default(),
             half: light_halves::which,
             tail: || TAIL_FIRST.on(),
+            short: short_ones_now,
             others: AtomicU32::new(0),
             work: AtomicU32::new(0),
             lit_on: Default::default(),
@@ -664,7 +679,7 @@ impl State {
         let own = match stands_for >= self.long {
             _ if !self.on => None,
             true => raise(above_the_rest()),
-            false if short_ones_too() || (FULL_PC.works() && pc_full()) => raise(rank_of_short(above_the_rest())),
+            false if (self.short)() => raise(rank_of_short(above_the_rest())),
             false => None,
         };
         // (Behind the rank: with it the thread need not stand in line there behind the engine's workers.)
@@ -939,6 +954,13 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
             OWN_CORE.is_there("the lighting is recorded on a core of its own where it is the last job of a frame");
         } else {
             OWN_CORE.is_not("this processor's cores have one thread each");
+        }
+    }
+    if on && SHORT_FIRST.wanted() {
+        if short_ones_too() {
+            SHORT_FIRST.is_not("whoever records a short job goes before the others here all the time");
+        } else {
+            SHORT_FIRST.is_there("whoever records a short job stands as high as the engine's workers, not below them");
         }
     }
     if on && FULL_PC.wanted() {
@@ -1450,6 +1472,28 @@ mod tests {
         let off = Ring::new(0, false);
         off.takes(&[(1, LONG)]);
         assert_eq!(off.state.record(Took { kind: 1, ahead: false }, None, rank), own);
+    }
+
+    #[test]
+    fn a_short_job_goes_before_others_when_it_is_to_and_never_as_high_as_a_long_one() {
+        // SAFETY: the thread's own.
+        let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let own = rank();
+        let mut ring = Ring::new(0, true);
+        ring.takes(&[(1, LONG), (2, LONG - 1)]);
+        let took = |kind| Took { kind, ahead: false };
+        ring.state.short = || true;
+        let short = ring.state.record(took(2), None, rank);
+        assert_eq!((short, rank()), (rank_of_short(above_the_rest()).0, own), "raised as long as it is recorded");
+        assert!(ring.state.record(took(1), None, rank) > short);
+        // Held off for its turn.
+        ring.state.short = || false;
+        assert_eq!((ring.state.record(took(2), None, rank), rank()), (own, own));
+        // In the engine's order nobody is raised, whatever a part says.
+        let mut off = Ring::new(0, false);
+        off.takes(&[(2, LONG - 1)]);
+        off.state.short = || true;
+        assert_eq!(off.state.record(took(2), None, rank), own);
     }
 
     #[test]

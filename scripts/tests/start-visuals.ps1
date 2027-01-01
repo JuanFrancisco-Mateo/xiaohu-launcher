@@ -378,6 +378,27 @@ try {
     $saw = @((& $of 'AMD Radeon RX 5700 XT' 8176 $rtx4070), (& $of 'AMD Radeon RX 7600' 8176 $rtx4070), (& $of 'NVIDIA GeForce GTX 1080' 8192 $rx7800), (& $of 'AMD Radeon RX 5700 XT' 8176 $rtx4070 12010),
         (& $of 'NVIDIA GeForce RTX 4070' 12282 $null), (& $of 'NVIDIA GeForce GTX 1080' 8192 $null), (& $of '' 0 $null))
     Test-That (($saw -join ' ') -ceq '1/12282/67 1/12282/67 1/16368/58 1/12010/67 1/12282/67 0/8192/58 1/0/58') "60 fps goes by the card Native draws with ($($saw -join ' '))"
+    # The same for what it says of this PC: the player's files, his own rows beside it, and the size of the picture go into it. (A row that is his is drawn as he has it.)
+    foreach ($n in 'Get-SixtySize', 'Get-SixtyPlanHere', 'Get-NativeScaleShown', 'Get-SixtyLabels') { . ([scriptblock]::Create($gui.Find({ param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }
+    & {
+        function Get-FullPlays { '' }
+        function Get-ProStart { $null }
+        function Get-PlayScalePercent { 67 }
+        function Get-NativePlace { $script:sixtyPlace }
+        function Get-NativeKeptScale { '' }
+        $script:sixtyPlace = @{ Title = (Join-Path $root 'sixty-here'); Trouble = ''; ClassicIni = '' }; $script:Engine = 'native'; $script:OwnScale = $null; $script:KeptScale = $null; $script:CardMBSeen = [int64]0
+        [void][IO.Directory]::CreateDirectory($script:sixtyPlace.Title)
+        [IO.File]::WriteAllText((Join-Path $script:sixtyPlace.Title 'settings.ini'), "resolution = 3840x2160`r`nupscaler_mode = quality`r`nray_tracing = hardware`r`nray_reconstruction = on`r`ndlss_preset = e`r`n")
+        $script:Readings = @{ GpuName = 'NVIDIA GeForce RTX 3060 Ti'; CardMB = [int64]8024; NativeRadeon = $false; NativeCard = @{ Name = 'NVIDIA GeForce RTX 3060 Ti'; MB = [int64]8024 } }
+        $here = foreach ($mine in '', 'rays', 'rays,scale') {
+            [IO.File]::WriteAllText((Join-Path $script:sixtyPlace.Title 'menu_style.ini'), "fps60 = 1`r`n$(if ($mine) { "fps60_mine = $mine`r`n" })")
+            $h = Get-SixtyPlanHere; $s = Get-NativeScaleShown
+            "$($h.Plan.Sets -join '+')/$($h.Plan.Percent)/$($h.Plan.Hope)/$($h.Mine -join '+')/$($h.Model)/$($s.Percent)$(if ($s.Held) { 'held' })"
+        }
+        Test-That (($here -join ' ') -ceq 'size+far+rays+rr/50/no//e/50held size+far+rr/50/no/rays/e/50held far+rr/67/no/rays+scale/e/67') "60 fps: what it does on this PC goes by the player's files and his own rows ($($here -join ' '))"
+    }
+    # A row changed in the launcher beside it becomes the player's own, and a click on "60 fps" itself is none of those.
+    Test-That ($guiText.Contains('-not $Choices.Contains(''fps60'')') -and $guiText.Contains('(Add-NativeSixtyMine (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) @($Choices.Keys)')) '60 fps: a row changed in the window is handed on as the player''s own'
     Test-That ([regex]::Matches($guiText, 'New-F1SettingsModel \$script:F1Schema ').Count -eq [regex]::Matches($guiText, 'New-F1SettingsModel \$script:F1Schema [^\r\n]* -SixtyGpu \(Get-SixtyGpu\)').Count -and $guiText.Contains('$o.NativeCard = Get-NativeOtherCard $natPc $o.GpuName')) 'the row in Settings and what is read of this PC go by it too'
     $script:Readings = $readingsWas
     # Verify all 11 locale files have every reused key non-empty.

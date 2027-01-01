@@ -24,14 +24,19 @@ fn of_xiaohu_natives_controls(item: Item) -> bool {
     }
 }
 
+/// A row of the sticks' answer while its switch is off (`XIAOHU_NATIVE_STICKS`): it would change nothing.
+fn of_sticks_that_are_off(item: Item) -> bool {
+    matches!(item, Item::Start(i) if xiaohu_native_input::sticks::is(extra::STARTS[i].key)) && !xiaohu_native_input::sticks::on()
+}
+
 /// Whether the menu leaves the row out unless somebody looks for it: with TrueKeys, those of Xiaohu Native's own controls.
 pub(in crate::panels::f1) fn left_out(item: Item) -> bool {
-    xiaohu_native_input::truekeys::on() && of_xiaohu_natives_controls(item)
+    of_sticks_that_are_off(item) || xiaohu_native_input::truekeys::on() && of_xiaohu_natives_controls(item)
 }
 
 /// Rows of the menu's own file that do what they say here: the menu's own, the figures of F9, and the mouse's.
 const WORKS: &[&str] =
-    &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "picture_preset", "sensitivity", "invert_y", "vehicle_auto_center", "gas_rise", "cutscene_gate", "fg_keep_full", "fg_room", "fg_few_real_warn", "cutscene_bars", "view_notice", "view_key", "quiet_behind", "building_notice", "lt_strength", "rt_strength",
+    &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "menu_opens", "picture_preset", "sensitivity", "invert_y", "vehicle_auto_center", "gas_rise", "cutscene_gate", "fg_keep_full", "fg_room", "fg_few_real_warn", "cutscene_bars", "view_notice", "view_key", "quiet_behind", "building_notice", "lt_strength", "rt_strength",
       "strength_step", "trigger_vibration_strength", "preload_workers", "ultrawide", "ultrawide_scale"];
 
 /// Rows whose question this program does not have: what it always does.
@@ -73,6 +78,9 @@ fn why(row: &str) -> &'static str {
 /// Why a row does nothing in this program yet; none for one that works. The menu shows such a row dim, with this in place of its help, and changes
 /// nothing.
 pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static str> {
+    if of_sticks_that_are_off(item) {
+        return Some(LATER);
+    }
     if left_out(item) {
         return Some(TRUEKEYS);
     }
@@ -88,6 +96,9 @@ pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static
         Item::Restart(_) | Item::ExportSave | Item::ImportSave | Item::AddPlayer | Item::SwitchPlayer | Item::ZipLogs | Item::Benchmark | Item::Tune => true,
         Item::See | Item::Text | Item::Console | Item::KeyboardDriving | Item::Profile | Item::ResetControls | Item::ResetAll => true,
         Item::AutoDetect => true,
+        // (Each as the row it stands for.)
+        Item::Sharp | Item::Way | Item::Rays => return super::super::look::front::real(s, item).map_or(Some(LATER), |real| not_ready(s, real)),
+        Item::Screen | Item::ToFront | Item::AllSettings => true,
         Item::MyProfiles => true,
         Item::Close | Item::SaveQuit | Item::SaveNow => true,
         Item::Mods(_) | Item::Mod(_) | Item::ModAdd | Item::ModAddFolder | Item::ModOpen | Item::ModTextures | Item::ModCost | Item::ModCompare => true,
@@ -100,7 +111,7 @@ pub(in crate::panels::f1) fn start(row: &str) -> bool {
     if row == "shorter_waits" && !super::begin::waits_fit() {
         return false;
     }
-    !lighting::locked(row) && (row != "fps60" || super::begin::sixty_fits()) && (WORKS.contains(&row) || row.starts_with("vibration_") || super::at_once::is(row) || super::begin::has(row) || super::ours::is(row))
+    !lighting::locked(row) && (row != "fps60" || super::begin::sixty_fits()) && (WORKS.contains(&row) || row.starts_with("vibration_") || xiaohu_native_input::sticks::is(row) || super::at_once::is(row) || super::begin::has(row) || super::ours::is(row))
 }
 
 #[cfg(test)]
@@ -113,6 +124,25 @@ mod tests {
         assert_eq!(row.values[0].0, "0");
         assert!(start("vibration_gunfire"));
         assert_eq!(xiaohu_native_input::vibration::source_of("vibration_gunfire"), Some(xiaohu_native_input::vibration::Source::Gunfire));
+    }
+
+    /// Each has its row and its texts, its first value is the usual one, and every value is one the pad's part takes as it stands.
+    #[test]
+    fn the_sticks_rows_are_there_and_say_what_the_pads_part_knows() {
+        use xiaohu_native_input::sticks;
+        let rows: Vec<_> = extra::STARTS.iter().filter(|s| sticks::is(s.key)).collect();
+        assert_eq!(rows.len(), 7);
+        for row in rows {
+            assert!(start(row.key) && !extra::from_next_start(row.key), "{}", row.key);
+            assert_eq!(sticks::now(row.key).as_deref(), Some(row.values[0].0), "{}", row.key);
+            for (value, _) in row.values.iter().rev() {
+                assert_eq!(sticks::set(row.key, value).as_deref(), Some(*value), "{}", row.key);
+            }
+            for what in ["label", "about"] {
+                let text = format!("look.start.{}.{what}", row.key);
+                assert!(xiaohu_native_core::i18n::lookup(&text).is_some(), "{text}");
+            }
+        }
     }
 
     #[test]

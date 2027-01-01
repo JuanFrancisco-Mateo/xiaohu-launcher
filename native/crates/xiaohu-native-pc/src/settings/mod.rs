@@ -14,9 +14,11 @@ mod controller;
 mod file;
 mod flare_floor;
 mod handheld;
+mod level_bias;
 mod optimised;
 pub(crate) mod shape;
 mod sooner;
+pub(crate) mod tries;
 
 pub use classic::begin as begin_with_classics;
 pub(crate) use classic::{Held, console_instead, held, is_small};
@@ -29,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use xiaohu_native_core::patience::Patience;
 use xiaohu_native_game::hooks::SettingsManager;
-use xiaohu_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, anothers_value, size, size_of, value_today};
+use xiaohu_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, REFLEX_OFF_ONCE, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, anothers_value, size, size_of, value_today};
 
 use crate::engine;
 
@@ -198,6 +200,9 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             n @ 1..=6 => Some(f64::from(n.max(2) - 1)),
             _ => None,
         },
+        // (The plain words for the model without rays: one lighter or heavier than the card's own, `render/dlss.rs`.)
+        Target::DlssPreset if word == "faster" => Some(f64::from(crate::render::dlss::FASTER)),
+        Target::DlssPreset if word == "sharper" => Some(f64::from(crate::render::dlss::SHARPER)),
         // (A letter or its number, also of models the menu does not have; 0: the library's own choice.)
         Target::DlssPreset | Target::RrPreset => match (text.parse::<u32>(), word.as_bytes()) {
             (Ok(n @ 0..=15), _) => Some(f64::from(n)),
@@ -239,7 +244,9 @@ const OWN: &str = "own";
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     let of_classic = xiaohu_native_core::classic::carried();
     let here = classic::Here { cards: &crate::render::card_names, saves: &|| classic::a_save_is_there(path) };
-    let from_classic = |def: &Setting| of_classic.setting(def.key).and_then(|word| classic::value(def, word, &here));
+    let chosen = std::env::var(CHOSEN_FOR_NATIVE).ok();
+    let counts = |def: &Setting| def.target != Target::Reflex || reflex_chosen_for_native(chosen.as_deref());
+    let from_classic = |def: &Setting| of_classic.setting(def.key).filter(|_| counts(def)).and_then(|word| classic::value(def, word, &here));
     let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), classic: from_classic(def), by_mode: of_classic.is_by_mode(def.key), alone: false, own: None, begun: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
@@ -287,7 +294,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     if handheld::asked() != handheld::Asked::No {
         handheld::fill(&mut opts, handheld::asked(), crate::system::ram::is_small());
     }
-    clear_by_mode_dlss_preset(&mut opts, crate::render::dlss::card_defaults_on());
+    // (The launcher's K for a fast RTX 30 is no player's choice: the card has it by itself too, and the lighter model is to take its place.)
+    let lighter = xiaohu_native_core::switch::on("XIAOHU_NATIVE_DLSS_LIGHTER");
+    clear_by_mode_dlss_preset(&mut opts, lighter || crate::render::dlss::card_defaults_on());
     opts
 }
 
@@ -559,7 +568,20 @@ fn one_writes() -> MutexGuard<'static, ()> {
 
 /// Writes a value for one option into the file, as it is by now.
 fn keep(path: &Path, of: &Setting, value: &str) -> std::io::Result<()> {
+    if of.target == Target::Reflex {
+        return keep_reflex(path, of, value);
+    }
     keep_line(path, of.key, value, file::section(of.page))
+}
+
+/// With the line that says that it was chosen since 4.3.1: a start that could not write the file has not put it there, and the next one would take the choice for
+/// one of before ([`reflex_off_once`]).
+fn keep_reflex(path: &Path, of: &Setting, value: &str) -> std::io::Result<()> {
+    let before = read(path)?;
+    let mut file = file::File::parse(&before.clone().unwrap_or_else(file::default_text));
+    file.set(of.key, value, file::section(of.page));
+    file.set(REFLEX_OFF_ONCE, "done", file::section(of.page));
+    write(path, before.as_deref(), &file.text())
 }
 
 fn keep_line(path: &Path, key: &str, value: &str, section: &str) -> std::io::Result<()> {
@@ -587,6 +609,55 @@ fn chosen_for_native(raw: Option<&str>) -> (bool, bool) {
         }
     }
     (rr, fg)
+}
+
+/// Reflex as Classic has it does not count here since 4.3.1 (it is off until the player chooses it in Native), but where the launcher says that it was chosen for
+/// Native.
+fn reflex_chosen_for_native(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| raw.split(',').any(|part| part.trim().eq_ignore_ascii_case("reflex")))
+}
+
+/// Reflex is off for everybody once, with 4.3.1, and whoever wants it turns it on again. In a file without the line that says it was done: an "on" or a "boost"
+/// becomes the default, which is off, and the line is there. Whether it may have been on until now; none: it was done already, and nothing is changed.
+fn reflex_off_once(file: &mut file::File) -> Option<bool> {
+    if file.entries().any(|e| e.key == REFLEX_OFF_ONCE) {
+        return None;
+    }
+    let def = SETTINGS.iter().find(|def| def.target == Target::Reflex)?;
+    // (As [`options`] reads it: the last value that is one. Nothing chosen was "on".)
+    let said = file.entries().filter(|e| e.key == def.key).filter_map(|e| if e.value.eq_ignore_ascii_case(OWN) { Some(None) } else { choice(def, e.value) }).last();
+    let was = said.flatten().is_none_or(|i| def.choices[i].value > 0.0);
+    if was && file.entries().any(|e| e.key == def.key) {
+        file.set(def.key, "default", file::section(def.page));
+    }
+    file.set(REFLEX_OFF_ONCE, "done", file::section(def.page));
+    Some(was)
+}
+
+/// Does that in the player's file, which says `text`. What the file is from then on, and whether Reflex may have been on; none: it was done before, or the file
+/// cannot be written, and then everything is as it was.
+fn reflex_goes_off_once(path: &Path, text: &str) -> Option<(file::File, bool)> {
+    let mut file = file::File::parse(text);
+    let was = reflex_off_once(&mut file)?;
+    let _one = one_writes();
+    match write(path, Some(text), &file.text()) {
+        Ok(()) => {
+            tracing::info!("settings: reflex is off by itself since 4.3.1, and was turned off once{}: what is chosen from now on stays ({REFLEX_OFF_ONCE})", if was { "" } else { " (it was off)" });
+            Some((file, was))
+        }
+        Err(e) => {
+            tracing::warn!("settings: {} is not written, so Reflex is not turned off and stays as the file has it: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Reflex may have been on until this start, which turned it off.
+static REFLEX_WENT_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether the player is to be told that: once, and only where the card has Reflex and nothing outside says what it is.
+pub(crate) fn reflex_went_off() -> bool {
+    REFLEX_WENT_OFF.swap(false, Relaxed) && matches!(crate::render::first_card(), Some((0x10de, _))) && wanted(Target::Reflex).is_none_or(|value| value == 0.0)
 }
 
 /// Files and folders beside `settings.ini` that only exist after Native itself has run (never created by setup or Classic save copying).
@@ -729,6 +800,13 @@ pub fn load(path: PathBuf) {
         }
     };
     let mut file = file::File::parse(&text);
+    if !create_file
+        && unread.is_none()
+        && let Some((off, was)) = reflex_goes_off_once(&path, &text)
+    {
+        file = off;
+        REFLEX_WENT_OFF.store(was, Relaxed);
+    }
     // (Of a button that stands there twice the last line counts: Classic's come first.)
     let of_classic = xiaohu_native_core::classic::carried().pads();
     xiaohu_native_input::pad_bindings::load(of_classic.chain(file.entries().map(|e| (e.key, e.value))));
@@ -766,6 +844,8 @@ pub fn load(path: PathBuf) {
     if !lamps_will_be_shown(lamps_own, lamps_by_setting, lamps_above, lamps_asked && is_for_an_nvidia(&opts)) {
         lamps_nobody_shows(&mut opts, lamps_not_by_classic_of(std::env::var(LAMPS_NOT_BY_CLASSIC).ok().as_deref()));
     }
+    // (Only with `XIAOHU_NATIVE_TRY_CHOICES`. Before anybody is told of a choice that may end the game.)
+    tries::are_read(&opts);
     let radeon = is_for_a_radeon(&opts);
     radeon_lamps_cap(&mut opts, radeon, radeon_lamps_cap_from(std::env::var(RADEON_LAMPS_CAP).ok().as_deref()));
     if !sun_rays_chosen_for_native(std::env::var(CHOSEN_FOR_NATIVE).ok().as_deref()) {
@@ -874,6 +954,13 @@ pub(crate) fn has_rays(path: &Path) -> bool {
     let text = read(path).ok().flatten().unwrap_or_default();
     let opts = options(path, &file::File::parse(&text));
     opts.iter().find(|o| o.def.target == Target::Light(Light::Rays)).and_then(Opt::value) != Some(0.0)
+}
+
+/// Which of these options the player chose, here, in Classic or by a variable, or left to the engine with `own`. Before the settings are read. Tells nobody.
+pub(crate) fn chosen_of(path: &Path, keys: &[&'static str]) -> Vec<&'static str> {
+    let text = read(path).ok().flatten().unwrap_or_default();
+    let opts = options(path, &file::File::parse(&text));
+    keys.iter().copied().filter(|key| opts.iter().any(|o| o.def.key == *key && (o.is_chosen() || o.alone))).collect()
 }
 
 /// What the player should know of the file: over which head, and the words.
@@ -1277,8 +1364,9 @@ pub(crate) fn shown() -> Vec<Shown> {
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: o.def,
         usual: match o.def.key {
-            "draw_distance" if opt_scale && optimised::second() => format!("{:.0}%", optimised::DRAW_SCALE_2 * 100.0),
-            "small_cull_threshold" if opt_scale && (optimised::second() || optimised::farther()) => {
+            "draw_distance" if opt_scale && optimised::further() => format!("{:.0}%", optimised::draw_scale_further(optimised::draw_scale_with(true).unwrap_or(1.0)) * 100.0),
+            "draw_distance" if opt_scale && optimised::small_sooner() => format!("{:.0}%", optimised::DRAW_SCALE_2 * 100.0),
+            "small_cull_threshold" if opt_scale && (optimised::small_sooner() || optimised::farther()) => {
                 o.own.map(|own| o.text(optimised::small_things(o.def.key, o.alone, own).unwrap_or(own))).unwrap_or_default()
             }
             "scaling_mode" => crate::scale::unsaid(o.def.choices.iter().map(|c| c.text)).unwrap_or_default().to_owned(),
@@ -1337,6 +1425,22 @@ pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
     keep_chosen(&path, def)
 }
 
+/// "60 fps" lets go of an option whose variable it set at the start, because the player changes the row himself (`panels/f1/base/sixty_own.rs`): the
+/// variable says nothing of it any more here, and what it held is what the option is, so that the player's click goes on from the value he sees. Nothing
+/// changes for the engine by this, and nothing is written: the choice that follows does both, as for any row. (The variable itself stays as it is: parts
+/// that read it when they began go on with what they read.)
+pub(crate) fn let_go(key: &str) -> Result<(), String> {
+    let mut guard = state();
+    let s = guard.as_mut().ok_or("there are no settings")?;
+    let o = s.opts.iter_mut().find(|o| o.def.key == key).ok_or("nobody knows it")?;
+    let Some(held) = o.env.take() else { return Ok(()) };
+    if let Some(at) = o.def.choices.iter().position(|c| (c.value - held).abs() < 1e-4) {
+        (o.pick, o.alone) = (Some(at), false);
+    }
+    tracing::info!("settings: {key}: \"60 fps\" lets go of it at {}", o.text(held));
+    Ok(())
+}
+
 /// An option gets another value until the game ends, as the file would name it. (For scenes.)
 pub(crate) fn try_out(key: &str, value: &str) -> Result<(), String> {
     take(key, named(key, value)?).map(|_| ())
@@ -1359,8 +1463,10 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting, Op
     if pick.is_some_and(|i| i >= o.def.choices.len()) {
         return Err("it has no such choice".into());
     }
+    let had = tries::word(o);
     // (`default` in the menu is Classic's again, as the file says it from now on.)
     (o.pick, o.alone) = (pick, false);
+    tries::chosen(o, had);
     let def = o.def;
     let value = o.value();
     s.turned_off.take_if(|(of, _)| of.contains(&key));
@@ -1389,6 +1495,10 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting, Op
     }
     if def.target == Target::Upscaler && flare_floor::enabled() {
         s.changed.push(flare_floor::KEY);
+        CHANGED.store(true, Release);
+    }
+    if def.target == Target::Upscaler && level_bias::enabled() {
+        s.changed.push(level_bias::KEY);
         CHANGED.store(true, Release);
     }
     Ok((s.path.clone(), def, value))
@@ -1583,7 +1693,7 @@ fn draw_scale(opts: &[Opt], opt_on: bool) -> Option<(f64, bool)> {
     if opts.iter().any(|o| o.def.key == "object_detail_distance" && (o.value().is_some() || o.alone)) {
         return None;
     }
-    optimised::draw_scale_with(opt_on).map(|v| (v, true))
+    optimised::draw_scale_with(opt_on).map(|v| (optimised::draw_scale_further(v), true))
 }
 
 /// `=0`: a row that counts from the next start on goes to the engine with the next change of another row, as it did before.
@@ -1630,6 +1740,7 @@ unsafe fn applying_with_crisp(s: &mut State, block: Block, opt_on: bool, crisp_o
                 flare_floor::for_engine(o.value(), own, output, external)
             } else {
                 o.for_engine(upscaled)
+                    .or_else(|| level_bias::in_force(o, own, external))
                     .or_else(|| {
                         let (scale, from_opt) = scale?;
                         if from_opt && let Some(v) = optimised::small_things(o.def.key, o.alone, own) {
@@ -1710,6 +1821,7 @@ unsafe fn otherwise_with_crisp(s: &State, block: Block, opt_on: bool, crisp_on: 
             flare_floor::expected(o.value(), own, s.output, external).unwrap_or(own)
         } else {
             o.for_engine(upscaled)
+                .or_else(|| level_bias::in_force(o, own, external))
                 .or_else(|| {
                     let (scale, from_opt) = scale?;
                     if from_opt && let Some(v) = optimised::small_things(o.def.key, o.alone, own) {
@@ -1958,6 +2070,7 @@ unsafe fn changing_with(s: &mut State, block: Block, opt_on: bool) -> String {
             flare_floor::for_engine(o.value(), own, s.output, external).unwrap_or(own)
         } else {
             o.for_engine(upscaled)
+                .or_else(|| level_bias::in_force(o, own, external))
                 .or_else(|| {
                     let (scale, from_opt) = scale?;
                     if from_opt && let Some(v) = optimised::small_things(key, o.alone, own) {
@@ -2163,6 +2276,75 @@ mod tests {
         // (Whoever runs the tests may have some of the variables.)
         all.iter_mut().for_each(|o| o.env = None);
         all
+    }
+
+    /// What Reflex is by a file's text, as a start reads it.
+    fn reflex_of(text: &str) -> f64 {
+        opt(&mut opts(text), "reflex").value().unwrap_or(0.0)
+    }
+
+    #[test]
+    fn reflex_goes_off_once_and_what_is_chosen_afterwards_stays() {
+        let at = std::env::temp_dir().join(format!("xiaohu-native-reflex-once-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let path = at.join("settings.ini");
+        // One start: what the file says afterwards, and whether Reflex may have been on.
+        let start = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let was = reflex_goes_off_once(&path, text).map(|(_, was)| was);
+            (std::fs::read_to_string(&path).unwrap(), was)
+        };
+        for (text, had) in [
+            ("[picture]\nhdr = on\nreflex = on\ntaa = 1\n", true),
+            ("[picture]\nreflex = Boost\n", true),
+            ("[picture]\nreflex = 1\n", true),
+            ("[picture]\nreflex = off\nreflex = on\n", true),
+            ("[picture]\nreflex = default\n", true),
+            ("[picture]\nhdr = on\n", true),
+            ("[picture]\nreflex = off\n", false),
+        ] {
+            let (first, was) = start(text);
+            assert_eq!((was, reflex_of(&first)), (Some(had), 0.0), "{text}{first}");
+            assert!(first.contains("reflex_off_once = done\n") && first.contains("hdr = on") == text.contains("hdr = on") && first.contains("taa = 1") == text.contains("taa = 1"), "{first}");
+            // The second start changes nothing, and neither does one after the player turned it on again.
+            assert_eq!(start(&first), (first.clone(), None));
+            for (word, value) in [("on", 1.0), ("boost", 2.0)] {
+                std::fs::write(&path, &first).unwrap();
+                keep(&path, setting("reflex"), word).unwrap();
+                let chosen = std::fs::read_to_string(&path).unwrap();
+                assert_eq!((start(&chosen), reflex_of(&chosen)), ((chosen.clone(), None), value), "{chosen}");
+            }
+        }
+        // A fresh PC: off, with the line in the new file, so what is chosen in it stays.
+        let mut fresh = file::File::parse(&file::default_text());
+        assert_eq!((reflex_off_once(&mut fresh), reflex_of(&fresh.text())), (None, 0.0));
+        fresh.set("reflex", "on", "picture");
+        assert_eq!((reflex_off_once(&mut fresh), reflex_of(&fresh.text())), (None, 1.0));
+        // Where the line cannot be written nothing is changed: here somebody else changed the file meanwhile.
+        std::fs::write(&path, "reflex = boost\n").unwrap();
+        assert!(reflex_goes_off_once(&path, "reflex = on\n").is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "reflex = boost\n");
+        // What the player chooses in such a start is his choice all the same at the next one.
+        keep(&path, setting("reflex"), "on").unwrap();
+        let chosen = std::fs::read_to_string(&path).unwrap();
+        assert_eq!((start(&chosen), reflex_of(&chosen)), ((chosen.clone(), None), 1.0), "{chosen}");
+        std::fs::remove_dir_all(&at).unwrap();
+        assert!(anothers_key(REFLEX_OFF_ONCE), "nobody is warned of it");
+    }
+
+    #[test]
+    fn classics_reflex_counts_only_where_it_was_chosen_for_native() {
+        assert_eq!([None, Some(""), Some("ray_reconstruction,frame_generation"), Some("reflex_own")].map(reflex_chosen_for_native), [false; 4]);
+        assert!(reflex_chosen_for_native(Some("reflex")) && reflex_chosen_for_native(Some("frame_generation, Reflex")));
+        // By itself it is off, whatever was before; a choice in the player's own file goes before Classic's.
+        assert_eq!((reflex_of(""), reflex_of("reflex = on\n"), reflex_of("reflex = off\n")), (0.0, 1.0, 0.0));
+        assert_eq!(setting("reflex").target.layer_default(), Some("off"));
+        let mut all = opts("reflex = off\n");
+        opt(&mut all, "reflex").classic = Some(2.0);
+        assert_eq!(opt(&mut all, "reflex").value(), Some(0.0));
+        // The environment goes before both.
+        opt(&mut all, "reflex").env = meant(setting("reflex"), "on");
+        assert_eq!(opt(&mut all, "reflex").value(), Some(1.0));
     }
 
     #[test]
@@ -2735,7 +2917,10 @@ mod tests {
         for key in ["dlss_preset", "rr_preset"] {
             assert_eq!(["E", " e ", "5", "0", "16", "p", "off"].map(|t| meant(of(key), t)), [Some(5.0), Some(5.0), Some(5.0), Some(0.0), None, None, None]);
         }
-        // Each choice's word is the letter of its number.
+        // The plain words are for DLSS's own model alone, and no letters.
+        assert_eq!(["faster", " Sharper ", "fast"].map(|t| meant(of("dlss_preset"), t)), [Some(100.0), Some(101.0), None]);
+        assert_eq!(["faster", "sharper"].map(|t| meant(of("rr_preset"), t)), [None, None]);
+        // Each choice's word is the letter of its number, or one of those two.
         assert!(["dlss_preset", "rr_preset"].iter().flat_map(|k| of(k).choices.iter().map(move |c| (k, c))).all(|(k, c)| meant(of(k), c.text) == Some(c.value)));
     }
 

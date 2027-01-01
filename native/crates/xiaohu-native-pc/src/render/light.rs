@@ -5,12 +5,12 @@
 //! a change counts from the next frame on. Which programs these are, and that a picture goes on without them, is from Xiaohu Native's `lighting_passes.rs` and
 //! `rt_mode.rs` (GPL-3.0-or-later).
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use xiaohu_native_game::settings::Light;
 
 use super::desc::Pipeline;
-use crate::engine::parts::{GLASS_SEES, HITS_REST, POST_REST};
+use crate::engine::parts::{ENLARGED_REST, GLASS_SEES, HITS_REST, POST_REST, SORTS_REST};
 
 /// The light in the water's volume, in tiles.
 const WATER: u8 = 1;
@@ -18,8 +18,12 @@ const WATER: u8 = 1;
 const DISTANT: u8 = 2;
 /// The heap's defragmentation and the shimmering air.
 const PASSES: u8 = 4;
-/// The depth made as large as the output (`CS_DepthUpscale`), which no reader was seen of yet. (16 is spoken for.)
+/// The depth made as large as the output (`CS_DepthUpscale`). No program read it in 23 whole frames that were written down, with depth of field and blur on
+/// (30 Dec 2026), so [`ENLARGED_REST`] leaves it out: a part of its own, which can take turns and be held in a scene for two pictures of one moment. (16 is
+/// spoken for.)
 const ENLARGED: u8 = 32;
+/// How often it was left out since the last line.
+static ENLARGED_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// What the frames before had of the layer one sees through: without rays glasses glowed indoors with it. It writes the picture windows take all their
 /// reflections from, so without it they show none, not even of what is on the screen. The glow is likely to have been the sky, which rays without a hit
 /// left there; those reflect nothing now (`Role::Misses` in `estimate.rs`), so it may stay ([`GLASS_SEES`]).
@@ -28,6 +32,20 @@ const GLASS: u8 = 8;
 /// hundreds of dispatches a frame. Without rays there are no hits, and each of them runs over nothing ([`HITS_REST`]). What misses need has other names.
 const HITS: u8 = 16;
 pub(super) const SHADES_HITS: &str = "CS_RaytracingResolve";
+
+/// What sorts the hits of the light caches' rays by that kind, for those programs alone ([`SORTS_REST`]; the sorting of the picture's own rays is for misses and for
+/// what the screen shows as well, and goes on).
+const SORTS: u8 = 64;
+const SORTERS: [&str; 3] = ["CS_IrradianceCache_GenerateShaderBins", "CS_Primary_GenerateShaderBins", "CS_Alpha_GenerateShaderBins"];
+/// What goes before each of them says where the hits of each kind begin, then empties the counts. The engine has one program of each for all its sorts
+/// ([`before_sorts`]).
+const BEGINS: &str = "CS_GenerateShaderBinOffsets";
+const EMPTIES: &str = "CS_ClearShaderBinCoordCounts";
+/// How long the list of dispatches is that the first of the two writes for a light cache: 32 bytes for each of 361 programs. (Misses and what the screen
+/// shows have a place more each in the others.)
+pub(super) const ONLY_HITS: u64 = 361 * 32;
+/// Where that program has its view.
+pub(super) const DISPATCHES: (u8, u32) = (1, 4);
 
 const PARTS: [(u64, u8); 10] = [
     (0x5dc3_b259_8662_2949, WATER),
@@ -92,7 +110,7 @@ pub(super) fn rays() -> bool {
 
 /// Which of the passes a pipeline belongs to. `title`: what the engine calls it ([`super::purpose::title`]).
 pub(super) fn part_of(of: &Pipeline, title: &str) -> u8 {
-    part([of.compute, of.mesh, of.vertex, of.pixel]) | if title == SHADES_HITS { HITS } else { 0 }
+    part([of.compute, of.mesh, of.vertex, of.pixel]) | if title == SHADES_HITS { HITS } else if SORTERS.contains(&title) { SORTS } else { 0 }
 }
 
 fn part(programs: [Option<u64>; 4]) -> u8 {
@@ -104,10 +122,52 @@ pub(super) fn left_out(part: u8) -> bool {
     part != 0
         && (part & WITHOUT.load(Relaxed) != 0 && !sees(part, || GLASS_SEES.on())
             || rests(part, rays, || HITS_REST.on())
-            || enlarged_skipped(part, || POST_REST.on()))
+            || part & SORTS != 0 && sorts_rest()
+            || enlarged_skipped(part, || POST_REST.on() || ENLARGED_REST.on()))
 }
 
-/// Whether it is `CS_DepthUpscale` and `POST_REST` is on.
+/// A pass of this kind was left out of a frame. (Said once for each, where its pipeline is asked for.)
+pub(super) fn counts(part: u8) {
+    if part & ENLARGED != 0 {
+        ENLARGED_LEFT_OUT.fetch_add(1, Relaxed);
+    }
+}
+
+/// For the log: how often the depth was not made as large as the output since the last time.
+pub(super) fn line() -> Option<String> {
+    let times = ENLARGED_LEFT_OUT.swap(0, Relaxed);
+    (times > 0).then(|| {
+        format!(
+            "the enlarged depth: left out {times} times; no program was seen to read it (XIAOHU_NATIVE_PC_ENLARGED_REST, XIAOHU_NATIVE_PC_POST_REST or \
+             XIAOHU_NATIVE_DEPTH_ENLARGED=0)"
+        )
+    })
+}
+
+/// Whether the light caches' hits are not sorted now: there are none, and nobody would read it.
+fn sorts_rest() -> bool {
+    !rays() && HITS_REST.on() && SORTS_REST.on()
+}
+
+/// What goes before a sort.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Before {
+    Begins,
+    Empties,
+}
+
+/// Which of the two a program is, while the caches' sorts rest.
+#[inline]
+pub(super) fn before_sorts(title: &str) -> Option<Before> {
+    let it = match title {
+        BEGINS => Before::Begins,
+        EMPTIES => Before::Empties,
+        _ => return None,
+    };
+    sorts_rest().then_some(it)
+}
+
+/// Whether it is `CS_DepthUpscale` and `POST_REST` or `ENLARGED_REST` is on.
 fn enlarged_skipped(part: u8, wanted: impl Fn() -> bool) -> bool {
     part & ENLARGED != 0 && wanted()
 }
@@ -141,12 +201,24 @@ mod tests {
     }
 
     #[test]
+    fn what_sorts_for_the_light_caches_alone_is_told_from_the_rest() {
+        let of = |title| part_of(&Pipeline { compute: Some(1), mesh: None, vertex: None, pixel: None, graphics: None }, title);
+        assert!(SORTERS.iter().all(|title| of(title) == SORTS));
+        for title in ["CS_ScreenProbes_GenerateShaderBins", "CS_GenerateShaderBins_Tiled", "CS_ClearShaderBins", BEGINS, EMPTIES] {
+            assert_eq!(of(title), 0, "{title}");
+        }
+        // (The three lengths of the recordings: a light cache's, the probes' on the screen, the picture's.)
+        assert_eq!([0x2d20, 0x2d40, 0x2d60].map(|bytes| bytes == ONLY_HITS), [true, false, false]);
+        assert!(!rests(SORTS, || false, || true), "a switch of its own");
+    }
+
+    #[test]
     fn windows_reflect_without_rays_only_if_it_is_asked_for() {
         let glass = part([Some(0x3499_2f2b_65a7_89a5), None, None, None]);
         assert_eq!(glass, GLASS);
         assert!(sees(glass, || true) && !sees(glass, || false));
         // The others stay as the player has them, and are not asked about it.
-        for other in [WATER, DISTANT, PASSES, ENLARGED, HITS] {
+        for other in [WATER, DISTANT, PASSES, ENLARGED, HITS, SORTS] {
             assert!(!sees(other, || unreachable!("{other} is no window")));
         }
     }
@@ -155,9 +227,24 @@ mod tests {
     fn post_rest_skips_depth_upscale_alone() {
         assert!(enlarged_skipped(ENLARGED, || true));
         assert!(!enlarged_skipped(ENLARGED, || false));
-        for other in [WATER, DISTANT, PASSES, GLASS, HITS] {
+        for other in [WATER, DISTANT, PASSES, GLASS, HITS, SORTS] {
             assert!(!enlarged_skipped(other, || true), "{other}");
         }
+    }
+
+    #[test]
+    fn only_the_enlarged_depth_is_counted_and_the_line_says_how_often() {
+        // (Nobody else counts here: the other tests ask `left_out` alone.)
+        assert_eq!(line(), None);
+        for other in [0, WATER, DISTANT, PASSES, GLASS, HITS] {
+            counts(other);
+        }
+        assert_eq!(line(), None);
+        (0..3).for_each(|_| counts(ENLARGED));
+        counts(ENLARGED | PASSES);
+        let said = line().unwrap();
+        assert!(said.starts_with("the enlarged depth: left out 4 times"), "{said}");
+        assert_eq!(line(), None);
     }
 
     #[test]

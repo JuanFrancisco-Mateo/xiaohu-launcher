@@ -45,6 +45,7 @@ $NativeClassicRrFgToldKey = 'classic_rr_fg_told' # in launcher.ini, '1' once the
 $NativeChoseRrKey = 'native_chose_rr' # in launcher.ini, '1' when Ray Reconstruction was turned on in the launcher while Native was selected
 $NativeChoseFgKey = 'native_chose_fg' # in launcher.ini, '1' when frame generation was turned on in the launcher while Native was selected
 $NativeChoseSunKey = 'native_chose_sun_rays' # in launcher.ini, '1' when ray-traced sun shadows above low were chosen in the launcher while Native was selected
+$NativeChoseReflexKey = 'native_chose_reflex' # in launcher.ini, '1' when Reflex was turned on in the launcher while Native was selected: off by itself there since 4.3.1
 $NativeFullKey = 'full_res'         # in launcher.ini: "Full resolution", '1' with the game's own smoothing of edges, 'dlaa' with NVIDIA's
 $NativeFullSixtyKey = 'full_res_sixty' # and '1' where "60 fps" was on before it
 $ClassicShowKey = 'show_classic'    # in launcher.ini: 'on' or 'off' ("Show the old Classic engine" in Settings; absent follows player/card)
@@ -103,6 +104,20 @@ $NativeEnglish = @{
     retired_try     = 'Try Native'
     row_always      = 'Native always does this.'
     row_not_used    = 'Not used by this engine.'
+    sixty_far       = 'simpler far things'
+    sixty_held      = '"60 fps" sets this on this PC. Change it here, and your choice counts from then on.'
+    sixty_held_rays = '"60 fps" keeps ray tracing off on a Radeon, because it has stopped those cards. To have it, turn "60 fps" off first.'
+    sixty_lead      = 'our own lead (Reflex)'
+    sixty_mine      = 'Your own choice: "60 fps" leaves it alone.'
+    sixty_near      = '60 is just within reach in the city by day.'
+    sixty_no        = '60 is not to be expected here, only more than without it.'
+    sixty_plan      = 'On this PC: {0}.'
+    sixty_rays      = 'ray tracing off'
+    sixty_rr        = 'Ray Reconstruction off'
+    sixty_size      = 'draws {0} % of the width'
+    sixty_size_held = '"60 fps" draws {0} % here. Change it, and your choice counts from then on.'
+    sixty_yes       = 'About 60 are likely in the city by day.'
+    sixty_yours     = 'Left to you, because you changed it: {0}.'
     row_unknown     = 'Native does not have this. It counts for Classic only.'
     row_value       = 'Native does not have the choice "{0}" and uses its own.'
     running         = 'Native is running'
@@ -186,6 +201,23 @@ $NativeEnglish = @{
     xess_fetch      = 'Getting Intel''s files for XeSS frame generation from Intel''s page on GitHub (about {0} MB, once). Native goes on by itself then.'
     xess_none       = 'Intel''s files for XeSS frame generation could not be fetched. Native starts all the same, and another frame generator takes its place. Check that this PC is online; PLAY asks again next time.'
     xess_hint       = 'Its files are not on this PC yet: PLAY asks once and fetches them from Intel (about {0} MB).'
+    tune_what       = 'Measures in the game for about {0} minutes at the next start, puts on the best-looking settings that reach your goal, and shows before and after. One row of the card in the game puts your old settings back.'
+    tune_no_save    = 'It needs a saved game to measure in. Play until the game has saved once; it is offered here again then.'
+    tune_old        = 'This version of Native cannot start it from here yet. In the game it is F1, Tune my PC.'
+    tune_not_here   = 'Native''s folders are not known here, so it cannot be started from here.'
+    tune_next       = 'The next start tunes for {0} fps.'
+    tune_never      = 'Not run yet.'
+    tune_last       = 'Last run, {0}: {1}'
+    tune_r_reached  = 'the goal of {0} fps was reached ({1} fps before, {2} after).'
+    tune_r_already  = 'your settings reach {0} fps already ({1} fps). Nothing was changed.'
+    tune_r_offered  = 'the goal of {0} fps was not reached. The nearest settings ({2} fps, {1} before) wait on the card in the game: F1, Tune my PC, Last result.'
+    tune_r_nearest  = 'the goal of {0} fps was not reached; the nearest settings are on ({1} fps before, {2} after).'
+    tune_r_nothing  = 'nothing that was tried gave more frames ({1} fps). Nothing was changed.'
+    tune_r_processor = 'the processor is the limit here ({1} fps), so the picture was left as it is.'
+    tune_r_held     = 'something held the frame rate at {1} fps (a limit, the screen''s rate or the graphics driver), so nothing was changed. Turn that off and tune again.'
+    tune_r_cut      = 'it did not finish. Your settings are as they were.'
+    tune_r_back     = 'you put your old settings back.'
+    tune_rough      = 'The frame rate moved by itself while it measured: close other programs for better numbers.'
     import_ask      = 'Imported: Classic has these saves now, Native does not yet. Copy them to Native too? What Native has now is put aside, not deleted.'
     import_both     = 'Classic and Native both have these saves now.'
     import_classic  = 'Imported: Classic has these saves now. What was there before was backed up.'
@@ -452,6 +484,7 @@ function Get-NativeChosenForNative([hashtable]$LauncherIni = @{}) {
     if ("$($LauncherIni[$NativeChoseRrKey])" -eq '1') { $keep += 'ray_reconstruction' }
     if ("$($LauncherIni[$NativeChoseFgKey])" -eq '1') { $keep += 'frame_generation' }
     if ("$($LauncherIni[$NativeChoseSunKey])" -eq '1') { $keep += 'rt_directional_shadows' }
+    if ("$($LauncherIni[$NativeChoseReflexKey])" -eq '1') { $keep += 'reflex' }
     return ($keep -join ',')
 }
 
@@ -462,6 +495,13 @@ function Set-NativeChosenFromRow([hashtable]$Ini, [string]$Engine, [string]$RowI
         $sun = $Engine -eq 'native' -and "$ChoiceId".Trim() -in 'medium', 'high', 'ultra'
         if ($sun -eq ("$($Ini[$NativeChoseSunKey])" -eq '1')) { return $false }
         if ($sun) { $Ini[$NativeChoseSunKey] = '1' } else { $Ini.Remove($NativeChoseSunKey) }
+        return $true
+    }
+    if ($Ini -and $RowId -eq 'reflex') {
+        # (As above. Without the mark Native does not look at a line of Reflex in our file: it may be as old as Classic.)
+        $low = $Engine -eq 'native' -and "$ChoiceId".Trim() -in 'on', 'boost'
+        if ($low -eq ("$($Ini[$NativeChoseReflexKey])" -eq '1')) { return $false }
+        if ($low) { $Ini[$NativeChoseReflexKey] = '1' } else { $Ini.Remove($NativeChoseReflexKey) }
         return $true
     }
     if (-not $Ini -or $RowId -notin 'frame_generation', 'reflection_rays', 'dlss_rr_shadows') { return $false }
@@ -1400,17 +1440,25 @@ function Test-NativeMakesFrames([string]$Mode, [int64]$CardMB, $Menu, $Place, [b
     if (Get-NativeKept 'frame_generation' @('XIAOHU_FRAME_GENERATION', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAME_GENERATION') $Menu $Place) { return $true }
     return $Mode -notin '2', '16' -and -not (Test-NativeFgCut $Mode $CardMB)
 }
-function Test-NativeRebuildsRays([string]$Name, [string]$Mode, [int64]$CardMB, $Menu, $Place) {
-    $own = Get-NativeKept 'ray_reconstruction' @('XIAOHU_DLSS_RR_SHADOWS', 'VICTORY_DLSS_RR_SHADOWS') $Menu $Place
-    if (-not $own) { $own = Get-NativeKept 'dlss_rr_shadows' @() $Menu $Place }
-    if ($own -notin '1', 'on', 'true', 'yes') { return $false }
+# Whether ray tracing is on at the next start as far as the player's choices go. $Radeon: as for Test-NativeMakesFrames.
+function Test-NativeHasRays([string]$Name, [string]$Mode, [int64]$CardMB, $Menu, $Place, [bool]$Radeon = $false) {
+    if ($Radeon) { $Menu = @{}; $Place = @{ Title = $Place.Title; ClassicIni = '' } }
     $rays = Get-NativeKept 'ray_tracing' @('XIAOHU_HW_RT', 'VICTORY_HW_RT') $Menu $Place
     if ($rays) { return $rays -notin '0', 'off', 'false', 'no' }
     # (Nobody chose: an RTX 50 with enough memory has them on.)
     return $Mode -ne '16' -and $CardMB -ge $NativeCardRaysMB -and $Name -match 'RTX\s*50\d\d'
 }
+# Whether the player has Ray Reconstruction on, with rays or without them.
+function Test-NativeHasRr($Menu, $Place) {
+    $own = Get-NativeKept 'ray_reconstruction' @('XIAOHU_DLSS_RR_SHADOWS', 'VICTORY_DLSS_RR_SHADOWS') $Menu $Place
+    if (-not $own) { $own = Get-NativeKept 'dlss_rr_shadows' @() $Menu $Place }
+    return $own -in '1', 'on', 'true', 'yes'
+}
+function Test-NativeRebuildsRays([string]$Name, [string]$Mode, [int64]$CardMB, $Menu, $Place) {
+    return ((Test-NativeHasRr $Menu $Place) -and (Test-NativeHasRays $Name $Mode $CardMB $Menu $Place))
+}
 $NativeSixtyLabel = '60 fps (Native)'
-$NativeSixtyAbout = 'Only in the Native engine, for GeForce RTX cards, and as a beta for Radeon RX 6000, 7000 and 9000. Aims at 60 drawn frames a second in the city by day, as far as your card can. That is an aim and no promise; heavy places stay below. The game draws a smaller picture, so it gets a little softer, far things are simpler, and the controls answer slightly later. On cards with 8 GB, most RTX 20 and 30 and every Radeon it also turns ray tracing off. F1 says what it sets on this PC. Frame generation stays as you have it. Off puts everything back. From the next start.'
+$NativeSixtyAbout = 'Only in the Native engine, for GeForce RTX cards, and as a beta for Radeon RX 6000, 7000 and 9000. Aims at 60 drawn frames a second in the city by day, as far as your card can. That is an aim and no promise; heavy places stay below. The game draws a smaller picture, so it gets a little softer, and far things are simpler. On cards with 8 GB, most RTX 20 and 30 and every Radeon it also turns ray tracing off. What it sets on this PC stands on the Play page and in F1; whatever you change there yourself stays as you set it. Frame generation stays as you have it. Off puts everything back. From the next start.'
 function Add-NativeOnlyRows($Schema) {
     $Schema = Add-NativeMonitorRow $Schema
     $all = @($Schema.settings)
@@ -1431,9 +1479,26 @@ function Add-NativeOnlyRows($Schema) {
         values = @((& $value 'off' '0' 'Off' @('0', 'off', 'false', 'no')), (& $value 'on' '1' 'On' @('1', 'on', 'true', 'yes')))
     }
     $before = if ($at) { @($all[0..($at - 1)]) } else { @() }
-    $Schema.settings = @($before) + $row + @($all[$at..($all.Count - 1)])
-    if ($Schema.PSObject.Properties['managed_keys']) { $Schema.managed_keys = @($Schema.managed_keys) + 'XIAOHU_FPS60' }
+    $Schema.settings = @($before) + $row + (Get-NativeExtraRow $by) + @($all[$at..($all.Count - 1)])
+    if ($Schema.PSObject.Properties['managed_keys']) { $Schema.managed_keys = @($Schema.managed_keys) + 'XIAOHU_FPS60' + 'XIAOHU_EXTRA_FPS' }
     return $Schema
+}
+# Behind "60 fps": "Extra fps" (row extra_fps of the F1 menu), two steps. What they are made of stands in one table, panels\f1\base\extra_fps.rs. $By: the row
+# it stands beside.
+$NativeExtraLabel = 'Extra fps (Native)'
+$NativeExtraAbout = 'Only in the Native engine. More drawn frames for a picture that is a little plainer. "Faster": a little softer where things move. "Fastest": softer as a whole, and what is small or far away appears later. What you set yourself in another row always counts first, then "60 fps", then this; both can be on. Off puts everything back. From the next start. Default: Fastest.'
+function Get-NativeExtraRow($By) {
+    $value = {
+        param([string]$Id, [string]$Is, [string]$Key, [string]$Name, [string[]]$Also)
+        [pscustomobject]@{ id = $Id; value = $Is; label_key = "menu.choice.$Key"; label_detail_key = $null; label_detail_fallback = $null; label_fallback = $Name; aliases = $Also
+            writes = @([pscustomobject]@{ key = 'XIAOHU_EXTRA_FPS'; value = $Is }) }
+    }
+    return [pscustomobject]@{
+        id = 'extra_fps'; page = $By.page; section = $By.section; section_label_key = $By.section_label_key; section_label_fallback = $By.section_label_fallback
+        label_key = 'setting.extra_fps.label'; label_fallback = $NativeExtraLabel; about_key = 'setting.extra_fps.about'; about_fallback = $NativeExtraAbout
+        key = 'XIAOHU_EXTRA_FPS'; read_keys = @('XIAOHU_EXTRA_FPS'); kind = 'choice'; default = 'fastest'; restart_needed = $true
+        values = @((& $value 'off' '0' 'off' 'Off' @('0', 'off', 'false', 'no')), (& $value 'faster' '1' 'extra_faster' 'Faster' @('1', 'faster', 'on', 'true', 'yes')), (& $value 'fastest' '2' 'extra_fastest' 'Fastest' @('2', 'fastest')))
+    }
 }
 # The other one: which monitor the game opens on (row monitor of the F1 menu, which goes before it). Beside the photos of the phone; without that row, nothing.
 $NativeMonitorLabel = 'Monitor (Native)'
@@ -1469,16 +1534,143 @@ function Add-NativeMonitorRow($Schema) {
 function Clear-NativeSixtyKept($Place, [bool]$On = $false) {
     if (-not $Place -or $Place.Trouble -or -not $Place.Title) { return 'none' }
     $lost = $On -and (Test-NativeSixtyLost $Place)
-    if (-not $lost -and -not (Read-NativeKeptRows $Place).Menu.ContainsKey('fps60')) { return 'none' }
+    # (And the rows the player had changed himself beside it: a click on "60 fps" gives them back to it, as in F1.)
+    $kept = (Read-NativeKeptRows $Place).Menu
+    if (-not $lost -and -not $kept.ContainsKey('fps60') -and -not $kept.ContainsKey($NativeSixtyMineKey)) { return 'none' }
     if (Test-NativePlaying $Place) { return 'plays' }
     if ($lost) { [IO.File]::Delete((ConvertTo-LongPath (Join-Path $Place.Title $NativeSixtyLostFile))) }
-    $gone = Remove-NativeMenuKeys (Join-Path $Place.Title 'menu_style.ini') @('fps60') $Place
+    $gone = Remove-NativeMenuKeys (Join-Path $Place.Title 'menu_style.ini') @('fps60', $NativeSixtyMineKey) $Place
     return $(if ($gone -or $lost) { 'gone' } else { 'none' })
 }
 # Whether the last run of Native lost a Radeon with "60 fps" on (was_lost_with_sixty in settings\mod.rs): the next start is without it, and writes that down.
 $NativeSixtyLostFile = 'lost-sixty.txt'
 function Test-NativeSixtyLost($Place) {
     return [bool]($Place -and -not $Place.Trouble -and $Place.Title -and [IO.File]::Exists((ConvertTo-LongPath (Join-Path $Place.Title $NativeSixtyLostFile))))
+}
+# The line of the card "60 fps": what it does on this PC, which rows are left to the player, and whether 60 can be expected. $Plan: Get-NativeSixtyPlan's.
+# $Labels: word -> the row's name, for those in $Mine. $NoHope: something else holds the frames, and that is said elsewhere. '' where there is nothing to say.
+function Get-NativeSixtySaid($Plan, [string[]]$Mine = @(), [hashtable]$Labels = @{}, [bool]$NoHope = $false, [string]$Language = '') {
+    if (-not $Plan) { return '' }
+    $does = @(foreach ($set in $Plan.Sets) { if ($set -eq 'size') { Get-NativeText 'sixty_size' @($Plan.Percent) $Language } else { Get-NativeText "sixty_$set" @() $Language } })
+    $out = @()
+    if ($does.Count) { $out += Get-NativeText 'sixty_plan' @($does -join ', ') $Language }
+    if (-not $NoHope) { $out += Get-NativeText "sixty_$($Plan.Hope)" @() $Language }
+    $names = @(foreach ($word in $Mine) { if ($Labels[$word]) { $Labels[$word] } elseif ($word -in 'far', 'lead') { Get-NativeText "sixty_$word" @() $Language } })
+    if ($names.Count) { $out += Get-NativeText 'sixty_yours' @($names -join ', ') $Language }
+    return ($out -join ' ')
+}
+# The one line under a row of the settings page while "60 fps" is on: that it sets the row here, or that the row is the player's own. '' for any other row.
+# $Model: the DLSS model the player chose ('' none): E and the word faster stay, and a Radeon has none.
+function Get-NativeSixtyRowSaid([string]$Row, $Plan, [string[]]$Mine = @(), [string]$Model = '', [string]$Language = '') {
+    $word = $NativeSixtyRows[$Row]
+    if (-not $word -or -not $Plan) { return '' }
+    $says = switch ($word) { 'rays' { 'rays' -in $Plan.Sets } 'reconstruction' { 'rr' -in $Plan.Sets } 'scale' { 'size' -in $Plan.Sets } 'model' { -not $Plan.Radeon -and $Model -notin 'e', 'faster' } }
+    switch (Get-NativeSixtyWho $word $false ($word -in $Mine) $Plan.Radeon ([bool]$says)) {
+        'player' { return (Get-NativeText 'sixty_mine' @() $Language) }
+        'sixty' {
+            if (-not (Test-NativeSixtyMay $word $Plan.Radeon)) { return (Get-NativeText 'sixty_held_rays' @() $Language) }
+            return $(if ($word -eq 'scale') { Get-NativeText 'sixty_size_held' @($Plan.Percent) $Language } else { Get-NativeText 'sixty_held' @() $Language })
+        }
+    }
+    return ''
+}
+# ---- "60 fps" and the player's own rows --------------------------------------------------------------------------
+# Who says what a row is while "60 fps" is on (the rule and its reasons: panels\f1\base\sixty_own.rs). A row the player changes himself while it is on is
+# his from then on, here as in F1, and he is not asked. The order: a variable from outside, the player's own change, "60 fps", the player's files. Only
+# ray tracing on a Radeon stays with "60 fps": it has stopped those cards. The line fps60_mine of Native's menu_style.ini names such rows by the words
+# below, between commas; a click on "60 fps" itself takes the line out (Clear-NativeSixtyKept). "60 fps" writes no other line, so off is as before.
+$NativeSixtyMineKey = 'fps60_mine'
+# The words in the table's order (ROWS in sixty_own.rs), and each one's row in F1. far and lead have a row in F1 alone.
+$NativeSixtyWords = 'rays', 'reconstruction', 'scale', 'model', 'far', 'lead'
+$NativeSixtyF1Rows = @{ ray_tracing = 'rays'; ray_reconstruction = 'reconstruction'; upscaler_mode = 'scale'; dlss_preset = 'model'; optimised = 'far'; reflex_own_lead = 'lead' }
+# The rows of this window's settings page, by Classic's names, and the word of each.
+$NativeSixtyRows = @{ ray_tracing = 'rays'; dlss_rr_shadows = 'reconstruction'; reflection_rays = 'reconstruction'; upscaler_mode = 'scale'; dlss_preset = 'model' }
+# The words a line names, in the table's order. A word nobody knows is left out; a row's name in F1 counts as its word.
+function ConvertTo-NativeSixtyWords([string]$Line) {
+    $said = @("$Line".ToLowerInvariant() -split '[,; ]+' | Where-Object { $_ } | ForEach-Object { if ($NativeSixtyF1Rows.ContainsKey($_)) { $NativeSixtyF1Rows[$_] } else { $_ } })
+    return @($NativeSixtyWords | Where-Object { $_ -in $said })
+}
+# Whether the player's own change can take the row from "60 fps".
+function Test-NativeSixtyMay([string]$Word, [bool]$Radeon) { return -not ($Radeon -and $Word -eq 'rays') }
+# Who says what a row is at a start with "60 fps" on: 'outside' (a variable), 'player', 'sixty', or 'chosen' (the table says nothing of it on this PC).
+# $Changed: the player changed it while "60 fps" was on. $Says: the table says something of it here.
+function Get-NativeSixtyWho([string]$Word, [bool]$Outside, [bool]$Changed, [bool]$Radeon, [bool]$Says) {
+    if ($Outside) { return 'outside' }
+    if ($Changed -and (Test-NativeSixtyMay $Word $Radeon)) { return 'player' }
+    if ($Says) { return 'sixty' }
+    return 'chosen'
+}
+# The rows that are the player's own beside "60 fps", as words. Reads, and writes nothing.
+function Get-NativeSixtyMine($Place, [bool]$Radeon = $false) {
+    if (-not $Place -or $Place.Trouble -or -not $Place.Title) { return @() }
+    return @(ConvertTo-NativeSixtyWords "$((Read-NativeKeptRows $Place).Menu[$NativeSixtyMineKey])" | Where-Object { Test-NativeSixtyMay $_ $Radeon })
+}
+# Rows of the settings page ($Rows: their ids) the player has just changed while "60 fps" is on: they are his from here on. 'kept' (the line names them
+# now), 'none' (no such row among them, or the line had them), or 'plays': Native runs, has the file in its hands, and nothing is changed.
+function Add-NativeSixtyMine($Place, [string[]]$Rows, [bool]$Radeon = $false) {
+    if (-not $Place -or $Place.Trouble -or -not $Place.Title) { return 'none' }
+    $new = @($Rows | ForEach-Object { $NativeSixtyRows["$_"] } | Where-Object { $_ -and (Test-NativeSixtyMay $_ $Radeon) } | Select-Object -Unique)
+    if (-not $new.Count) { return 'none' }
+    $had = @(ConvertTo-NativeSixtyWords "$((Read-NativeKeptRows $Place).Menu[$NativeSixtyMineKey])")
+    $all = @($NativeSixtyWords | Where-Object { $_ -in $had -or $_ -in $new })
+    if ($all.Count -eq $had.Count) { return 'none' }
+    if (Test-NativePlaying $Place) { return 'plays' }
+    $path = Join-Path $Place.Title 'menu_style.ini'
+    if ([IO.File]::Exists((ConvertTo-LongPath $path))) { $null = Set-NativeMenuKeyValues $path @{ $NativeSixtyMineKey = ($all -join ',') } $Place }
+    else {
+        # (Native has not kept a row of its menu yet: the file is this line.)
+        Assert-NativeWrite $path $Place
+        [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $Place.Title))
+        Write-NativeAtomicBytes $path ((New-Object Text.UTF8Encoding($false)).GetBytes("$NativeSixtyMineKey = $($all -join ',')`n")) $Place
+    }
+    return 'kept'
+}
+# What "60 fps" does on this PC at the next start, and whether 60 can be expected: plan in sixty.rs, as far as this window speaks of it. $null: it is not for
+# this card. $Rays, $Rr: the player has ray tracing and Ray Reconstruction on. $Makes: frames are generated. $Scale: the part of the width the player
+# chose (0: none). $Mine: the words of the rows that are his own (Get-NativeSixtyMine). $RaysHeld: a variable from outside holds the rays on.
+# Sets: what it changes, of 'size', 'far', 'rays', 'rr' (the DLSS model and our own lead are said in F1 alone). Percent: how much of the width is drawn
+# then. Hope: 'yes', 'near' or 'no'.
+function Get-NativeSixtyPlan([string]$Name, [int64]$CardMB, [int]$Width, [int]$Height, [bool]$Rays = $false, [bool]$Rr = $false, [bool]$Makes = $false, [double]$Scale = 0, [string[]]$Mine = @(), [bool]$RaysHeld = $false) {
+    $row = Get-NativeSixtyRow $Name $CardMB
+    if (-not $row) { return $null }
+    if ($Width -le 0 -or $Height -le 0) { $Width = 2560; $Height = 1440 }
+    $radeon = Get-NativeSixtyRadeon $Name
+    $laptop = $Name -match 'Laptop|Mobile|Max-Q'
+    $number = if ($laptop -or $Name -notmatch '\bRTX\s*(?:\((?:TM|R)\)\s*)?(\d{4})\b') { 0 } else { [int]$Matches[1] }
+    $ti = $Name -match ' Ti\b'
+    $newer = -not $radeon -and ($Name -match '\bAda\b|Blackwell' -or ($Name -match 'RTX\s*(?:\((?:TM|R)\)\s*)?[45]0\d\d' -and $Name -notmatch 'Quadro'))
+    # Whether 60 are to be had without rays and with them, 0 to 2: yes, just so, no (row_of in sixty.rs).
+    $hopes = if ($radeon) {
+        if ($radeon -in '9070', '7900', '6900', '6950', '7800' -or ($radeon -eq '6800' -and $Name -match '\bXT\b')) { 1, 2 } else { 2, 2 }
+    } elseif ($newer) {
+        $some = if ($number -in 4070..4099 -or $number -in 5070..5099 -or ($number -eq 5060 -and $ti)) { 1, 2 } else { 2, 2 }
+        if ($CardMB -gt 0 -and $CardMB -le 8704) { $some } elseif ($number -in 4070..4099 -or $number -in 5070..5099) { 0, 0 } else { $some }
+    } elseif (-not $laptop -and $Name -match 'RTX\s*(?:\((?:TM|R)\)\s*)?30[89]0') { 1, 1 } elseif ($number -eq 3070 -or ($number -eq 2080 -and $ti)) { 1, 2 } else { 2, 2 }
+    # (An RTX 40 or 50 keeps the rays and the Ray Reconstruction that were chosen: as_promised. Its row here says so of the rays already.)
+    $freeRays = -not $RaysHeld -and -not ('rays' -in $Mine -and (Test-NativeSixtyMay 'rays' ([bool]$radeon)))
+    $freeRr = 'reconstruction' -notin $Mine -and -not $newer
+    $hasRays = $Rays -and -not ($row.NoRays -and $freeRays)
+    $pixels = [double]$Width * $Height * $(if ($Width -ge 2 * $Height) { 1.2 } else { 1.0 })
+    $before = $row.AsBefore -and $Width -eq 2560 -and $Height -eq 1440
+    $hasTime = $hasRays -and $pixels * 0.25 -le $row.Beside
+    $goesOn = $Rr -and (-not $freeRr -or $before -or $hasTime -or -not $Rays)
+    $beside = $goesOn -and $hasRays
+    $room = if ($beside -and $hasTime) { $row.Beside } else { $row.Pixels }
+    $most = if ($Makes -or $before) { 0.58 } else { 1.0 }
+    $step = 0.5
+    foreach ($part in (2.0 / 3.0), 0.58, 0.5) {
+        if ($part -le $most -and ($before -or $pixels * $part * $part -le $(if ($part -gt 0.58) { $room * 0.9 } else { $room }))) { $step = $part; break }
+    }
+    $kept = $Scale -gt 0 -and ('scale' -in $Mine -or $Scale -le $step)
+    $drawn = if ($kept) { $Scale } else { $step }
+    $full = $pixels * $drawn * $drawn / $room
+    $bySize = if ($beside -and -not $hasTime) { 2 } elseif ($Makes) { if ($full -le 0.5) { 1 } else { 2 } } elseif ($full -le 0.9) { 0 } elseif ($full -le 1.1) { 1 } else { 2 }
+    $sets = @()
+    if (-not $kept) { $sets += 'size' }
+    if ('far' -notin $Mine) { $sets += 'far' }
+    if ($Rays -and -not $hasRays) { $sets += 'rays' }
+    if ($Rr -and -not $goesOn -and $freeRr) { $sets += 'rr' }
+    return @{ Sets = $sets; Percent = [int][Math]::Round($drawn * 100); Hope = @('yes', 'near', 'no')[[Math]::Max($hopes[$(if ($hasRays) { 1 } else { 0 })], $bySize)]; Radeon = [bool]$radeon }
 }
 # The same for every other row chosen in the launcher while Native is the engine: what F1 kept of it in Native's own files comes first there, and
 # the change was saved and did nothing. So the row's line in settings.ini says "default" again, and the one in menu_style.ini is taken out; where a
@@ -1540,6 +1732,8 @@ function Get-NativeKeptWords($Place, [hashtable]$Table) {
         $kind, $name = "$($Table[$row].Places)".Trim() -split '\s+', 2
         $is = if (-not $name -or $name.Contains(' + ')) { '' } elseif ($kind -eq 'set') { "$($kept.Ini[$name])" } elseif ($kind -eq 'menu') { "$($kept.Menu[$name])" } else { '' }
         if (-not $is) { continue }
+        # (From before 4.3.1, without Native's own mark beside it: its next start turns that off.)
+        if ($row -eq 'reflex' -and $is -in 'on', 'boost' -and "$($kept.Ini['reflex_off_once'])" -ne 'done') { continue }
         $values = switch ("$($Table[$row].Values)") { '@switch' { 'off;on' } '@01' { 'off=0;on=1' } '@quality' { 'low;medium;high;ultra' } default { $_ } }
         foreach ($group in ($values -split ';')) {
             $words, $to = $group.Trim() -split '=', 2
@@ -2871,6 +3065,108 @@ function Set-NativeXessChosen([string]$SettingsFile, $Place) {
     Set-NativeSettingsLines $SettingsFile $set
     return [bool](Test-NativeWantsXessFg (Read-VictorySettingsMap $SettingsFile) $Place)
 }
+
+# ---- Tune my PC, begun from the launcher (the page "Before you play") -------------------------------------------
+# Native's "Tune my PC" measures in the game itself, so it needs a start of it: the game makes a copy of the saves, begins anew into the
+# measuring, comes back with the set on and shows its card. These ask for that and say what came of it, without a window:
+#   Get-NativeTuneState   can it run here (is there a save, does this Native know of it), is it asked for, when it last ran, what came of it
+#   Start-NativeTune      what the next start of Native needs to begin with it: the page calls it, then today's Start-NativeGame
+#   Stop-NativeTune       takes that back ("Just play")
+# Start-NativeTune writes no file: it sets a variable of this process, which New-NativeStart hands on as it hands on every variable of
+# Native's. Its value ends in a stamp, and Native takes one stamp up once: the starts after it play, also from a launcher that stays open.
+$NativeTuneVar = 'XIAOHU_NATIVE_TUNE_AT_START'
+# (As the game says it before it begins: scene\bench\tune.rs, `minutes`.)
+$NativeTuneMinutes = 5
+
+# The goals to offer: 60, the screen's rate where it is over 60, and 40 for the best picture. (As F1 in the game has them.)
+function Get-NativeTuneGoals([int]$Hz = 0) { return @(60; if ($Hz -ge 61 -and $Hz -le 500) { $Hz }; 40) }
+
+# The lines "key = value" of Native's tune-state.txt. Empty where there is none, or it cannot be read.
+function Read-NativeTuneFile([string]$Path) {
+    $o = @{}
+    try {
+        if (-not [IO.File]::Exists($Path)) { return $o }
+        foreach ($line in [IO.File]::ReadAllLines($Path)) { $at = $line.IndexOf('='); if ($at -gt 0) { $o[$line.Substring(0, $at).Trim()] = $line.Substring($at + 1).Trim() } }
+    } catch { }
+    return $o
+}
+
+# Whether the Native in $Repo knows of a tune at its start: its program names the variable. (One from before would play without a word.)
+# Read once for each file as it is.
+$script:NativeTuneBuilt = @{}
+function Test-NativeTuneBuilt([string]$Repo) {
+    $exe = Get-NativeExe $Repo
+    if (-not $exe) { return $false }
+    $dll = Join-Path (Split-Path $exe -Parent) 'native\xiaohu_native.dll'
+    try {
+        if (-not [IO.File]::Exists($dll)) { return $false }
+        $key = "$dll|$([IO.File]::GetLastWriteTimeUtc($dll).Ticks)"
+        if (-not $script:NativeTuneBuilt.ContainsKey($key)) {
+            $script:NativeTuneBuilt[$key] = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($dll)).Contains($NativeTuneVar)
+        }
+        return [bool]$script:NativeTuneBuilt[$key]
+    } catch { return $false }
+}
+
+# What the last run came to, in words: from the lines of tune-state.txt. '' where it never ran.
+function Get-NativeTuneSaid([hashtable]$State, [string]$Language = '') {
+    $result = "$($State['result'])"
+    if (-not $result) { return '' }
+    $first = { param($text) ("$text".Trim() -split '\s+')[0] }
+    $with = @("$($State['goal'])", (& $first $State['before']), (& $first $State['after']))
+    $key = switch ($result) {
+        'reached' { 'tune_r_reached' } 'already' { 'tune_r_already' } 'offered' { 'tune_r_offered' } 'nearest' { 'tune_r_nearest' }
+        'nothing' { 'tune_r_nothing' } 'processor' { 'tune_r_processor' } 'held' { 'tune_r_held' } 'back' { 'tune_r_back' } 'no-save' { 'tune_no_save' }
+        default { 'tune_r_cut' }
+    }
+    $said = Get-NativeText $key $with $Language
+    # (When: as the game wrote it, "2027-01-01 08-30-00". The day and the time without the seconds, the same in every language.)
+    $when = if ("$($State['when'])" -match '^(\d{4}-\d{2}-\d{2}) (\d{2})-(\d{2})') { "$($Matches[1]) $($Matches[2]):$($Matches[3])" } else { '' }
+    if ($result -eq 'no-save') { return $said }
+    $said = if ($when) { Get-NativeText 'tune_last' @($when, $said) $Language } else { $said }
+    if ("$($State['rough'])" -eq '1' -and $result -notin 'cut', 'back', 'failed') { $said = "$said $(Get-NativeText 'tune_rough' @() $Language)" }
+    return $said
+}
+
+# What the page shows. CanRun: the big button may ask for it. Why: words where it may not. HasSave: there is a saved game to measure in.
+# Built: this Native knows of it. Asked: a start that tunes is asked for and not taken up yet (its goal in AskedFps). Last: when it last
+# ran ($null: never). Result: the game's word for what came of it. Said: that in words. Next: words for "the next start tunes".
+# $Hz: the screen's rate, for the goals. Only reads.
+function Get-NativeTuneState([string]$Repo, $Place, [int]$Hz = 0, [string]$Language = '') {
+    $o = @{ CanRun = $false; Why = ''; HasSave = $false; Built = $false; Asked = $false; AskedFps = 0; Last = $null; Result = ''; Said = ''; Next = ''
+        Goals = @(Get-NativeTuneGoals $Hz); Minutes = $NativeTuneMinutes; What = (Get-NativeText 'tune_what' @($NativeTuneMinutes) $Language) }
+    if (-not $Place -or $Place.Trouble -or -not $Place.Title) { $o.Why = Get-NativeText 'tune_not_here' @() $Language; return $o }
+    $state = Read-NativeTuneFile (Join-Path $Place.Title 'tune-state.txt')
+    $o.Result = "$($state['result'])"
+    $o.Said = Get-NativeTuneSaid $state $Language
+    if (-not $o.Said) { $o.Said = Get-NativeText 'tune_never' @() $Language }
+    if ("$($state['when'])" -match '^(\d{4})-(\d{2})-(\d{2}) (\d{2})-(\d{2})-(\d{2})$') {
+        try { $o.Last = New-Object DateTime ([int]$Matches[1]), ([int]$Matches[2]), ([int]$Matches[3]), ([int]$Matches[4]), ([int]$Matches[5]), ([int]$Matches[6]) } catch { }
+    }
+    $o.Built = Test-NativeTuneBuilt $Repo
+    $o.HasSave = [bool](Test-FileInside (Join-Path $Place.Title 'saves'))
+    # (What this launcher asked for and the game has not taken up: its stamp is not the one the game wrote down.)
+    $asked = "$([Environment]::GetEnvironmentVariable($NativeTuneVar))".Trim() -split '\s+'
+    if ($asked.Count -ge 3 -and $asked[0] -match '^\d+$' -and $asked[2] -cne "$($state['asked'])") {
+        $o.Asked = $true; $o.AskedFps = [int]$asked[0]; $o.Next = Get-NativeText 'tune_next' @($asked[0]) $Language
+    }
+    if (-not $o.Built) { $o.Why = Get-NativeText 'tune_old' @() $Language }
+    elseif (-not $o.HasSave) { $o.Why = Get-NativeText 'tune_no_save' @() $Language }
+    else { $o.CanRun = $true }
+    return $o
+}
+
+# The next start of Native from this launcher begins with the tune for $Fps frames a second; $Hand: what the player chose themselves may be
+# lowered too. Gives what it set ('' for a goal the game does not take). Then: today's Start-NativeGame.
+function Start-NativeTune([int]$Fps, [bool]$Hand = $false) {
+    if ($Fps -lt 20 -or $Fps -gt 500) { return '' }
+    $value = "$Fps $([int]$Hand) $([DateTime]::UtcNow.Ticks.ToString('x'))"
+    [Environment]::SetEnvironmentVariable($NativeTuneVar, $value)
+    return $value
+}
+
+# No start of this launcher tunes any more.
+function Stop-NativeTune { [Environment]::SetEnvironmentVariable($NativeTuneVar, $null) }
 
 # ---- The first setup --------------------------------------------------------------------------------------------
 

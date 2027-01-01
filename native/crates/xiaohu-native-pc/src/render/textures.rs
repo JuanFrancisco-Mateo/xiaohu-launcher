@@ -149,6 +149,8 @@ pub(crate) struct InPlace {
     waited: AtomicU8,
     /// The log has it that this one was left out.
     said: AtomicBool,
+    /// The copies and the asks there were at the ledger's last line ([`super::asked::ledger`]).
+    lined: [AtomicU32; 2],
 }
 
 /// Queues, for [`InPlace::owed`] (bitmask so a graphics copy never wipes a concurrent compute `left_out`).
@@ -291,6 +293,8 @@ pub(crate) struct Tex {
     /// The engine let it go: it stays alive for [`FRAMES`] more for lists begun before,
     /// but no newly recorded list may bind it ([`Tex::still`]).
     let_go: AtomicBool,
+    /// A list for a compute queue has handed it to its twins or back ([`Tex::handed_here_alone`]).
+    handed_beside: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -600,6 +604,16 @@ impl Tex {
         self.twins.get().map_or([None, None], |all| all.each_ref().map(Option::as_ref))
     }
 
+    /// A list for a compute queue hands it to its twins or back.
+    pub(super) fn handed_on_another_queue(&self) {
+        self.handed_beside.store(true, Relaxed);
+    }
+
+    /// No list for a compute queue ever did that: what the lists of the graphics queue leave on both sides stays as it is between them (`layouts.rs`, `Twin`).
+    pub(super) fn handed_here_alone(&self) -> bool {
+        !self.handed_beside.load(Relaxed)
+    }
+
     /// Shaders may write it, and what they write is not made yet.
     pub(crate) fn lacks_twins(&self) -> bool {
         self.twins.get().is_none()
@@ -627,6 +641,12 @@ impl Tex {
             self.really_written.store(true, Relaxed);
         }
         self.writes.fetch_add(1, Relaxed);
+    }
+
+    /// How often that was so: once for each list that writes it, and again whenever it became readable in between.
+    #[inline]
+    pub(super) fn times_written(&self) -> u32 {
+        self.writes.load(Relaxed)
     }
 
     /// Whether a real GPU write has targeted this texture since birth.
@@ -1703,6 +1723,7 @@ impl Textures {
             left: AtomicBool::new(false),
             shared: AtomicBool::new(false),
             let_go: AtomicBool::new(false),
+            handed_beside: AtomicBool::new(false),
         })
     }
 
@@ -1793,6 +1814,7 @@ impl Textures {
             stage: AtomicU8::new(InPlace::NOT_YET),
             waited: AtomicU8::new(0),
             said: AtomicBool::new(false),
+            lined: [const { AtomicU32::new(0) }; 2],
         })
     }
 
@@ -2719,6 +2741,28 @@ impl Textures {
         format!("; lazy unwritten targets: {n} freed ({} MiB saved; {LAZY_UAV}=1)", bytes >> 20)
     }
 
+    /// While `XIAOHU_NATIVE_TARGET_ALIASING=watch`: what the targets of the engine's pool would take if those shared memory that the console never has at the
+    /// same time, and what the engine's barriers said of them ([`super::alias::watch_line`]). Nothing shares any.
+    fn alias_watch_line(&self) -> String {
+        if !super::alias::watches() {
+            return String::new();
+        }
+        let all = self.all();
+        let lies = lies(&all);
+        // (Those that may share where sharing is on, [`Self::make_there_inner`]: one level, one slice, one plane, nothing beside them.)
+        let may = |t: &Arc<Tex>| t.title.samples == 1 && t.title.mips <= 1 && t.title.slices() == 1 && t.planes == 1 && !t.lacks_twins() && t.twins()[0].is_none();
+        let these: Vec<super::alias::Watched> = all
+            .iter()
+            .zip(&lies)
+            .filter(|((_, t), _)| t.title.drawn() && t.in_place.is_none() && !t.lies_beside && !t.is_dead())
+            .filter_map(|((object, t), l)| {
+                let pages = crate::system::memory::pool_pages_of(l.at, l.bytes)?;
+                Some(super::alias::Watched { object: *object, bytes: t.all_bytes(), last: t.used.last(), may: may(t), pages })
+            })
+            .collect();
+        super::alias::watch_line(&these, stale::now())
+    }
+
     /// Top-40 largest live drawn textures when `XIAOHU_NATIVE_TEXTURE_CENSUS=1`.
     fn census_line(&self) -> String {
         if !census_on() {
@@ -2793,6 +2837,32 @@ impl Textures {
         format!("; what shaders write beside depth textures: {have} have it with {} MiB, {wait} do without, {} times there was no memory for it", bytes >> 20, self.counts.twins_refused.load(Relaxed))
     }
 
+    /// What went back to the title's memory since this was last asked, the most bytes first ([`super::asked::ledger`]).
+    fn rows_ledger_line(&self) -> String {
+        const MOST: usize = 24;
+        if !super::asked::ledger() {
+            return String::new();
+        }
+        let mut rows: Vec<(u64, String)> = Vec::new();
+        for t in self.each() {
+            let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { continue };
+            let (how, asks) = p.name.known().unwrap_or(("its object is gone", 0));
+            let copies = p.copies.load(Relaxed);
+            let [copied, asked] = [(0, copies), (1, asks)].map(|(i, now)| now.wrapping_sub(p.lined[i].swap(now, Relaxed)));
+            if copied == 0 {
+                continue;
+            }
+            rows.push((
+                u64::from(copied) * p.rows.bytes,
+                format!("tex{} {}x{} f{} {} KiB {copied} times (the address: {how}, the object asked {asked} times)", t.id, t.title.width, t.title.height, t.title.format, p.rows.bytes >> 10),
+            ));
+        }
+        rows.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        let (all, bytes) = (rows.len(), rows.iter().map(|(b, _)| b).sum::<u64>() >> 20);
+        let named: Vec<String> = rows.into_iter().take(MOST).map(|(_, s)| s).collect();
+        format!("; rows that went back since the last line: {all} textures with {bytes} MiB: {}", named.join("; "))
+    }
+
     fn mirror_ahead_line(&self) -> String {
         self.mirror_ahead.as_ref().map_or_else(String::new, |ahead| ahead.line())
     }
@@ -2824,10 +2894,12 @@ impl Textures {
             c.left_bytes.load(Relaxed) >> 20,
             self.old_ones()
                 + &self.twins_line()
+                + &self.rows_ledger_line()
                 + &self.dead_line()
                 + &self.proactive_line()
                 + &self.unwritten_line()
                 + &self.alias.line()
+                + &self.alias_watch_line()
                 + &went()
                 + &self.pool_line()
                 + &self.mirror_ahead_line()
@@ -2902,6 +2974,7 @@ mod tests {
             stage: AtomicU8::new(InPlace::NOT_YET),
             waited: AtomicU8::new(0),
             said: AtomicBool::new(false),
+            lined: [const { AtomicU32::new(0) }; 2],
         };
         assert!(mk(256).wanted() && mk(TINY_IN_PLACE).wanted(), "tiny targets stay copied");
         let big = mk(TINY_IN_PLACE + 256);
@@ -2911,6 +2984,27 @@ mod tests {
         assert_eq!(big.owed.load(SeqCst), COMPUTE, "graphics copy must not wipe compute owed bit");
         big.copied(COMPUTE);
         assert_eq!(big.owed.load(SeqCst), 0);
+    }
+
+    /// The ledger names what went back since its last line, and how often its object was asked where it lies; nothing else is named.
+    #[test]
+    fn the_ledger_names_what_goes_back() {
+        let Some(gpu) = Gpu::get() else { return };
+        let memory = Box::leak(vec![0u8; 64 << 10].into_boxed_slice()).as_ptr() as u64;
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let mut of = words(3, 64, 64, 1, 1, 28, 1, TARGET);
+        of[11] = 0x100;
+        let object = resources::tests::plain(of, memory);
+        let t = textures.of(object, &of).expect("a texture");
+        let p = t.in_place.as_ref().expect("a place in the title's memory");
+        p.copied(GRAPHICS);
+        assert_eq!(textures.rows_ledger_line(), "", "off");
+        super::super::asked::TEST_LEDGER.set(true);
+        p.copied(GRAPHICS);
+        let first = textures.rows_ledger_line();
+        assert!(first.contains(&format!("tex{} 64x64 f28 16 KiB 2 times (the address: given or written down, the object asked 0 times)", t.id)), "{first}");
+        assert!(textures.rows_ledger_line().contains("0 textures with 0 MiB"), "nothing since then");
+        super::super::asked::TEST_LEDGER.set(false);
     }
 
     /// What nobody has the address of is left out after its first copies; with a net it comes once in so many frames, also when it is written no more.

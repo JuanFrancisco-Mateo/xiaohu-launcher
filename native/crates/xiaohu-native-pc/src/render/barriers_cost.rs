@@ -383,6 +383,89 @@ fn what_barriers_cost() {
     println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
 }
 
+/// What the clock of our lists costs the card (`work.rs`): each list takes the time where it begins and behind its last wait, and has both copied for the
+/// processor. Here pieces of work stand for the lists, with a wait for everything between them as at a list's end. In the log of a player some 87 lists a frame.
+#[test]
+#[ignore = "a measurement"]
+fn what_our_clock_costs() {
+    let Some(gpu) = Gpu::get() else { return };
+    let d = &gpu.device;
+    let Some(code) = compiled("cs_6_0", "RWStructuredBuffer<uint> o : register(u0); [numthreads(8, 8, 1)] void main(uint3 i : SV_DispatchThreadID) { o[i.x & 1023] = i.y; }") else {
+        return;
+    };
+    let root = signature(d);
+    // SAFETY: plain creations and lists of our own, run to their end; the query places and the answers have room for each piece.
+    unsafe {
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = d.CreateComputePipelineState(&desc).unwrap();
+        std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+        let buffer = committed(d, D3D12_HEAP_TYPE_DEFAULT, 65536, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let heap = |count| {
+            let mut queries: Option<ID3D12QueryHeap> = None;
+            d.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 }, &mut queries).unwrap();
+            queries.unwrap()
+        };
+        let (around, each) = (heap(2), heap(2 * EACH));
+        let times = committed(d, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        let answers = committed(d, D3D12_HEAP_TYPE_READBACK, 16 * u64::from(EACH), D3D12_RESOURCE_FLAG_NONE);
+        let rate = gpu.queue.GetTimestampFrequency().unwrap() as f64;
+        let wait = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let waits = [D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &wait } }];
+        // Whether the times are taken, copied for each, or copied for all at the end.
+        let ways = [("no clock", [false; 3]), ("two times each", [true, false, false]), ("two times each, copied for each (ours)", [true, true, false]), ("two times each, copied for all behind the last", [true, false, true])];
+        for groups in [1u32, 64, 256] {
+            println!("{EACH} pieces of {groups}x{groups} groups, with a wait behind each:");
+            let mut least = [f64::MAX; 4];
+            // (By turns, so that the card's clock is the same for all.)
+            for _ in 0..20 {
+                for ((_, [clock, copies, last]), least) in ways.iter().zip(&mut least) {
+                    gpu.run(|l| {
+                        l.SetComputeRootSignature(&root);
+                        l.SetPipelineState(&pso);
+                        l.SetComputeRootUnorderedAccessView(0, buffer.GetGPUVirtualAddress());
+                        l.Barrier(&waits);
+                        l.EndQuery(&around, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        for i in 0..EACH {
+                            if *clock {
+                                l.EndQuery(&each, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i);
+                            }
+                            l.Dispatch(groups, groups, 1);
+                            l.Barrier(&waits);
+                            if *clock {
+                                l.EndQuery(&each, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i + 1);
+                            }
+                            if *copies {
+                                l.ResolveQueryData(&each, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i, 2, &answers, 16 * u64::from(i));
+                            }
+                        }
+                        if *last {
+                            l.ResolveQueryData(&each, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2 * EACH, &answers, 0);
+                        }
+                        l.EndQuery(&around, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        l.ResolveQueryData(&around, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                    });
+                    let t: Vec<u64> = gpu.read_buffer(&times, 0, 16).chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+                    *least = least.min((t[1] - t[0]) as f64 / rate * 1e6 / f64::from(EACH));
+                }
+            }
+            for ((name, _), us) in ways.iter().zip(least) {
+                println!("  {us:7.3} us ({:+6.3}; for 87 lists {:+6.3} ms)  {name}", us - least[0], (us - least[0]) * 0.087);
+            }
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
 /// What a target or a depth texture loses where it rests between being drawn into and being read. A card keeps such textures packed, and a layout that
 /// everybody may use on every queue (`COMMON`, our home) can mean that it unpacks them first and reads them whole: on some of AMD's cards perhaps, and
 /// nobody has measured it. Here each is cleared, drawn into in many places, taken to where it rests, read from end to end, and taken back, all with the

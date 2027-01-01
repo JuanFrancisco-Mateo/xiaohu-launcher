@@ -11,6 +11,8 @@ use super::base::ready::not_ready;
 use std::sync::Arc;
 #[path = "studio.rs"]
 pub(super) mod studio;
+#[path = "front.rs"]
+pub(super) mod front;
 
 use crate::panels::f1::base::game::settings::{Page, When};
 
@@ -46,6 +48,8 @@ pub(super) struct Place {
     pub(super) pad: bool,
     /// Where the mouse was at the last poll: hover picks a row only when it moved.
     last_cursor: Option<(u32, u32)>,
+    /// The last click, if it opened a page or asked something: the second press of a double click is no click of its own there.
+    last_press: Option<(mouse::MenuClick, std::time::Instant)>,
     /// The tab under the mouse (lit).
     hover_tab: Option<usize>,
     /// The list's first row on a tab, as last painted or as the wheel put it, and whether the
@@ -69,6 +73,8 @@ pub(super) struct Place {
     mapping: Option<Mapping>,
     /// The render scale's bar was moved, and its value is not given yet.
     pub(super) moved: Option<super::render_scale::Moved>,
+    /// The first page shows the rows of the screen, which its row "Screen" opens ([`front`]).
+    screen: bool,
 }
 
 /// MAP CONTROLLER BUTTONS under way: the step (an index into [`MAP_STEPS`]), the
@@ -199,6 +205,14 @@ pub(super) enum Item {
     ModCost,
     /// Starts the comparison with and without mods; wants a second press.
     ModCompare,
+    /// The first page's own rows ([`front`]): the render scale in three words, the upscaler, ray tracing as on or off, ...
+    Sharp,
+    Way,
+    Rays,
+    /// ... the page of the screen and the way back from it, and the pages as they always were.
+    Screen,
+    ToFront,
+    AllSettings,
 }
 
 struct Section {
@@ -229,7 +243,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         // SHARPENER, TEXTURE LOD BIAS; the base's own beside the Xiaohu Native row
         // nearest them.
         &[
-            ("look.section.presets", &["+picture_preset", "+fps60", "+optimised"]),
+            ("look.section.presets", &["+picture_preset", "+fps60", "+extra_fps", "+optimised"]),
             ("look.mine.title", &["*my_profiles"]),
             (
                 "look.section.output",
@@ -384,6 +398,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+hid_pads",
                     "+sc_haptics",
                     "+sc_gyro",
+                    "+pad_left_dead",
+                    "+pad_left_sens",
+                    "+pad_left_curve",
+                    "+pad_right_dead",
+                    "+pad_right_sens",
+                    "+pad_right_curve",
+                    "+pad_trigger_dead",
                 ],
             ),
             (
@@ -426,7 +447,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         // What the menu does (profiles, export, preload, save...) is on the action bar under
         // every tab ([`entries`]), not here.
         &[
-            ("look.section.menu", &["*benchmark", "*tune", "*see", "*text", "+menu_key", "+menu_layout", "+menu_graphs"]),
+            ("look.section.menu", &["*benchmark", "*tune", "*see", "*text", "+menu_key", "+menu_opens", "+menu_layout", "+menu_graphs"]),
             ("look.section.folders", &["*zip_logs"]),
             ("look.section.shaders", &["+preload_workers", "+more_shaders"]),
         ],
@@ -679,7 +700,7 @@ pub(super) fn find_poll(s: &mut State, held: u32, raw_vks: &[u8], now: std::time
     };
     stop_finding(s);
     let tabs = tabs(s);
-    let found = tabs.iter().enumerate().filter(|(_, tab)| tab.name != QUICK && tab.name != SEARCH).find_map(|(ti, tab)| {
+    let found = tabs.iter().enumerate().filter(|(_, tab)| !matches!(tab.name, front::FRONT | QUICK | SEARCH)).find_map(|(ti, tab)| {
         rows(tab).iter().position(|&item| item == Item::PadBind(i)).map(|ri| (ti, ri))
     });
     if let Some((ti, ri)) = found {
@@ -953,12 +974,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o]),
                     Item::Start(n) if matches!(super::extra::STARTS[n].key, "faster_rays" | "leaner_objects") => true,
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
-                        "picture_preset"|"fps60"|"optimised"|"reflex_own_lead"|"second_queue"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"rayless_light"|"rt_faster"|"ray_reconstruction"|"sharpener"|"shadow_lift"
+                        "picture_preset"|"fps60"|"extra_fps"|"optimised"|"reflex_own_lead"|"second_queue"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"rayless_light"|"rt_faster"|"ray_reconstruction"|"sharpener"|"shadow_lift"
                         |"shorter_waits"
                         |"fg_keep_full"|"fg_room"|"eight_gb"|"sharp_at_speed"|"far_detail"|"crisp_shadows"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
-                        |"menu_key"|"menu_layout"|"menu_graphs"
+                        |"menu_key"|"menu_opens"|"menu_layout"|"menu_graphs"
                         // (Off in every preset, as motion blur is, whose row is here too: who wants it back finds it.)
                         |"depth_of_field"
                         // (On by itself: who has trouble with it finds it without Expert.)
@@ -970,6 +991,16 @@ fn tabs(s: &State) -> Vec<Tab> {
             }
             page.sections.retain(|sec|!sec.items.is_empty());
             if page.sections.is_empty(){page.sections.push(Section{title:"look.section.presets",items:vec![Item::Text,Item::See]});}
+        }
+    }
+    // "Extra fps" stands under "60 fps" as well while that is on: the same row twice, so what one of them has the other has. (The search names it once.)
+    if let (Some(sixty), Some(more)) = (super::extra::start("fps60"), super::extra::start(super::base::extra_fps::ROW))
+        && super::extra::STARTS[sixty].values.get(super::extra::shown(s, sixty)).is_some_and(|value| value.0 == "1")
+    {
+        for section in tabs.iter_mut().filter(|t| t.name == "look.tab.picture").flat_map(|t| t.sections.iter_mut()) {
+            if let Some(at) = section.items.iter().position(|item| *item == Item::Start(sixty)) {
+                section.items.insert(at + 1, Item::Start(more));
+            }
         }
     }
     // QUICK's second part: the rows changed this session that are not cards already.
@@ -988,16 +1019,18 @@ fn tabs(s: &State) -> Vec<Tab> {
             quick.sections.push(Section { title: "look.section.recent", items: recent });
         }
     }
+    // The first page, over the same settings.
+    tabs.insert(0, front::tab(s));
     // The search's results: every row whose name has all the words typed, once, in the
     // order of the tabs (not QUICK's copies). The English names count too: a language typed
     // through an input method (Chinese, Japanese, Korean) reaches the box as plain letters.
     if let Some(words) = &s.menu.look.search {
         let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
         let mut found: Vec<Item> = Vec::new();
-        for t in tabs.iter().filter(|t| t.name != QUICK) {
+        for t in tabs.iter().filter(|t| !matches!(t.name, front::FRONT | QUICK)) {
             for section in &t.sections {
                 for &item in &section.items {
-                    if !found.contains(&item) && named(&words, || format!("{} {}", label_of(s, item), t_section(section.title))) {
+                    if !found.contains(&item) && named(&words, || format!("{} {} {}", label_of(s, item), t_section(section.title), front::also(s, item))) {
                         found.push(item);
                     }
                 }
@@ -1082,6 +1115,59 @@ pub(super) fn tools_open(s: &State) -> bool {
     studio::active(s)
 }
 
+/// Every row: its page, its place there and what it is.
+#[cfg(test)]
+pub(super) fn all_rows(s: &State) -> Vec<(usize, usize, Item)> {
+    let of = |(tab, page): (usize, &Tab)| rows(page).into_iter().enumerate().map(|(at, item)| (tab, at, item)).collect::<Vec<_>>();
+    tabs(s).iter().enumerate().flat_map(of).collect()
+}
+
+/// Turns to row `at` of a page, as the mouse over it does, and says what a click on it hits.
+#[cfg(test)]
+pub(super) fn point_to(s: &mut State, tab: usize, at: usize) -> dmenu::Hit {
+    let n = tabs(s).len();
+    let place = &mut s.menu.look;
+    place.tab = tab;
+    place.row.resize(n, 0);
+    place.row[tab] = at;
+    place.top = None;
+    place.bar = None;
+    place.shortcut = None;
+    place.choosing = None;
+    place.last_press = None;
+    let lines = view(s).lines;
+    let row = (0..lines.len()).filter(|&i| !matches!(lines[i], Line::Heading(_))).nth(at).expect("the row has a line");
+    dmenu::Hit::Row { row, back: false, tag: false }
+}
+
+/// The values the list shows, and what is said of the row picked.
+#[cfg(test)]
+pub(super) fn reads(s: &State) -> (Vec<String>, String) {
+    let v = view(s);
+    let values = v.lines.into_iter().filter_map(|line| if let Line::Row { value, .. } = line { Some(value) } else { None }).collect();
+    (values, v.help_text)
+}
+
+/// The last click, which opened or asked something, was so long ago.
+#[cfg(test)]
+pub(super) fn last_press_was(s: &mut State, ago: std::time::Duration) {
+    let (_, at) = s.menu.look.last_press.as_mut().expect("a click that opened or asked something");
+    *at = std::time::Instant::now() - ago;
+}
+
+/// What a press left behind: the page or the list that is open, what is said, and what the menu waits for.
+#[cfg(test)]
+pub(super) fn left_by(s: &State) -> String {
+    let heading = view(s).lines.into_iter().find_map(|line| match line {
+        Line::Heading(name) => Some(name),
+        Line::Row { .. } => None,
+    });
+    let page = heading.filter(|_| page_open(s));
+    let place = &s.menu.look;
+    let waits = (menu::rebinding(s), place.finding.is_some(), place.mapping.is_some(), place.choosing);
+    format!("page {page:?}, note {:?}, waits {waits:?}", s.menu.note)
+}
+
 /// What is in the search box, if it is open.
 #[cfg(test)]
 pub(super) fn searched(s: &State) -> Option<String> {
@@ -1133,6 +1219,7 @@ fn label_of(s: &State, item: Item) -> String {
         Item::ModTextures => t("look.mods.textures.label").to_owned(),
         Item::ModCost => t("look.mods.cost.label").to_owned(),
         Item::Mod(i) => super::mods::entries(s).get(i).map(super::mods::name).unwrap_or_default(),
+        Item::Sharp | Item::Way | Item::Rays | Item::Screen | Item::ToFront | Item::AllSettings => front::label(s, item),
         item => action_key(item).map(|key| t(&format!("{key}.label")).to_owned()).unwrap_or_default(),
     }
 }
@@ -1791,6 +1878,19 @@ fn opt_index(opt: &super::Opt, picks: &[super::Pick]) -> usize {
     }
 }
 
+/// What the simple view calls an option nobody chose here. One that the player has in the launcher or in Classic counts all the same, and is named: frame
+/// generation from the launcher ran at 2x, and the row said "Off (Default)".
+pub(super) fn name_of_nobodys(opt: &super::Opt) -> String {
+    match opt.def.target.layer_default() {
+        _ if opt.classic.is_some() => opt.display_text(None),
+        _ if opt.def.key == "upscaler" => "Automatic".to_owned(),
+        Some("off") => "Off (Default)".to_owned(),
+        Some("on") => "On (Default)".to_owned(),
+        None => "Game Default".to_owned(),
+        _ => opt.display_text(None),
+    }
+}
+
 /// Which choice the default of `opt` is, if it is one of them.
 fn usual_choice(opt: &super::Opt) -> Option<usize> {
     if opt.def.key == "upscaler" && opt.classic.is_none() {
@@ -1853,6 +1953,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Mnk if mnk_fixed().is_none() => Some((2, usize::from(mouse::live_enabled()))),
         Item::Profile => Some((mouse::Profile::ALL.len(), profile_index())),
         Item::PadBind(i) => Some((bindings::ACTIONS.len(), pad_action_index(i))),
+        Item::Sharp | Item::Way | Item::Rays => front::values(s, *item),
         Item::Mods(which) => Some(super::mods::switch(s, which)).filter(|now| now.fixed.is_none()).map(|now| (2, usize::from(now.on))),
         _ => None,
     }
@@ -1869,12 +1970,15 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             if let Some(&pick) = picks.get(to)
                 && s.opts[o].wanted != pick
             {
+                // (Chosen from the row's list beside "60 fps": the row is the player's from here on.)
+                super::base::sixty_own::by_hand(s, item);
                 menu::change(s, o, pick);
             }
         }
         Item::Text => menu::set_value(s, "text", (to != TEXT_DEFAULT).then_some(TEXTS[to].0)),
         Item::Start(i) => {
             if super::extra::current(s, i) != to {
+                super::base::sixty_own::by_hand(s, item);
                 super::extra::pick(s, i, to);
                 let o = &super::extra::STARTS[i];
                 super::picture::after_set(o.key, o.values[to].0);
@@ -1891,6 +1995,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Profile => set_profile(s, to),
         Item::PadBind(i) => set_pad_binding(s, i, to),
         Item::Mods(which) => super::mods::set(s, which, to != 0),
+        Item::Sharp | Item::Way | Item::Rays => front::set(s, item, to),
+        Item::Screen | Item::ToFront | Item::AllSettings => {}
         Item::PadFind
         | Item::PadMap
         | Item::Restart(_)
@@ -1936,14 +2042,15 @@ fn set_mnk(s: &mut State, on: bool) {
 }
 
 /// The mouse on the menu, as Xiaohu Native's menu takes it: a click on a tab turns to it, on Q or E
-/// turns back or on, on a row picks it and steps its value (back on its `<`), on the bar opens
+/// turns back or on, on a row picks it and does what Enter does there, but for a row of many
+/// values, which goes to the next one (back on its `<`, [`row_press`]), on the bar opens
 /// a menu or acts (twice for a restart), on an answer answers; the wheel moves the cursor.
 /// True if anything changed.
 pub(super) fn mouse(s: &mut State) -> bool {
     // Clicks come from their window messages, each where it landed: the button's state, read
     // once a frame, misses a quick click at the menu's frame rate (it needed a slow "focused"
     // click).
-    let clicks = mouse::take_menu_clicks();
+    let mut clicks = mouse::take_menu_clicks();
     let notches = mouse::take_menu_wheel();
     if menu::rebinding(s).is_some() { return false; }
     let mut changed = false;
@@ -1973,8 +2080,17 @@ pub(super) fn mouse(s: &mut State) -> bool {
         changed = true;
     }
     let hit_of = |(at, size): mouse::MenuClick| dmenu::painted_output().and_then(|output| client_to_output(at, size, output)).and_then(dmenu::hit_at);
-    if let Some(hit) = first_hit(clicks, hit_of) {
+    clicks.retain(|&next| !second_press(s, next));
+    if let Some((press, hit)) = first_hit(clicks, hit_of) {
+        // (Another page or an open list is something to read first, too.)
+        let place = |s: &State| (s.menu.look.tab, s.menu.look.screen, s.menu.look.choosing.is_some());
+        let (before, was, steps) = (page_open(s), place(s), steps(s, hit));
         click(s, hit);
+        let to_read = !before && page_open(s) || was != place(s) || !steps && asks(s);
+        s.menu.look.last_press = to_read.then(|| (press, std::time::Instant::now()));
+        if menu::rebinding(s).is_some() {
+            menu::mouse_began_rebind(s);
+        }
         changed = true;
     }
     // The render scale's bar goes with the mouse that holds it, and gives its value when that lets go.
@@ -1988,6 +2104,40 @@ pub(super) fn mouse(s: &mut State) -> bool {
     }
     settle_top(s);
     changed
+}
+
+/// Whether a page of the tools or a list stands in place of the tab's rows.
+fn page_open(s: &State) -> bool {
+    studio::active(s) || super::tools::list_open()
+}
+
+/// Whether something is asked that the next press on the same place would answer. (Outside the tools' pages every note counts as a question: most of them are,
+/// and one that is not costs no more than a second press in the same half second.)
+fn asks(s: &State) -> bool {
+    if studio::active(s) { studio::asks(s) } else { s.menu.note.is_some() || s.menu.look.ask_reset || s.menu.look.ask_stay.is_some() }
+}
+
+/// Whether a click on `hit` only steps a row's value, which may be done as fast as anybody clicks.
+fn steps(s: &State, hit: dmenu::Hit) -> bool {
+    let dmenu::Hit::Row { row, back, .. } = hit else { return false };
+    !page_open(s) && item_at(s, row_item(s, row)).is_some_and(|item| row_press(s, item, back) != CONFIRM)
+}
+
+/// Whether `next` is the second press of a double click whose first one opened a page or asked something: it was made before anybody could read that.
+fn second_press(s: &State, next: mouse::MenuClick) -> bool {
+    s.menu.look.last_press.is_some_and(|(first, at)| at.elapsed() < double_click() && same_place(first, next))
+}
+
+/// Whether two clicks are on one place of the window, as far as a hand keeps it: less than half a row apart.
+fn same_place((a, size): mouse::MenuClick, (b, now): mouse::MenuClick) -> bool {
+    size == now && (a.0 - b.0).abs().max((a.1 - b.1).abs()) <= size.1 / 90
+}
+
+/// How soon after the first the second press of a double click comes, as the player has it in Windows.
+pub(super) fn double_click() -> std::time::Duration {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+    // SAFETY: a plain question.
+    std::time::Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
 }
 
 /// A place on a bar from 0 to 1.
@@ -2009,13 +2159,9 @@ fn scale_row(s: &State) -> Option<usize> {
     }
 }
 
-/// Why the render scale cannot be changed here: "60 fps" holds it, or a variable of the player's.
-fn scale_held(var: &str) -> String {
-    if crate::panels::f1::base::begin::of_sixty(var) {
-        crate::panels::f1::base::core::i18n::format("look.scale.fps60", &[&crate::panels::f1::base::begin::sixty_ends_at()])
-    } else {
-        crate::panels::f1::base::core::i18n::format("menu.note.fixed_by_env", &[&var])
-    }
+/// The variable an option cannot be changed for. None: it can be, also where "60 fps" says what it is, which gives way to the player's hand.
+fn fixed_by(s: &State, o: usize) -> Option<&'static str> {
+    s.opts[o].def.env.filter(|var| s.opts[o].env.is_some() && !super::base::sixty_own::gives_way(var))
 }
 
 /// The one click a menu frame takes: the first of its clicks that lands on something. The
@@ -2023,8 +2169,8 @@ fn scale_held(var: &str) -> String {
 /// (another tab, a value list, the question), which is painted again only at the next present.
 /// A second click tested against the old places would hit what was there before, such as a
 /// row of the old tab, and change a setting on the new one. So the rest are dropped.
-fn first_hit(clicks: Vec<mouse::MenuClick>, hit_of: impl Fn(mouse::MenuClick) -> Option<dmenu::Hit>) -> Option<dmenu::Hit> {
-    clicks.into_iter().find_map(hit_of)
+fn first_hit(clicks: Vec<mouse::MenuClick>, hit_of: impl Fn(mouse::MenuClick) -> Option<dmenu::Hit>) -> Option<(mouse::MenuClick, dmenu::Hit)> {
+    clicks.into_iter().find_map(|click| Some((click, hit_of(click)?)))
 }
 
 /// The place among the tab's rows of line `row` of the painted list: the lines before it that
@@ -2032,6 +2178,13 @@ fn first_hit(clicks: Vec<mouse::MenuClick>, hit_of: impl Fn(mouse::MenuClick) ->
 fn row_item(s: &State, row: usize) -> usize {
     let v = view(s);
     v.lines[..row.min(v.lines.len())].iter().filter(|l| !matches!(l, Line::Heading(_))).count()
+}
+
+/// What row `at` of the tab shown is.
+fn item_at(s: &State, at: usize) -> Option<Item> {
+    let tabs = tabs(s);
+    let tab = s.menu.look.tab.min(tabs.len() - 1);
+    rows(&tabs[tab]).get(at).copied()
 }
 
 /// The mouse moved to `point` (none: off the box): the row, bar place or open menu's entry
@@ -2140,12 +2293,29 @@ fn suggested_tier_with(height: u32, budget: u64, small_picks: bool) -> &'static 
     }
 }
 
-/// What a click on `hit` does.
+/// What a click on a row presses: Enter, so that the mouse too opens, asks or starts what the row is for. (Once every click came as Right, which does
+/// nothing on most of those rows.) A row of more than two values goes to the next one, or back on its `<`, where Enter opens their list; so does the row of
+/// the presets, where Enter applies the one it shows.
+fn row_press(s: &State, item: Item, back: bool) -> u32 {
+    let steps = match item {
+        // (Those open their list: "Change", and "Sharper or faster" at a percent of the player's own.)
+        _ if front::only_lists(s, item) => false,
+        Item::Start(i) if super::picture::is_preset(i) => true,
+        _ => values_of(s, &item).is_some_and(|(n, _)| n > 2),
+    };
+    match (steps, back) {
+        (true, true) => LEFT,
+        (true, false) => RIGHT,
+        (false, _) => CONFIRM,
+    }
+}
+
 /// Flips Expert mode as the header's switch does (a pad's View tap).
 pub(super) fn toggle_expert(s: &mut State) {
     click(s, dmenu::Hit::Expert);
 }
 
+/// What a click on `hit` does.
 pub(super) fn click(s: &mut State, hit: dmenu::Hit) {
     click_inner(s, hit);
     settle_footer(s);
@@ -2166,7 +2336,8 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
             let place = &mut s.menu.look;
             place.expert = !place.expert;
             let expert = place.expert;
-            place.tab = 0;
+            // (The first page is the same with every setting and without: the others are what changes.)
+            place.tab = front::BEHIND;
             place.row.clear();
             place.top = None;
             place.search = None;
@@ -2187,20 +2358,26 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
         dmenu::Hit::More => studio::launch(s,false),
         dmenu::Hit::Optimize => studio::launch(s,true),
         dmenu::Hit::Preset(index) => {
-            if s.menu.look.tab == 0 && s.menu.look.search.is_none()
+            if s.menu.look.tab == front::BEHIND && s.menu.look.search.is_none()
                 && let Some(i) = super::extra::start("picture_preset")
                 && index < super::extra::STARTS[i].values.len()
             {
                 s.menu.look.bar = None;
                 s.menu.look.choosing = None;
-                s.menu.look.row.resize(s.menu.look.row.len().max(1), 0);
-                s.menu.look.row[0] = 0;
+                s.menu.look.row.resize(s.menu.look.row.len().max(front::BEHIND + 1), 0);
+                s.menu.look.row[front::BEHIND] = 0;
                 if super::picture::pending() == Some(index) {
                     super::picture::apply_preset(s, i, index);
                 } else {
                     super::picture::set_pending(Some(index));
                     s.menu.note = Some(t("look.simple.confirm").to_owned());
                 }
+            }
+        }
+        dmenu::Hit::Value(n) => {
+            if s.menu.look.choosing.is_some() {
+                s.menu.look.choosing = Some(n);
+                act_on(s, CONFIRM);
             }
         }
         dmenu::Hit::Answer(yes) => act_on(s, if yes { CONFIRM } else { BACK }),
@@ -2231,8 +2408,10 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
             s.menu.look.bar = None;
             s.menu.look.choosing = None;
             // (Beside its bar a click only picks the render scale's row.)
-            if scale_row(s).is_none() {
-                act_on(s, if back { LEFT } else { RIGHT });
+            if scale_row(s).is_none()
+                && let Some(press) = item_at(s, item).map(|item| row_press(s, item, back))
+            {
+                act_on(s, press);
             }
         }
         dmenu::Hit::Slide { row, at } => {
@@ -2249,8 +2428,8 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
             let Some(o) = scale_row(s) else { return };
             if let Some(why) = not_ready(s, Item::Opt(o)) {
                 s.menu.note = Some(why.to_owned());
-            } else if let Some(var) = s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-                s.menu.note = Some(scale_held(var));
+            } else if let Some(var) = fixed_by(s, o) {
+                s.menu.note = Some(crate::panels::f1::base::core::i18n::format("menu.note.fixed_by_env", &[&var]));
             } else {
                 note_recent(Item::Opt(o));
                 super::render_scale::drag(s, o, place_of(at), std::time::Instant::now());
@@ -2356,7 +2535,7 @@ fn client_to_output((cx, cy): (i32, i32), (cw, ch): (i32, i32), (width, height):
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
     if studio::active(s){studio::act(s,act);return}
-    if act==RESET_ALL && s.menu.look.pad && s.menu.look.tab==0 && s.menu.look.bar.is_none() &&
+    if act==RESET_ALL && s.menu.look.pad && s.menu.look.tab<=front::BEHIND && s.menu.look.bar.is_none() &&
         !s.menu.look.ask_reset && s.menu.look.ask_stay.is_none() && !super::tools::list_open() && s.menu.look.choosing.is_none(){
         studio::launch(s,false);
         return
@@ -2406,7 +2585,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
             for item in &list {
-                if let Item::Opt(o) = *item
+                if let Item::Opt(o) = front::real(s, *item).unwrap_or(*item)
                     && s.opts[o].env.is_none()
                 {
                     menu::change(s, o, None);
@@ -2483,11 +2662,19 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.choosing = Some((k + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
-            note_recent(list[at]);
+            note_recent(front::real(s, list[at]).unwrap_or(list[at]));
             set_to(s, list[at], k);
         } else if act & BACK != 0 {
             s.menu.look.choosing = None;
         }
+        return;
+    }
+    // The rows that only the first page has.
+    if act & (LEFT | RIGHT | CONFIRM | RESET) != 0
+        && act & (UP | DOWN | PREV_PAGE | NEXT_PAGE | RESET_ALL) == 0
+        && let Some(&item) = list.get(at)
+        && front::acts(s, item, act)
+    {
         return;
     }
     // The bar sits after the last row and before the first: down from the one and up from
@@ -2530,18 +2717,23 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 return;
             }
             note_recent(item);
+            // (A row "60 fps" sets is the player's from this click on, and the click goes on from what "60 fps" gave it.)
+            // (The bar of the render scale says it when it has moved: `render_scale::give`.)
+            if act & RESET != 0 || !matches!(item, Item::Opt(o) if super::render_scale::is(s.opts[o].def)) {
+                super::base::sixty_own::by_hand(s, item);
+            }
         }
         match list.get(at) {
             // The menu's actions are on the bar, not in a tab's rows; one put there would act
             // as on the bar.
             Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::Tune | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow | Item::ModAdd | Item::ModAddFolder | Item::ModOpen | Item::ModCompare)) => {
-                // (A click on a row comes as Right.)
+                // (Right opens these too.)
                 if act & CONFIRM != 0 || act & RIGHT != 0 && matches!(item, Item::ModAdd | Item::ModAddFolder | Item::ModOpen) {
                     run_action(s, item, armed);
                 }
             }
             Some(&Item::MyProfiles) => {
-                // (A click on a row comes as Right.)
+                // (So does Right.)
                 if act & (CONFIRM | RIGHT) != 0 {
                     run_action(s, Item::MyProfiles, armed);
                 }
@@ -2569,7 +2761,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
-                s.menu.note = Some(t(if super::extra::follows_controller(i) { "look.start.follows_controller" } else { "look.start.fixed" }).to_owned());
+                // (Ray tracing beside "60 fps" on a Radeon: why it does not give way.)
+                let held = super::base::sixty_own::variable_of(super::extra::STARTS[i].key).and_then(|variable| super::base::sixty_own::note(s, variable));
+                s.menu.note = Some(held.unwrap_or_else(|| t(if super::extra::follows_controller(i) { "look.start.follows_controller" } else { "look.start.fixed" }).to_owned()));
             }
             // Xiaohu Native's rows this build has no feature for yet: shown, not changed.
             Some(&Item::Start(i)) if waiting(s, i).is_some() => {
@@ -2677,13 +2871,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 super::mods::set(s, which, on);
             }
             Some(Item::ModTextures | Item::ModCost) => {}
+            // (Theirs is above: `front::acts`.)
+            Some(Item::Sharp | Item::Way | Item::Rays | Item::Screen | Item::ToFront | Item::AllSettings) => {}
             Some(&Item::Mod(i)) => {
                 if act & (CONFIRM | RIGHT) != 0 {
                     super::mods::open(s, i);
                 }
             }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-                Some(var) if super::render_scale::is(s.opts[o].def) => s.menu.note = Some(scale_held(var)),
+            Some(&Item::Opt(o)) => match fixed_by(s, o) {
                 Some(var) => s.menu.note = Some(crate::panels::f1::base::core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None if super::render_scale::is(s.opts[o].def) => super::render_scale::key(s, o, !back, std::time::Instant::now()),
@@ -2696,7 +2891,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             None => {}
         }
     } else if act & BACK != 0 {
-        menu::close(s);
+        if tabs[tab].name == front::FRONT && s.menu.look.screen {
+            front::leaves_the_screen(s);
+        } else {
+            menu::close(s);
+        }
     }
 }
 
@@ -2766,6 +2965,11 @@ struct View {
     tags: Vec<Vec<(String, dmenu::Mark)>>,
     /// Per line: how its row is drawn.
     kinds: Vec<dmenu::RowKind>,
+    /// On the first page, per line: what stands beside and under it. Empty on every other.
+    front: Vec<dmenu::Front>,
+    /// A line on each of `options`, and the one marked as the best with its word, where the open list has them.
+    explain: Vec<String>,
+    best: Option<(usize, String)>,
     /// QUICK's cards (`dmenu::MenuView::quick`), the search's words, and the cards beside the values.
     quick: usize,
     search: Option<String>,
@@ -2851,12 +3055,16 @@ fn view(s: &State) -> View {
     let mut n = 0;
     let mut pending_any = false;
     let mut line_items: Vec<(usize, Item)> = Vec::new();
+    // (How full the card is, over the rows that fill it. Without Expert the rows of Frame generation are in Graphics.)
+    if matches!(tabs[tab].name, "look.tab.picture" | "look.tab.frames") {
+        lines.extend(super::fits::card_line::now().map(Line::Heading));
+    }
     for section in &tabs[tab].sections {
         if section.title == RESULTS {
             let words = s.menu.look.search.clone().unwrap_or_default();
             let found = crate::panels::f1::base::core::i18n::format("look.search.found", &[&section.items.len(), &words.trim()]);
             lines.push(Line::Heading(upper(&found, chinese)));
-        } else {
+        } else if !section.title.is_empty() {
             lines.push(Line::Heading(upper(t(section.title), chinese || !s.menu.look.expert)));
         }
         for item in &section.items {
@@ -2876,6 +3084,11 @@ fn view(s: &State) -> View {
                         dim: false,
                         pending: false,
                     }
+                }
+                item @ (Item::Sharp | Item::Way | Item::Rays | Item::Screen | Item::ToFront | Item::AllSettings) => {
+                    let line = front::line(s, item);
+                    pending_any |= matches!(line, Line::Row { pending: true, .. });
+                    line
                 }
                 Item::MyProfiles => Line::Row {
                     label: t("look.mine.label").to_owned(),
@@ -3032,12 +3245,18 @@ fn view(s: &State) -> View {
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     let pending = super::extra::waits(s, i);
                     pending_any |= pending;
+                    // ("Extra fps" under "60 fps" is the first of the two there are then: set in, as what belongs to the row above it.)
+                    let under = o.key == super::base::extra_fps::ROW
+                        && section.items.iter().filter(|other| *other == item).count() > 1
+                        && !line_items[..line_items.len() - 1].iter().any(|(_, other)| other == item);
+                    let label = t(&format!("look.start.{}.label", o.key)).to_owned();
                     Line::Row {
-                        label: t(&format!("look.start.{}.label", o.key)).to_owned(),
+                        label: if under { format!("      {label}") } else { label },
                         value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values[at].clone() },
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
-                        dim: fixed || waiting(s, i).is_some(),
+                        // (What "60 fps" sets can be changed: the click makes the row the player's.)
+                        dim: (fixed && !super::base::sixty_own::variable_of(o.key).is_some_and(super::base::sixty_own::gives_way)) || waiting(s, i).is_some(),
                         pending,
                     }
                 }
@@ -3078,7 +3297,7 @@ fn view(s: &State) -> View {
                         values: vec![value.clone()],
                         value,
                         control: Control::Slider(scale::knob(part, scale::end_now(s).0)),
-                        dim: opt.env.is_some() || unused(s, opt),
+                        dim: (opt.env.is_some() && !opt.def.env.is_some_and(super::base::sixty_own::gives_way)) || unused(s, opt),
                         pending: false,
                     }
                 }
@@ -3091,7 +3310,7 @@ fn view(s: &State) -> View {
                             value: text.clone(),
                             values: vec![text.clone()],
                             control: Control::Choice,
-                            dim: true,
+                            dim: !opt.def.env.is_some_and(super::base::sixty_own::gives_way),
                             pending: false,
                         },
                         None => {
@@ -3108,14 +3327,7 @@ fn view(s: &State) -> View {
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let value = if !s.menu.look.expert && opt.wanted.is_none() {
-                                let name=match opt.def.key {
-                                    "upscaler"=>"Automatic".to_owned(),
-                                    _ if opt.def.target.layer_default()==Some("off")=>"Off (Default)".into(),
-                                    _ if opt.def.target.layer_default()==Some("on")=>"On (Default)".into(),
-                                    _ if opt.def.target.layer_default().is_none()=>"Game Default".into(),
-                                    _=>opt.display_text(None),
-                                };
-                                with_size(s,opt,None,name)
+                                with_size(s, opt, None, name_of_nobodys(opt))
                             } else {with_size(s, opt, opt.wanted, opt.display_text(opt.wanted))};
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
@@ -3129,8 +3341,14 @@ fn view(s: &State) -> View {
             lines.push(line);
         }
     }
+    let on_front = tabs[tab].name == front::FRONT;
+    let front = if on_front { front::dress(s, &mut lines, &line_items) } else { Vec::new() };
     // What the description beside the list is about: the bar's focus, else the row picked.
     let subject = if s.menu.look.bar.is_some() { bar_subject(s) } else { list.get(at).copied() };
+    let front_name = subject.filter(|_| on_front && s.menu.look.bar.is_none()).map(|item| front::label(s, item)).filter(|name| !name.is_empty());
+    let (explain, best) = subject.filter(|_| s.menu.look.choosing.is_some()).map(|item| front::explained(s, item)).unwrap_or_default();
+    // (Ray tracing is said of as on its other page.)
+    let subject = subject.map(|item| if item == Item::Rays { front::real(s, item).unwrap_or(item) } else { item });
     let (help_title, help_text, options, mut notes) = match subject.as_ref() {
         Some(Item::Export) => (
             t("look.share.export.label").to_owned(),
@@ -3156,6 +3374,7 @@ fn view(s: &State) -> View {
             let key = tools_action(item).unwrap_or_default();
             (t(&format!("{key}.label")).to_owned(), t(&format!("{key}.about")).to_owned(), Vec::new(), Vec::new())
         }
+        Some(&item @ (Item::Sharp | Item::Way | Item::Rays | Item::Screen | Item::ToFront | Item::AllSettings)) => front::help(s, item),
         Some(Item::MyProfiles) => (t("look.mine.title").to_owned(), t("look.mine.about").to_owned(), Vec::new(), Vec::new()),
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),
@@ -3282,7 +3501,10 @@ fn view(s: &State) -> View {
                 None if super::extra::from_next_start(o.key) => vec![t("look.console.next").to_owned()],
                 None => Vec::new(),
             };
-            if super::extra::follows_controller(i) {
+            // (That "60 fps" sets the row on this PC, or that it is the player's own beside it: in the place of the variable's name.)
+            if let Some(says) = super::base::sixty_own::variable_of(o.key).and_then(|variable| super::base::sixty_own::note(s, variable)) {
+                notes.push(says);
+            } else if super::extra::follows_controller(i) {
                 notes.push(t("look.start.follows_controller").to_owned());
             } else if super::extra::fixed(i) {
                 notes.push(crate::panels::f1::base::core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
@@ -3334,6 +3556,13 @@ fn view(s: &State) -> View {
                     notes.insert(0, t("look.sixty.left_out").to_owned());
                 }
                 notes.extend(super::base::sixty::note());
+                // (The rows the player changed himself beside it: it leaves them alone.)
+                notes.extend(super::base::sixty_own::left_to_you());
+            }
+            // (What one may see of the step that is chosen, part by part: a part that goes out of the table goes out of this too.)
+            if o.key == super::base::extra_fps::ROW {
+                let itself = menu::value(s, o.key).is_none() && super::base::begin::by_itself(o.key);
+                notes.extend(super::base::extra_fps::note(at, itself));
             }
             if o.key == "ray_tracing" && crate::render::rays_are_on_trial() {
                 notes.push(t("look.start.ray_tracing.experimental").to_owned());
@@ -3413,7 +3642,7 @@ fn view(s: &State) -> View {
                 {
                     notes.push(crate::panels::f1::base::core::i18n::format(why, &[&end]));
                 }
-                if opt.env.is_none() {
+                if fixed_by(s, o).is_none() {
                     notes.push(format!("\t{}", t("look.scale.hint")));
                 }
             } else if opt.def.key == "scaling_mode" {
@@ -3425,8 +3654,8 @@ fn view(s: &State) -> View {
                 notes.push(t(if scale { "look.res.needs_upscaler" } else { "look.res.unused_upscaler" }).to_owned());
             }
             match (&opt.env, opt.def.env) {
-                // (Said above, with its why.)
-                (Some(_), Some(var)) if scale && crate::panels::f1::base::begin::of_sixty(var) => {}
+                // (In plain words, and that a click here makes the row the player's.)
+                (Some(_), Some(var)) if crate::panels::f1::base::begin::of_sixty(var) => notes.extend(super::base::sixty_own::note(s, var)),
                 (Some((text, _)), Some(var)) => notes.push(crate::panels::f1::base::core::i18n::format("menu.effect.env", &[&var, text])),
                 _ => {
                     let when = opt.when(s.live);
@@ -3454,6 +3683,12 @@ fn view(s: &State) -> View {
                     }
                 }
             }
+            if opt.env.is_none()
+                && let Some(says) = opt.def.env.and_then(|var| super::base::sixty_own::note(s, var))
+            {
+                // (Changed by the player beside "60 fps": the row is his own.)
+                notes.push(says);
+            }
             if opt.env.is_none() {
                 // What the first value, the default, is.
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
@@ -3479,11 +3714,23 @@ fn view(s: &State) -> View {
             None => (String::new(), String::new(), Vec::new(), Vec::new()),
         },
     };
+    let help_title = front_name.unwrap_or(help_title);
+    let help_text = subject.filter(|_| on_front && s.menu.look.bar.is_none()).and_then(|item| front::about(s, item)).unwrap_or(help_text);
+    // (What a row of the first page stands for. Its list is another one than that row's, so nothing is reckoned for a place in it.)
+    let (memory, choosing) = match subject.and_then(|item| front::real(s, item)) {
+        Some(real) => (Some(real), None),
+        None => (subject, s.menu.look.choosing),
+    };
+    if let Some(says) = memory.and_then(|item| super::fits::card_line::choice(s, item, choosing)) {
+        notes.insert(0, format!("\t{says}"));
+    }
     if let Some(why) = subject.and_then(|item| not_ready(s, item)) {
         notes = vec![why.to_owned()];
     } else if (s.menu.look.choosing.is_some() || !notes.first().is_some_and(|n| n.starts_with(dmenu::WARNS)))
-        && let Some(line) = subject.and_then(|item| super::fits::for_row(s, item, s.menu.look.choosing))
+        && let Some(line) = memory.and_then(|item| super::fits::for_row(s, item, choosing))
     {
+        // (The row it speaks of has another name on the first page.)
+        let line = if on_front { line.replace(t("look.fits.tip.resolution"), t("look.front.size.tip")) } else { line };
         notes.insert(0, format!("{}{line}", dmenu::WARNS));
     }
     // An untested option of the title's: its effect here is not known.
@@ -3505,7 +3752,7 @@ fn view(s: &State) -> View {
         let mut row: Vec<(String, dmenu::Mark)> = Vec::new();
         if tabs[tab].name == SEARCH
             && let Some(home) = tabs.iter().find(|t_| {
-                t_.name != QUICK && t_.name != SEARCH && t_.sections.iter().any(|sec| sec.items.contains(&item))
+                !matches!(t_.name, front::FRONT | QUICK | SEARCH) && t_.sections.iter().any(|sec| sec.items.contains(&item))
             })
         {
             row.push((upper(t(home.name), chinese), dmenu::Mark::Quiet));
@@ -3532,8 +3779,14 @@ fn view(s: &State) -> View {
         if matches!(lines.get(line), Some(Line::Row { pending: true, .. })) {
             row.push((upper(t("look.tag.restart"), chinese), dmenu::Mark::Warn));
         }
-        if over && super::fits::helps(s, item) {
+        if over && super::fits::helps(s, front::real(s, item).unwrap_or(item)) {
             row.push((upper(t("look.tag.memory"), chinese), dmenu::Mark::Warn));
+        }
+        // (The first page says what a row costs only where that was measured.)
+        if on_front {
+            row.extend(front::cost(s, item).map(|says| (says, dmenu::Mark::Quiet)));
+            tags[line] = row;
+            continue;
         }
         if s.menu.look.studio.initial.iter().find(|(i,_)|*i==item)
             .is_some_and(|val| !s.menu.look.studio.last.contains(val)) {
@@ -3548,6 +3801,10 @@ fn view(s: &State) -> View {
             };
             if let Some(cost)=impact {row.push((format!("{cost} cost"),dmenu::Mark::Quiet));}
         }
+        // (The last one is the first to have room.)
+        if matches!(lines.get(line), Some(Line::Row { dim: false, .. })) {
+            row.extend(super::fits::card_line::tag(s, item).map(|says| (says, dmenu::Mark::Quiet)));
+        }
         tags[line] = row;
     }
     // (No tab has a grid of cards or rows drawn as buttons.)
@@ -3556,6 +3813,7 @@ fn view(s: &State) -> View {
     let mut icons = vec![MenuIcon::StarGear; lines.len()];
     for &(line, item) in &line_items {
         icons[line] = match item {
+            item if on_front => front::icon(s, item),
             Item::Opt(o) => icons::of(s.opts[o].def.key),
             Item::Start(i) => icons::of(super::extra::STARTS[i].key),
             Item::Neural(_) => MenuIcon::Spark,
@@ -3570,6 +3828,9 @@ fn view(s: &State) -> View {
     }
     let mut view = View {
         kinds,
+        front,
+        explain,
+        best,
         shortcut: s.menu.look.shortcut,
         phase: s.menu.look.studio.phase,
         preview: !s.menu.look.expert && !studio::active(s) && !super::tools::list_open()
@@ -3673,6 +3934,8 @@ fn view(s: &State) -> View {
         view.kinds = vec![dmenu::RowKind::Plain; view.lines.len()];
         view.quick = 0;
         view.presets = None;
+        view.front.clear();
+        view.explain.clear();
         view.bar = None;
     }
     if let Some(target) = s.menu.look.shortcut {
@@ -3914,6 +4177,8 @@ fn xiaohu_native_view(v: &View) -> dmenu::MenuView {
         .map(|(n, line)| match line {
             Line::Heading(name) => dmenu::MenuRow::Heading(name.clone()),
             Line::Row { label, value, values, control, dim, pending } => {
+                // (A column has no room for the second line, so what belongs to the row above is set in as in every list.)
+                let label = if v.dock && v.front.get(n).is_some_and(|front| front.under) { format!("      {label}") } else { label.clone() };
                 let toggle = match control {
                     Control::Switch(on) => Some(*on),
                     Control::Choice | Control::Slider(_) => None,
@@ -3928,7 +4193,7 @@ fn xiaohu_native_view(v: &View) -> dmenu::MenuView {
                 let place = (v.expert && toggle.is_none() && values.len() >= 2)
                     .then(|| values.iter().position(|x| x == value).map(|i| (i + 1, values.len())))
                     .flatten();
-                let (label, value) = (label.clone(), value.clone());
+                let value = value.clone();
                 let tags = v.tags.get(n).cloned().unwrap_or_default();
                 let kind = match control {
                     Control::Slider(knob) => dmenu::RowKind::Slider(*knob),
@@ -3963,7 +4228,7 @@ fn xiaohu_native_view(v: &View) -> dmenu::MenuView {
         .map(|(_, ((word, _), key))| format!("{key} {word}"))
         .collect::<Vec<_>>()
         .join("   ");
-    let hint=if v.pad && v.tab==0 && v.presets.is_some() {format!("{} Tools   {} Select   {} Back",keys[0],keys[3],keys[4])} else {hint};
+    let hint=if v.pad && (v.presets.is_some() || !v.front.is_empty()) {format!("{} Tools   {} Select   {} Back",keys[0],keys[3],keys[4])} else {hint};
     let notes = v.notes.clone();
     dmenu::MenuView {
         tools_key: if v.playstation { "Create" } else if v.pad { "View" } else { "T" },
@@ -3980,7 +4245,8 @@ fn xiaohu_native_view(v: &View) -> dmenu::MenuView {
         hint,
         // The search's results are a tab of their own, not drawn in the strip.
         tabs: {
-            let names = if v.search.is_some() { v.tabs[..v.tabs.len().saturating_sub(1)].to_vec() } else { v.tabs.clone() };
+            // (The first page stands alone: "All settings" leads to the others, and so do the keys that turn the pages.)
+            let names = if !v.front.is_empty() && v.search.is_none() { v.tabs[..1].to_vec() } else if v.search.is_some() { v.tabs[..v.tabs.len().saturating_sub(1)].to_vec() } else { v.tabs.clone() };
             // The column's tab titles in capitals, easier to read at a glance (anth_iv, 12-17).
             if v.dock { names.iter().map(|n| n.to_uppercase()).collect() } else { names }
         },
@@ -4019,6 +4285,9 @@ fn xiaohu_native_view(v: &View) -> dmenu::MenuView {
         see: v.see,
         text: v.text,
         quick: v.quick,
+        front: v.front.clone(),
+        explain: v.explain.clone(),
+        best: v.best.clone(),
         search: v.search.clone(),
         search_hint: t("look.search.hint").to_owned(),
         live: v.live.clone(),

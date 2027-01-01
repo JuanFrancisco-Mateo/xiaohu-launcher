@@ -12,7 +12,7 @@ use std::time::Instant;
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
 use super::changed::{self, Turn};
-use super::{files, noted, porter, rings};
+use super::{files, hollow, noted, porter, rests, rings};
 use super::slow::{self, On};
 use super::space::{GRANULE, Space, Wants};
 use super::through::{self, Not, Open, Through, Way};
@@ -162,6 +162,14 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
+        if rests::said() != 0 {
+            space.rests.watch();
+            tracing::info!(
+                "PC renderer: vertices of the game's files that no draw reaches for {} frames rest, with no memory of the card's, {} (XIAOHU_NATIVE_VERTICES_REST=0: not)",
+                rests::after(),
+                if rests::said() == 2 { "wherever they are" } else { "where the card's memory is short" }
+            );
+        }
         Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), left: written::Left::default(), through: Through::default(), whys: Mutex::default() }
     }
 
@@ -296,6 +304,20 @@ impl Buffers {
         slow::spent(On::Buffers, began.elapsed());
     }
 
+    /// Without rays there are buffers nobody reads: once the last of them is made, the memory behind them goes back ([`hollow`]).
+    fn nobody_reads(&self, object: usize, len: u64) {
+        let those = {
+            let books = self.books();
+            hollow::group(object, len, |object| books.by_object.get(&object).copied())
+        };
+        // (Asked only here: by now the engine has its settings, and whether there are rays is known.)
+        let Some(those) = those.filter(|_| hollow::wanted()) else { return };
+        let bytes: u64 = those.iter().map(|&(address, len)| self.space.hollow(address, len)).sum();
+        if bytes != 0 {
+            tracing::info!("PC renderer: no rays, and {} MiB of the card's for what they hit go back: {} buffers only hits need have nothing behind them ({}=0: not)", bytes >> 20, those.len(), hollow::SWITCH);
+        }
+    }
+
     /// The engine made a buffer, or made it again; its first bytes are in its memory.
     ///
     /// # Safety
@@ -351,11 +373,18 @@ impl Buffers {
                     } else if readable(s.address, s.len) {
                         // SAFETY: just looked.
                         unsafe { self.put(s.address, s.address as usize, s.len) };
+                        // (Vertices of a file's: the title keeps these bytes as they are, so the card's copy may rest while nothing draws them.)
+                        if !alone && rests::may_be(s.len, s.bind, s.flags) {
+                            self.space.rests.comes(s.address, s.len, object);
+                        }
                     } else {
                         self.why("memory the processor cannot read");
                     }
                     if moved {
                         (self.moved)(s.address, s.len);
+                    }
+                    if s.bind & WRITTEN != 0 {
+                        self.nobody_reads(object, s.len);
                     }
                 }
                 Err(why) => self.why(&why),
@@ -386,6 +415,7 @@ impl Buffers {
         let began = Instant::now();
         // SAFETY: the caller's.
         let s = unsafe { self.seen(object) };
+        self.stays(s.address);
         if let Some(open) = through::closes(from) {
             // SAFETY: the caller's: what was filled here since the lock.
             unsafe { self.straight_done(&s, from, open, written) };
@@ -515,6 +545,7 @@ impl Buffers {
     /// `from` is readable for `len` bytes; the engine writes nothing else to the buffer before its unlock, which comes next for it on this thread.
     pub(crate) unsafe fn fills(&self, to: usize, from: usize, len: u64) -> bool {
         let (way, address) = (through::now(), to as u64);
+        self.stays(address);
         if way != Way::AsEver
             && let Some(whole) = self.straight(address, len)
         {
@@ -556,6 +587,7 @@ impl Buffers {
         if from == 0 {
             return;
         }
+        self.stays(address);
         if way != Way::AsEver
             && let Some(whole) = self.straight(address, 1)
         {
@@ -628,6 +660,7 @@ impl Buffers {
     pub(crate) unsafe fn filled(&self, object: usize) {
         let held = self.books().by_object.get(&object).copied();
         if let Some((address, len)) = held {
+            self.stays(address);
             self.counts.filled.fetch_add(1, Relaxed);
             // SAFETY: the memory of a live buffer of the engine's.
             unsafe { self.put(address, address as usize, len) };
@@ -655,9 +688,55 @@ impl Buffers {
             changed::gone(address, len);
             noted::gone(address, len);
             self.through.is_no_longer(address);
-            self.space.let_go(address, len);
+            // (One that rests gave its memory back when it went to rest.)
+            if !self.space.rests.goes(address, Some(object)) {
+                self.space.let_go(address, len);
+            }
         }
         held.is_some()
+    }
+
+    /// The engine writes a buffer's bytes anew, or is about to: one that rests comes back first, and it never rests again. (From now on the card's bytes
+    /// may be newer than the title's, and what comes back from rest is the title's.)
+    fn stays(&self, address: u64) {
+        if self.space.rests.watching() {
+            // (Twice: between the question and the word that it stays it may have gone to rest, and then it does not stay yet.)
+            for _ in 0..2 {
+                if self.space.rests.reached(address, 1) {
+                    wakes(&self.space, address, 1);
+                }
+                self.space.rests.stays(address, 1);
+            }
+        }
+    }
+
+    /// A frame ended: vertices that no draw has reached for long go to rest, where the card's memory is short ([`rests`]). Nothing reads their memory any
+    /// more then: a list is on its way for two or three frames, and the space keeps what is let go for six, as it does when the engine gives a buffer up.
+    pub(crate) fn frame(&self) {
+        /// Every so many frames so many are looked at, and so many may go at once.
+        const EVERY: u64 = 16;
+        const LOOKED: usize = 2048;
+        const MOST: usize = 64;
+        let resting = &self.space.rests;
+        if !resting.watching() {
+            return;
+        }
+        let now = self.space.frames();
+        resting.tick(now);
+        resting.moved().into_iter().for_each(|(address, len)| (self.moved)(address, len));
+        if !now.is_multiple_of(EVERY) || !rests::may_rest(rests::said(), super::card::short(), super::card::memory_used()) {
+            return;
+        }
+        self.rest(rests::after(), LOOKED, MOST);
+    }
+
+    /// Of `looked` buffers that may rest, up to `most` that no draw reached for `after` frames give their memory back. Returns how many.
+    fn rest(&self, after: u64, looked: usize, most: usize) -> usize {
+        self.space.rests.pass(after, looked, most, |address, len| {
+            // (No copy on its way comes behind this.)
+            porter::nothing_in(address, len);
+            self.space.let_go(address, len);
+        })
     }
 
     /// Streamed memory goes back: the buffers that lie in it are gone, whatever becomes of their objects.
@@ -668,17 +747,42 @@ impl Buffers {
         let (objects, gone) = {
             let mut b = self.books();
             let objects: Vec<usize> = b.by_address.range((address, 0)..(address + len.max(1), 0)).map(|((_, object), _)| *object).collect();
-            let gone: Vec<(u64, u64)> = objects.iter().filter_map(|&o| b.remove(o)).collect();
+            let gone: Vec<(usize, (u64, u64))> = objects.iter().filter_map(|&o| b.remove(o).map(|bytes| (o, bytes))).collect();
             (objects, gone)
         };
         objects.into_iter().for_each(rings::gone);
         let both: Vec<_> = self.in_place().extract_if(|_, (a, _)| a.wrapping_sub(address) < len.max(1)).map(|(_, bytes)| bytes).collect();
         both.into_iter().for_each(|(address, len)| self.space.no_longer(address, len));
         self.counts.streamed_out.fetch_add(gone.len() as u64, Relaxed);
-        for (address, len) in gone {
+        for (object, (address, len)) in gone {
             self.through.is_no_longer(address);
-            self.space.let_go(address, len);
+            // (One that rests gave its memory back when it went to rest.)
+            if !self.space.rests.goes(address, Some(object)) {
+                self.space.let_go(address, len);
+            }
         }
+        // (Behind them: no view that lasts shows this memory any more, and what comes there next may rest.)
+        self.space.rests.unviewed(address, len);
+    }
+
+    /// `XIAOHU_NATIVE_BUFFERS_CENSUS=1` (off by itself: it walks every buffer each time the lines are written): what the card's memory for buffers holds
+    /// ([`census`]), and what of it rests.
+    pub(crate) fn census(&self) -> Option<String> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_BUFFERS_CENSUS")) {
+            return None;
+        }
+        let rows: Vec<(u64, u64, u16, u16)> = {
+            let books = self.books();
+            let row = |(&object, &(address, len)): (&usize, &(u64, u64))| {
+                // SAFETY: an object in the books is alive: the engine says when one goes, and that waits for them.
+                let s = unsafe { Seen::at(object) };
+                (address, len, s.bind, s.flags)
+            };
+            books.by_object.iter().map(row).collect()
+        };
+        let (shown, bytes) = self.in_place().values().fold((0u64, 0u64), |(n, all), &(_, len)| (n + 1, all + len));
+        Some(format!("buffers' census: {}; {shown} more with {} MiB are the title's own memory, read where it lies", census(rows), bytes >> 20))
     }
 
     /// Every buffer there is, by address: its bytes, bind and memory flags, whether the card reads the title's own memory there, and for those
@@ -737,6 +841,7 @@ impl Buffers {
             + &rings::line()
             + &self.left.line()
             + &self.through.line()
+            + &self.space.rests.line()
             + &if memory::pool_is_told() {
                 let all: Vec<(u64, u64, u64)> = self.books().by_object.values().map(|&(at, len)| (at, len, len)).collect();
                 memory::pool_pages("buffers", all.into_iter())
@@ -746,9 +851,133 @@ impl Buffers {
     }
 }
 
+/// What rests of these bytes comes back to the card ([`rests`]): memory as for a new buffer, and the bytes the title has kept. Whoever is about to name
+/// bytes for the card asks [`rests::Rests::reached`] and calls this if it says so, before the draw is written down: the queue that runs the list waits
+/// for the memory as it does for a new buffer's.
+pub(super) fn wakes(space: &Space, address: u64, len: u64) {
+    let began = Instant::now();
+    let there = |at: u64, bytes: u64| -> Result<bool, String> {
+        // (Read by Windows into memory of ours: the engine may give the page back meanwhile.)
+        let mut kept = vec![0u8; bytes as usize];
+        if !files::copied(at, &mut kept) {
+            return Err(format!("the title has the bytes no more at {at:#x}"));
+        }
+        let moved = space.hold(at, bytes)?;
+        // (An older copy of the same bytes does not come behind this one.)
+        porter::nothing_in(at, bytes);
+        // SAFETY: bytes of our own, as many.
+        if let Err(why) = unsafe { space.write(at, kept.as_ptr(), bytes) } {
+            space.let_go(at, bytes);
+            return Err(why);
+        }
+        changed::filled(at, bytes);
+        Ok(moved)
+    };
+    if let Err(why) = space.rests.wake(address, len, there) {
+        /// How many are told of.
+        const TOLD: u64 = 8;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < TOLD {
+            tracing::warn!("PC renderer: vertices at rest did not come back for a draw at {address:#x}: {why}");
+        }
+    }
+    slow::spent(On::Buffers, began.elapsed());
+}
+
+/// What a buffer is for, by its bind and memory flags: the kinds of the census.
+fn kind(bind: u16, flags: u16) -> usize {
+    if bind & WRITTEN != 0 {
+        0
+    } else if bind & CONSTANTS != 0 {
+        1
+    } else if bind == 9 && flags == 0x1601 {
+        // (Read as vertices and by programs, written once by the processor: what the game's files bring.)
+        2
+    } else if bind & 1 != 0 {
+        3
+    } else if bind & 2 != 0 {
+        4
+    } else {
+        5
+    }
+}
+
+/// The census of the buffers that have memory of the card's, each as its first byte, its length, its bind and its memory flags: how much there is of each
+/// kind and how much of that in buffers of 1 MiB and more, how many bytes are named and how many different ones, how much memory stands behind them in
+/// pieces of 64 KiB and how much of that nothing lies in, and the largest.
+fn census(mut rows: Vec<(u64, u64, u16, u16)>) -> String {
+    const KINDS: [&str; 6] = ["written by the card", "constants", "vertices of files", "other vertices", "indices", "only read by programs"];
+    const LARGE: u64 = 1 << 20;
+    const LARGEST: usize = 8;
+    rows.sort_unstable();
+    let (mut named, mut different, mut granules, mut end, mut counted) = (0u64, 0u64, 0u64, 0u64, None::<u64>);
+    let mut by = [[0u64; 4]; 6];
+    for &(address, len, bind, flags) in &rows {
+        let to = address + len;
+        named += len;
+        if to > end {
+            different += to - address.max(end);
+            end = to;
+        }
+        if len != 0 {
+            let first = counted.map_or(address / GRANULE, |c| (address / GRANULE).max(c + 1));
+            let last = (to - 1) / GRANULE;
+            if last >= first {
+                granules += last - first + 1;
+                counted = Some(last);
+            }
+        }
+        let of = &mut by[kind(bind, flags)];
+        *of = [of[0] + 1, of[1] + len, of[2] + u64::from(len >= LARGE), of[3] + if len >= LARGE { len } else { 0 }];
+    }
+    let kinds: Vec<String> = KINDS
+        .iter()
+        .zip(by)
+        .filter(|(_, of)| of[0] != 0)
+        .map(|(name, of)| format!("{name}: {} with {} MiB ({} of 1 MiB and more with {} MiB)", of[0], of[1] >> 20, of[2], of[3] >> 20))
+        .collect();
+    rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
+    let largest: Vec<String> = rows.iter().take(LARGEST).map(|&(_, len, bind, flags)| format!("{} KiB {bind:#x}/{flags:#x}", len >> 10)).collect();
+    format!(
+        "{} buffers name {} MiB, {} MiB of different bytes in {} MiB of the card's in pieces of 64 KiB ({} MiB of that between them); {}; the largest: {}",
+        rows.len(),
+        named >> 20,
+        different >> 20,
+        (granules * GRANULE) >> 20,
+        (granules * GRANULE).saturating_sub(different) >> 20,
+        kinds.join(", "),
+        largest.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The census counts bytes two objects name once, and the pieces of 64 KiB two buffers lie in once.
+    #[test]
+    fn the_census_says_what_lies_there_and_what_is_lost_between() {
+        const MIB: u64 = 1 << 20;
+        let at = 0x11_b200_0000;
+        let rows = vec![
+            // Vertices of a file's, 2 MiB; a list behind them in the same 64 KiB; the same list under a second object.
+            (at, 2 * MIB, 9, 0x1601),
+            (at + 2 * MIB, 1000, 8, 0x1380),
+            (at + 2 * MIB, 1000, 8, 0x1380),
+            // Three MiB the card writes, elsewhere; and vertices too small to rest, which are vertices of files all the same.
+            (at + 64 * MIB, 3 * MIB, 0x88, 0x1381),
+            (at + 80 * MIB + 100, 4096, 9, 0x1601),
+        ];
+        let said = census(rows);
+        assert!(said.starts_with("5 buffers name 5 MiB, 5 MiB of different bytes in 5 MiB of the card's in pieces of 64 KiB (0 MiB of that between them); "), "{said}");
+        assert!(said.contains("written by the card: 1 with 3 MiB (1 of 1 MiB and more with 3 MiB)"), "{said}");
+        assert!(said.contains("vertices of files: 2 with 2 MiB (1 of 1 MiB and more with 2 MiB)"), "{said}");
+        assert!(said.contains("only read by programs: 2 with 0 MiB (0 of 1 MiB and more with 0 MiB)"), "{said}");
+        assert!(said.ends_with("the largest: 3072 KiB 0x88/0x1381, 2048 KiB 0x9/0x1601, 4 KiB 0x9/0x1601, 0 KiB 0x8/0x1380, 0 KiB 0x8/0x1380"), "{said}");
+        // Buffers of 4 KiB, each in 64 KiB of its own: fifteen sixteenths of the memory are between them.
+        let apart: Vec<_> = (0..32u64).map(|n| (at + n * 65536, 4096, 8, 0x1380)).collect();
+        assert!(census(apart).starts_with("32 buffers name 0 MiB, 0 MiB of different bytes in 2 MiB of the card's in pieces of 64 KiB (1 MiB of that between them); "));
+    }
 
     /// The quick search says what looking at every buffer says, up to what is enough.
     #[test]
@@ -1190,6 +1419,73 @@ mod tests {
         assert_eq!([sends(&a, m), sends(&a, m), sends(&a, m)], [BYTES as u64, BYTES as u64, 0]);
         [&a, &b, &c].into_iter().for_each(|o| buffers.released(at(o)));
         changed::TEST.set(false);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    /// Vertices of a file's that nothing draws give their memory back to the card; whoever reaches them finds them there again as they were; and one that
+    /// goes while it rests gives nothing back twice.
+    #[test]
+    fn vertices_nothing_draws_rest_and_come_back_as_they_were() {
+        let Some(gpu) = Gpu::get() else { return };
+        const AT: usize = 0x9_7c00_0000;
+        const LEN: usize = 256 << 10;
+        let m = memory(AT, 1 << 20);
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
+        space.rests.watch();
+        let buffers = Buffers::new(space.clone(), Box::new(|_| ()), Box::new(|_, _| ()));
+        let on_card = |at: usize| gpu.word_at(&space, at as u64);
+        let held = || space.counts.backed.load(Relaxed) - space.counts.given_back.load(Relaxed);
+        let frames = |n: u64| {
+            for _ in 0..n {
+                space.frame();
+                buffers.frame();
+            }
+        };
+        let before = held();
+        // 256 KiB of vertices as a file brings them, and a small buffer of another kind in the 64 KiB behind them.
+        (0..LEN / 4).for_each(|i| put(m + 4 * i, i as u32 + 1));
+        let v = object(m, (LEN / 16) as u32, 16, 9, 0x1601);
+        put(m + LEN + 0x100, 77u32);
+        let list = object(m + LEN + 0x100, 4, 4, 8, 0x1380);
+        // SAFETY: objects of the test's, here and below.
+        unsafe {
+            buffers.created(v.as_ptr() as usize);
+            buffers.created(list.as_ptr() as usize);
+        }
+        let ends = [0, LEN - 4].map(|i| (i, (i / 4) as u32 + 1));
+        assert!(ends.iter().all(|&(i, word)| on_card(m + i) == word));
+        assert_eq!(held(), before + LEN as u64 + GRANULE);
+        // Drawn in every frame it stays; then nothing draws it for long enough.
+        frames(rests::AFTER + 10);
+        assert!(!space.rests.reached(m as u64, 4));
+        assert_eq!(buffers.rest(rests::AFTER, 16, 16), 0, "a draw reached it just now");
+        frames(rests::AFTER);
+        assert_eq!(buffers.rest(rests::AFTER, 16, 16), 1);
+        frames(10);
+        assert_eq!((held(), space.backed(m as u64, LEN as u64), on_card(m + LEN + 0x100)), (before + GRANULE, false, 77), "its memory went, its neighbour's stayed");
+        // A draw names it by a root address somewhere inside: it is there before the draw is written down.
+        assert!(space.rests.reached(m as u64 + 0x1_2340, 4));
+        wakes(&space, m as u64 + 0x1_2340, 4);
+        assert!(space.backed(m as u64, LEN as u64) && !space.rests.reached(m as u64 + 0x1_2340, 4));
+        assert!(ends.iter().all(|&(i, word)| on_card(m + i) == word));
+        assert_eq!(held(), before + LEN as u64 + GRANULE);
+        // It rests again and the engine gives it up meanwhile: what it held went once.
+        frames(rests::AFTER);
+        assert_eq!(buffers.rest(rests::AFTER, 16, 16), 1);
+        buffers.released(v.as_ptr() as usize);
+        frames(10);
+        assert_eq!((held(), on_card(m + LEN + 0x100)), (before + GRANULE, 77));
+        // One the engine locks stays for good.
+        let again = object(m, (LEN / 16) as u32, 16, 9, 0x1601);
+        unsafe {
+            buffers.created(again.as_ptr() as usize);
+            buffers.unlocked(lock(m, again.as_ptr() as usize, [0, 0], 2).as_ptr() as usize, None);
+        }
+        frames(rests::AFTER + 1);
+        assert_eq!(buffers.rest(rests::AFTER, 16, 16), 0);
+        [&again, &list].into_iter().for_each(|o| buffers.released(o.as_ptr() as usize));
+        frames(10);
+        assert_eq!(held(), before);
         assert!(gpu.complaints().is_empty());
     }
 }

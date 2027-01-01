@@ -283,6 +283,7 @@ mod tests {
         assert_eq!(language_tag("en-GB"), Some("en"));
         assert_eq!(language_tag("en_US.UTF-8"), Some("en"));
         assert_eq!(language_tag("de-AT"), Some("de"));
+        assert_eq!(language_tag("cs-CZ"), Some("cs"));
         assert_eq!(language_tag("fr-CA"), Some("fr"));
         assert_eq!(language_tag("es-ES"), Some("es"));
         assert_eq!(language_tag("es_MX.UTF-8"), Some("es"));

@@ -195,7 +195,7 @@ impl Target {
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
-            Target::Reflex => Some("on"),
+            Target::Reflex => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9°"),
             Target::NvapiCvv => Some("off"),
@@ -738,11 +738,14 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
     RENAMED_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
 }
 
+/// The line of the player's file that says that Reflex was turned off for 4.3.1, once: what the file says of it since then the player chose.
+pub const REFLEX_OFF_ONCE: &str = "reflex_off_once";
+
 /// Keys other programs that share the file keep there, which this one has nothing for: they stay as they are, and nobody is warned of them.
 /// (`language`: that of the menu, which ours keeps in a file of its own. `bind_` and `macro_`: buttons of the pad.)
 pub fn anothers_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    ["language", "pipeline_cache_dir", "keep_graphics_pipelines"].contains(&key.as_str())
+    ["language", "pipeline_cache_dir", "keep_graphics_pipelines", REFLEX_OFF_ONCE].contains(&key.as_str())
         || key.starts_with("bind_")
         || key.starts_with("macro_")
 }
@@ -945,9 +948,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_preset",
         page: Page::Picture,
         label: "DLSS model",
-        about: "The model DLSS works with (E, K, J, M or L). Default chooses automatically (M, K at native size; on an RTX 40 K at Quality and Balanced too, on an RTX 20 or 30 E or K).",
+        about: "The model DLSS works with. Default chooses by the card (M, K at native size; on an RTX 40 K at Quality and Balanced too, on an RTX 20 or 30 E or K). Faster: one model lighter than that (E for K, K for M), less of the card's time and memory, softer where things move. Sharper: one model heavier, which costs an RTX 20 or 30 most. Or a letter: E, K, J, M, L.",
         target: Target::DlssPreset,
-        choices: &[c("k", 11.0), c("j", 10.0), c("m", 13.0), c("l", 12.0), c("e", 5.0)],
+        choices: &[c("faster", 100.0), c("sharper", 101.0), c("k", 11.0), c("j", 10.0), c("m", 13.0), c("l", 12.0), c("e", 5.0)],
         when: When::Now,
         env: Some("XIAOHU_NATIVE_DLSS_PRESET"),
     },
@@ -1107,7 +1110,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "reflex",
         page: Page::Picture,
         label: "NVIDIA Reflex",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
+        about: "Quicker controls: the game begins each frame as late as the card can take it, so what the pad does shows sooner. Costs some fps, so it is off by itself. Boost also holds the card at its highest clock. Frame generation has it on while it makes frames, unless you choose Off here; DLSS by way of Streamline always does. NVIDIA cards.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,

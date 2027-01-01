@@ -347,6 +347,14 @@ fn wants_three_with(said: Option<&str>, card: Option<Radeon>, default_card: bool
     }
 }
 
+/// Whether FSR 3.1 is preferred on an RX 6000 or 7000 where nobody named a version: by `XIAOHU_NATIVE_RADEON_FSR31_DEFAULT`, or by the player's word
+/// `faster` in the row of the upscaler's model (F1 > Picture > DLSS model), which stands for the lighter one of whoever makes the pictures. By AMD's own
+/// tables (FidelityFX SDK, `docs/techniques/super-resolution-ml.md` and `super-resolution-temporal.md`) FSR 4 takes 2.0 to 3.2 ms there (RX 7800 XT 2.05 and
+/// RX 6700 XT 2.46 at 2560x1440, RX 6900 XT 3.19 at 3840x2160) and FSR 3.1 0.4 to 1.0 ms for the same pictures; FSR 3.1 keeps 20 to 120 MB more.
+fn prefers_three(switch: bool, faster: bool) -> bool {
+    switch || faster
+}
+
 /// Whether FSR 3.1 is tried where the library refuses its own choice (`auto`).
 fn tries_three_next(said: Option<&str>) -> bool {
     said.is_some_and(|word| word.trim().eq_ignore_ascii_case("auto"))
@@ -449,13 +457,19 @@ impl Context {
     pub(super) unsafe fn new(device: &ID3D12Device, desc: *const u8) -> Result<Context, String> {
         let library = FSR.get().ok_or("it is not there")?;
         let said = std::env::var("XIAOHU_NATIVE_FSR_VERSION").ok();
-        let default_card = fsr31_default();
+        let faster = super::dlss::faster_chosen();
+        let default_card = prefers_three(fsr31_default(), faster);
         if wants_three_with(said.as_deref(), card::radeon(), default_card) {
             let all = versions(library, device, CREATE);
             match newest_three(&all) {
                 // SAFETY: by contract.
                 Some((id, name)) => match unsafe { Context::of(library, device, desc, Some(*id)) } {
-                    Ok(context) => return Ok(context),
+                    Ok(context) => {
+                        if said.is_none() && faster {
+                            tracing::info!("FSR: \"faster\": {name} makes the pictures in the place of the library's newest (F1 > Picture > DLSS model, or XIAOHU_NATIVE_FSR_VERSION)");
+                        }
+                        return Ok(context);
+                    }
                     Err(why) => tracing::warn!("FSR: {name} was asked for (XIAOHU_NATIVE_FSR_VERSION), but {why}. The library chooses"),
                 },
                 None => tracing::warn!("FSR: 3.1 was asked for (XIAOHU_NATIVE_FSR_VERSION), but the library has only {}. It chooses", named(&all)),

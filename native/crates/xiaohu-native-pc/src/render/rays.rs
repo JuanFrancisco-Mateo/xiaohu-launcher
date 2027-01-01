@@ -35,7 +35,7 @@ use super::mapper::Mapper;
 use super::space::buffer_desc;
 use super::views::Mapped;
 use crate::d3d::err;
-use crate::engine::parts::RAY_BUILDS_FAST;
+use crate::engine::parts::{RAY_BUILDS_FAST, RAY_FAR_BEAT};
 use crate::title::get;
 
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
@@ -119,7 +119,7 @@ fn short_list() -> bool {
     if TEST_SHORT_LIST.get() {
         return true;
     }
-    *ON.get_or_init(|| super::limit::in_set("XIAOHU_NATIVE_RAY_LIST_SHORT"))
+    *ON.get_or_init(|| super::limit::in_set("XIAOHU_NATIVE_RAY_LIST_SHORT") || std::env::var_os("XIAOHU_NATIVE_RAY_LIST_SHORT").is_none() && super::hollow::small())
 }
 
 /// The bytes of the list of places: a word for every [`ALIGN`] bytes of the structures' memory, if anybody (`on`) looks into it.
@@ -1411,6 +1411,8 @@ pub(crate) struct Rays {
     dealt: Mutex<Vec<(u64, u64)>>,
     /// Which new ones of files the engine takes into a frame.
     turns: Turns,
+    /// Which updates of far things are left out.
+    beat: Beat,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 5],
     /// Normals are kept beside structures and not corners ([`wants_normals`]).
@@ -1817,6 +1819,7 @@ impl Rays {
             fading: Mutex::default(),
             dealt: Mutex::default(),
             turns: Turns::new(new_ones_wait()),
+            beat: Beat::new(),
             signature,
             programs,
             normals: normals_are_kept(),
@@ -2009,6 +2012,10 @@ impl Rays {
             let of = get::<Inputs>(description);
             if !self.on && of.kind != TOP {
                 return [0; 3];
+            }
+            // (Nor is one of instances ever built: as on a card that builds none. The engine's five took 16 MiB.)
+            if !self.on && super::hollow::small() {
+                return [NOBODY; 3];
             }
             self.sizes(&of, &of.geometries())
         }
@@ -2967,8 +2974,30 @@ impl Rays {
         c.waited_most.fetch_max(waited, Relaxed);
     }
 
+    /// A list of `count` instances is built: which of them [`Self::far_seen`] wants to have ([`Beat::window`]).
+    pub(super) fn far_window(&self, count: u32) -> Option<(u32, usize)> {
+        self.beat.window(self.frame.load(Relaxed), count)
+    }
+
+    pub(super) fn far_seen(&self, count: u32, instances: &[[u32; 16]]) {
+        self.beat.sees(count, instances);
+    }
+
+    /// Whether a structure that is there already goes without an update this time ([`beat`]).
+    pub(super) fn rests(&self, address: u64) -> bool {
+        self.beat.rests(address, self.frame.load(Relaxed))
+    }
+
+    /// One of geometry is built anew at `address`.
+    pub(super) fn far_anew(&self, address: u64) {
+        self.beat.anew(address);
+    }
+
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        if RAY_FAR_BEAT.is_in_place() {
+            self.beat.frame(now);
+        }
         // (Before the memory is anybody's again. Where something was built since, the entry is that one's.)
         {
             let taken = self.taken();
@@ -3070,8 +3099,9 @@ impl Rays {
             0 => String::new(),
             kept => format!(" ({kept} lengths of packed triangles kept and not looked up)"),
         };
+        let rested = self.beat.line();
         format!(
-            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date{lengths}, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
+            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date{lengths}{rested}, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked{}, {} taken, {} given back, {} without memory; {} of files copied to where they stay, {} MiB less, {} times there was no room for that{of_files}; still ones of the engine's: {} to be traced fast, {} to be built fast, {} neither; {} times one was named before it was built; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
@@ -3269,6 +3299,11 @@ mod ready;
 #[path = "rays_far.rs"]
 mod far;
 use far::Far;
+
+#[path = "rays_beat.rs"]
+mod beat;
+use beat::Beat;
+pub(super) use beat::PIECE as FAR_PIECE;
 
 #[path = "rays_turns.rs"]
 mod turns;

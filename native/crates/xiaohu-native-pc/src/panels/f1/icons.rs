@@ -4,6 +4,7 @@ use crate::panels::brand::canvas::MenuIcon;
 /// Of a tab, by the key of its name.
 pub(super) fn of_tab(name: &str) -> MenuIcon {
     match name.rsplit('.').next().unwrap_or(name) {
+        "front" => MenuIcon::StarGear,
         "quick" => MenuIcon::Bolt,
         "picture" | "quality" => MenuIcon::Eye,
         "lighting" | "shadows" => MenuIcon::Sun,

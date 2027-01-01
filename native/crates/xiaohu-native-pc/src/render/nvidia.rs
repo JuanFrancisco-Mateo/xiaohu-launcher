@@ -3,12 +3,12 @@
 //!
 //! | switch | what | in the translating engine, RTX 4070 |
 //! |---|---|---|
-//! | `XIAOHU_NATIVE_GROUND_PLANTS` | the ground's grass and small plants: [`GROUND`] | with the next -0.18 ms in the city, about -1.2 in a meadow |
+//! | `XIAOHU_NATIVE_GROUND_PLANTS` | the ground's grass and small plants: [`GROUND`]. Off by itself here, where the translation is faster ([`Asked::by_itself`]) | with the next -0.18 ms in the city, about -1.2 in a meadow |
 //! | `XIAOHU_NATIVE_BONED_THINGS` | things that hang on bones, vehicles among them: [`BONED`] | see above |
 //! | `XIAOHU_NATIVE_LEAVES` | trees and bushes: [`LEAVES`] | -0.21 ms in the city |
 //! | `XIAOHU_NATIVE_WIDE_LOADS` | the wide builds: `1` where the engine runs one of ours anyway, `all` also where it runs a translation | -0.35 to -0.5 ms for sixty |
 //! | `XIAOHU_NATIVE_LIGHT_FORMS` | off by itself: compute programs of the light written anew, the same bits on made-up data: [`LIGHT`] | not measured |
-//! | `XIAOHU_NATIVE_FOG_MARCH` | off by itself: the march through fog, air and clouds with a step's reads asked for together: [`FOG`] | 28 to 41 % less time for the two of a clear day against the older texts, outside the game; the others: not measured |
+//! | `XIAOHU_NATIVE_FOG_MARCH` | by itself on an RTX 20, 30 and 40 ([`fog_by_itself`]), else off: the march through fog, air and clouds with a step's reads asked for together: [`FOG`] | 28 to 41 % less time for the two of a clear day against the older texts, outside the game; in Native 0.342 ms and not 0.538 (1 Jan 2027, parked); the others: not measured |
 //! | `XIAOHU_NATIVE_RAY_JOBS` | off by itself: the lists of rays and of places to light made by a whole group, not by a thread or two: [`RAY_JOBS`] | not measured |
 //! | `XIAOHU_NATIVE_SKIP_HIDDEN`, `XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS` | off by itself: groups of triangles that this frame's own depth hides are left out by a closer test: [`HIDDEN`] | -0.1 to -0.2 ms, both -0.3 to -0.4 while turning |
 //! | `XIAOHU_NATIVE_MESH_TRIM` | off by itself: mesh programs without what their pixel program does not read ([`super::meshtrim`]) | not measured |
@@ -19,14 +19,15 @@
 //! | `XIAOHU_NATIVE_FAR_LEAVES` | off by itself, and seen: from 20 to 60 m on trees and bushes lose a share of their leaves, and the others grow ([`far_leaves`]) | not measured |
 //! | `XIAOHU_NATIVE_AS_TRANSLATED` | off by itself: the programs it names run as the translation makes them, although there are ones of ours: [`Kept`] | not measured |
 //!
-//! All others are on by themselves with an NVIDIA card (`0` turns one off) and nothing with another: neither has such a card's pack the forms, nor is one looked for.
+//! All others but the ground's plants are on by themselves with an NVIDIA card (`0` turns one off) and nothing with another: neither has such a card's pack
+//! the forms, nor is one looked for.
 //! Which form a pipeline has is part of the name it is kept under, so a switch costs its own pipelines alone.
 //!
 //! `XIAOHU_NATIVE_WIDE_LOADS=<hash>,<hash>` is `1` and these programs of `all` besides: for those that were found to be faster.
 //!
 //! `all` is not the default: the translation has its views in the root signature already, and nobody has measured the two against each other.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use super::desc::Stage;
 use super::pack::{Code, Pack, Program};
@@ -36,6 +37,8 @@ const NVIDIA: u32 = 0x10de;
 
 /// The mesh programs of the ground cover.
 const GROUND: [u64; 2] = [0xa6a6_702e_5c2a_8ba9, 0xdf4b_2c77_98c1_4c90];
+/// Their switch. Where nobody says it they are the translation's ([`Asked::by_itself`]).
+const GROUND_SWITCH: &str = "XIAOHU_NATIVE_GROUND_PLANTS";
 /// Those of things on one bone a corner, and on up to four.
 const BONED: [u64; 2] = [0x0a2e_a81c_a59d_6510, 0x29f7_805f_fefc_2e63];
 /// Those of trees and bushes, each with the pixel programs it stands before.
@@ -89,6 +92,10 @@ const FOG: [u64; 16] = [
 /// those of what is drawn in batches (trees, plants, the distant city). Neither keeps a group the title leaves out, and both ask the depth this very frame
 /// has drawn first. A leaf the wind takes out of its group's sphere is what the cube of the title's test forgives and this one does not: so the second has a
 /// switch of its own.
+///
+/// Of plants the second reaches the rigid ones alone (`adc5c689b0552cc2`, `903776ba469c8bac`): only their mesh programs go by the list it writes. Those on
+/// bones ([`VOTING`]) and the ground's ([`GROUND`]) run every group of every plant that is left, and no program asks whether the depth hides one
+/// of these groups. (Of a plant as a whole the title's programs before them can ask it: [`super::grass_depth`].)
 const HIDDEN: [u64; 2] = [0x3b47_1c12_2be7_9b3e, 0x4fb4_1636_9fc5_0b6e];
 
 /// The mesh programs whose builds that ask have their groups vote ([`votes`]).
@@ -258,7 +265,7 @@ impl Asked {
             boned: on("XIAOHU_NATIVE_BONED_THINGS"),
             leaves: on("XIAOHU_NATIVE_LEAVES"),
             light: asked("XIAOHU_NATIVE_LIGHT_FORMS"),
-            fog: asked("XIAOHU_NATIVE_FOG_MARCH"),
+            fog: asked(FOG_SWITCH),
             rays: asked("XIAOHU_NATIVE_RAY_JOBS"),
             hidden: [part("XIAOHU_NATIVE_SKIP_HIDDEN", "closer_things"), part("XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", "closer_plants")],
             near: part("XIAOHU_NATIVE_GRASS_NEAR", "grass_near"),
@@ -279,6 +286,24 @@ impl Asked {
             trim: asked("XIAOHU_NATIVE_MESH_TRIM"),
             as_translated: Kept::named(&word("XIAOHU_NATIVE_AS_TRANSLATED")),
         }
+    }
+
+    /// [`Self::of`], and the ground's plants as they are where nobody says a word for them: the translation's.
+    ///
+    /// Ours were written for the translating engine and were faster there. Here the translation is: in seven runs at one place full of plants (31 Dec 2026,
+    /// RTX 4070, 1704x960, the card's clock pass by pass, two blocks of runs) the g-buffer's pass of the ground's plants took 1.21 to 1.33 ms with ours
+    /// (four runs, 5.06 to 5.11 us a draw) and 1.09 to 1.16 with the translation (three, 4.35 to 4.37), 0.12 to 0.17 ms less in either block, while no
+    /// other pass differed by more than 0.05. Three more runs with ours that day had 4.7 to 4.9 us a draw. The picture is the title's own.
+    /// `XIAOHU_NATIVE_GROUND_PLANTS=1` has ours again, and so has whoever asks for a form that ours alone have ([`Self::needs_ground`]).
+    fn by_itself(maker: u32, wine: bool, says: impl Fn(&str) -> Option<String>) -> Asked {
+        let asked = Asked::of(maker, wine, &says);
+        if says(GROUND_SWITCH).is_some() || asked.needs_ground() { asked } else { Asked { ground: false, ..asked } }
+    }
+
+    /// Whether something is asked for that only our programs of the ground's plants have: the builds that ask how far to draw ([`plants_near`]), halves two
+    /// in a number, or the wide build of such a pair.
+    fn needs_ground(&self) -> bool {
+        self.near || self.wide_pairs || GROUND.iter().any(|&mesh| self.pairs.takes(mesh))
     }
 
     /// Whether program `hash` stands in the place of the translation; none: it is of no group.
@@ -339,18 +364,35 @@ static ASKED: OnceLock<Asked> = OnceLock::new();
 /// Pipelines with one of ours or a wide build, and with a pair, for the log; and those of them the driver did not take.
 static TAKEN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
-/// The maker of the renderer's card is known.
-pub(super) fn drawn_with(maker: u32, wine: bool) {
+const FOG_SWITCH: &str = "XIAOHU_NATIVE_FOG_MARCH";
+/// Whether the quicker march through fog is there by itself on the cards of [`fog_by_itself`]. `false` takes it back: then it is for those alone who ask for it.
+const FOG_BY_ITSELF: bool = true;
+
+/// Whether it is there where nobody says a word for it: on an RTX 20, 30 and 40, by the card's name. Measured on an RTX 4070 alone (1 Jan 2027: 0.342 ms and
+/// not 0.538). Not on an RTX 50: dark blocks in the sky were told of there, and nobody has seen whether the mend of [`FOG`]'s text ends them. Not under Wine,
+/// nor on a card nobody knows.
+fn fog_by_itself(card: &str, wine: bool) -> bool {
+    use super::arch::{DlssTier, classify_dlss_tier};
+    // (A GTX 16 is of the same make as an RTX 20, and nobody has tried it.)
+    let known = matches!(classify_dlss_tier(0, 0, card), DlssTier::Turing | DlssTier::AmpereDesktop | DlssTier::AmpereLight | DlssTier::Ada);
+    FOG_BY_ITSELF && !wine && known && !card.to_ascii_uppercase().contains("GTX")
+}
+
+/// The maker and the name of the renderer's card are known.
+pub(super) fn drawn_with(maker: u32, card: &str, wine: bool) {
     // (What nobody says one word may ask for: [`super::faster_rays`], [`super::leaner_objects`].)
     let says = |name: &str| {
         std::env::var(name)
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| (super::faster_rays::asks(name) || super::leaner_objects::asks(name)).then(|| "1".to_owned()))
+            .or_else(|| (super::faster_rays::asks(name) || super::leaner_objects::asks(name) || name == FOG_SWITCH && fog_by_itself(card, wine)).then(|| "1".to_owned()))
     };
-    let asked = *ASKED.get_or_init(|| Asked::of(maker, wine, says));
+    let asked = *ASKED.get_or_init(|| Asked::by_itself(maker, wine, &says));
     if asked != NONE {
         tracing::info!("PC renderer: for NVIDIA's cards: {asked:?}");
+        if !asked.ground && says(GROUND_SWITCH).is_none() {
+            tracing::info!("PC renderer: the ground's plants are drawn by the translation, which is faster here ({GROUND_SWITCH}=1: by our programs)");
+        }
     }
     if let Pairs::Of(some) = asked.pairs {
         let names: Vec<String> = some.iter().map(|hash| format!("{hash:016x}")).collect();
@@ -448,6 +490,43 @@ pub(super) fn closer() -> u32 {
     u32::from(CLOSER_THINGS.on()) | u32::from(CLOSER_PLANTS.on()) << 1
 }
 
+/// How often the two words were asked for since the log's last line, each with its test on and off: for a draw of plants ([`votes`]), and for a dispatch of
+/// the first and of the second of [`HIDDEN`] ([`closer`]).
+static TESTED: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+
+/// [`votes`], counted.
+pub(super) fn votes_for_a_draw() -> u32 {
+    let word = votes();
+    TESTED[0][usize::from((word & 1) == 0)].fetch_add(1, Relaxed);
+    word
+}
+
+/// [`closer`], counted for the program of this sum.
+pub(super) fn closer_for(hash: Option<u64>) -> u32 {
+    let word = closer();
+    if let Some(i) = hash.and_then(|hash| HIDDEN.iter().position(|h| *h == hash)) {
+        TESTED[1 + i][usize::from(((word >> i) & 1) == 0)].fetch_add(1, Relaxed);
+    }
+    word
+}
+
+/// For the log: since the last time. Without it nobody sees that a part is on and has no work.
+pub(super) fn tests_line() -> Option<String> {
+    tested(TESTED.each_ref().map(|of| of.each_ref().map(|n| n.swap(0, Relaxed))))
+}
+
+/// (It says where a test was made, not how many groups went: only the card knows that.)
+fn tested(counts: [[u64; 2]; 3]) -> Option<String> {
+    let [votes, things, plants] = counts;
+    (counts != [[0; 2]; 3]).then(|| {
+        format!(
+            "groups of triangles: {} draws of plants on bones with the vote and {} without (group_vote); the closer test in {} dispatches for single things and not in {} \
+             (closer_things), in {} for rigid plants and the far city and not in {} (closer_plants)",
+            votes[0], votes[1], things[0], things[1], plants[0], plants[1]
+        )
+    })
+}
+
 /// How many pipelines had something of it so far; none: nothing is asked for.
 pub(super) fn line() -> Option<String> {
     let [own, pairs, refused] = [0, 1, 2].map(|i| TAKEN[i].load(Relaxed));
@@ -486,7 +565,7 @@ fn lacking(asked: Asked, pack: &Pack) -> Vec<String> {
         (asked.leaves, "XIAOHU_NATIVE_LEAVES", any(&leaves, Stage::Mesh, OWN)),
         (asked.light, "XIAOHU_NATIVE_LIGHT_FORMS", any(&LIGHT, Stage::Compute, OWN)),
         // (All of them: a pack of a version with the two of a clear day alone would leave the rain as it is, and nobody would know.)
-        (asked.fog, "XIAOHU_NATIVE_FOG_MARCH", FOG.iter().all(|&hash| there(hash, Stage::Compute, OWN))),
+        (asked.fog, FOG_SWITCH, FOG.iter().all(|&hash| there(hash, Stage::Compute, OWN))),
         (asked.rays, "XIAOHU_NATIVE_RAY_JOBS", any(&RAY_JOBS, Stage::Compute, OWN)),
         (asked.hidden[0], "XIAOHU_NATIVE_SKIP_HIDDEN", there(HIDDEN[0], Stage::Compute, OWN)),
         (asked.hidden[1], "XIAOHU_NATIVE_SKIP_HIDDEN_PLANTS", there(HIDDEN[1], Stage::Compute, OWN)),
@@ -632,6 +711,53 @@ pub(super) mod tests {
         }
     }
 
+    /// Where nobody says a word for them the ground's plants are the translation's; ours are there for whoever asks for them, or for a form that only
+    /// they have. Nothing else changes with it, and another maker's card has nothing of it as before.
+    #[test]
+    fn the_grounds_plants_are_the_translations_by_themselves() {
+        fn by_itself(all: &'static [(&str, &str)]) -> Asked {
+            Asked::by_itself(NVIDIA, false, |name| all.iter().find(|a| a.0 == name).map(|a| a.1.to_owned()))
+        }
+        assert_eq!(by_itself(&[]), Asked { ground: false, ..says(&[]) });
+        assert!(by_itself(&[]).forms(GROUND[0], Stage::Mesh, None).is_empty() && by_itself(&[]).forms(GROUND[1], Stage::Mesh, None).is_empty());
+        assert_eq!(by_itself(&[]).forms(BONED[0], Stage::Mesh, None), [WIDE, OWN]);
+        // What is said counts, either way.
+        for (word, ours) in [("1", true), ("on", true), ("0", false), (" off ", false)] {
+            let said: &'static [(&str, &str)] = vec![(GROUND_SWITCH, word)].leak();
+            assert_eq!((by_itself(said), by_itself(said).ground), (says(said), ours), "{word}");
+        }
+        // The forms that ours alone have bring ours with them, also when they only take turns.
+        let needing: [&'static [(&str, &str)]; 5] = [
+            &[("XIAOHU_NATIVE_GRASS_NEAR", "1")],
+            &[("XIAOHU_NATIVE_PC_PARTS", "grass_near,nothing:40")],
+            &[("XIAOHU_NATIVE_PAIR_PACK", "1")],
+            &[("XIAOHU_NATIVE_PAIR_PACK", "a6a6702e5c2a8ba9")],
+            &[("XIAOHU_NATIVE_WIDE_PAIRS", "1")],
+        ];
+        for needs in needing {
+            assert_eq!(by_itself(needs), says(needs), "{needs:?}");
+            assert!(by_itself(needs).ground, "{needs:?}");
+        }
+        // What names other programs does not: cars' halves, the vote of plants on bones, the closer test.
+        let others: [&'static [(&str, &str)]; 5] = [
+            &[("XIAOHU_NATIVE_PAIR_PACK", "cars,people")],
+            &[("XIAOHU_NATIVE_GROUP_VOTE", "1")],
+            &[("XIAOHU_NATIVE_SKIP_HIDDEN", "1")],
+            &[("XIAOHU_NATIVE_MESH_TRIM", "1")],
+            &[("XIAOHU_NATIVE_GRASS_NEAR", "0"), ("XIAOHU_NATIVE_PC_PARTS", "grass_near")],
+        ];
+        for other in others {
+            assert_eq!(by_itself(other), Asked { ground: false, ..says(other) }, "{other:?}");
+        }
+        // A word against them goes before a form of theirs, as it did.
+        assert!(!by_itself(&[(GROUND_SWITCH, "0"), ("XIAOHU_NATIVE_GRASS_NEAR", "1")]).ground);
+        assert_ne!(key_of(by_itself(&[])), key_of(says(&[])), "other pipelines: they are looked through once");
+        for maker in [0x1002, 0x8086, 0] {
+            assert_eq!(Asked::by_itself(maker, false, |_| None), NONE);
+            assert_eq!(Asked::by_itself(maker, false, |_| Some("1".to_owned())), NONE);
+        }
+    }
+
     #[test]
     fn a_switch_is_for_its_group_alone() {
         let (grass, thing, tree, light) = (GROUND[0], BONED[0], LEAVES[0].0, BASE[0]);
@@ -700,6 +826,19 @@ pub(super) mod tests {
         assert_eq!((votes() >> 8, SHARE.2 >> 7), (0, 0));
     }
 
+    /// Three pairs of counts, each at its place, and nothing where no program asked.
+    #[test]
+    fn the_log_says_where_the_tests_of_groups_are_made() {
+        assert_eq!(tested([[0; 2]; 3]), None);
+        let line = tested([[11, 12], [21, 22], [31, 32]]).unwrap();
+        let parts = ["11 draws of plants on bones with the vote and 12 without", "in 21 dispatches for single things and not in 22 (closer_things)", "in 31 for rigid plants"];
+        assert!(parts.iter().all(|part| line.contains(part)) && line.ends_with("and not in 32 (closer_plants)") && !line.contains("  "), "{line}");
+        // The words are the same as uncounted, and a program of neither kind counts for none.
+        assert_eq!((closer_for(None), closer_for(Some(GROUND[0])), votes_for_a_draw()), (closer(), closer(), votes()));
+        assert!(HIDDEN.into_iter().all(|hash| closer_for(Some(hash)) == closer()));
+        assert!(!VOTING.iter().any(|hash| GROUND.contains(hash) || HIDDEN.contains(hash)));
+    }
+
     /// The programs written anew are taken if they are asked for, and none of them is of another group.
     #[test]
     fn the_programs_written_anew_have_to_be_asked_for() {
@@ -744,6 +883,25 @@ pub(super) mod tests {
         assert_eq!(lacking(says(&[("XIAOHU_NATIVE_FOG_MARCH", "1")]), &pack("nvidia", &[])).iter().filter(|l| *l == "XIAOHU_NATIVE_FOG_MARCH").count(), 1);
         // One program, one place on the list.
         assert_eq!(FOG.into_iter().collect::<std::collections::HashSet<_>>().len(), FOG.len());
+    }
+
+    /// By itself it is there on the cards it was made for, and there only; the player's own word goes before that on every card.
+    #[test]
+    fn the_other_march_is_there_by_itself_on_an_rtx_20_30_and_40() {
+        let families: [(&[&str], bool); 6] = [
+            (&["NVIDIA GeForce RTX 2060", "NVIDIA GeForce RTX 2080 Ti", "NVIDIA GeForce RTX 2070 with Max-Q Design"], true),
+            (&["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 3070 Laptop GPU", "NVIDIA GeForce RTX 2050"], true),
+            (&["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4090 Laptop GPU", "NVIDIA RTX 4000 SFF Ada Generation"], true),
+            (&["NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 5090 Laptop GPU", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"], false),
+            (&["NVIDIA GeForce GTX 1660 Ti", "NVIDIA GeForce GTX 1080", "NVIDIA GeForce RTX 6090", ""], false),
+            (&["AMD Radeon RX 7900 XT", "Intel(R) Arc(TM) B580 Graphics"], false),
+        ];
+        for (cards, there) in families {
+            for card in cards {
+                assert_eq!(fog_by_itself(card, false), there && FOG_BY_ITSELF, "{card}");
+                assert!(!fog_by_itself(card, true), "{card} under Wine");
+            }
+        }
     }
 
     #[test]

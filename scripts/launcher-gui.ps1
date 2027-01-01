@@ -55,11 +55,24 @@ param(
     [switch]$NoReport,
     # With -SelfTest: optional injected temporary root for all self-test writes (defaults to [IO.Path]::GetTempPath()).
     [string]$SelfTestTempRoot = '',
+    # The new face (scripts\ui\frame.ps1; its rules: scripts\tests\ui\CONTRACT.md): -New opens it, whatever launcher.ini says; with -SelfTest or -Snapshot it is the new face that is tested or drawn. -NewPage: that page alone.   # new face
+    [switch]$New,
+    [ValidateSet('', 'Play', 'Before', 'Mods', 'Settings', 'Help')][string]$NewPage = '',
     # Tests only: the real window, shown off-screen without taking the focus, closed after this many seconds; prints what
     # it read (exit 0 when This PC was read).
     [int]$CloseAfter = 0
 )
 $ErrorActionPreference = 'Stop'
+# A clock for the start, off unless asked for: XIAOHU_START_CLOCK=<file> gets one line a stage, the milliseconds since this process began.
+$script:StartClock = $null
+if ($env:XIAOHU_START_CLOCK) { $script:StartClock = @{ From = [Diagnostics.Process]::GetCurrentProcess().StartTime; Lines = (New-Object System.Collections.Generic.List[string]) } }
+function Add-StartMark([string]$What) { if ($script:StartClock) { $script:StartClock.Lines.Add(('{0,6} {1}' -f [int]([DateTime]::Now - $script:StartClock.From).TotalMilliseconds, $What)) } }
+function Save-StartClock {
+    if (-not $script:StartClock) { return }
+    try { [IO.File]::AppendAllText($env:XIAOHU_START_CLOCK, "start, PowerShell $($PSVersionTable.PSVersion)`r`n$($script:StartClock.Lines -join "`r`n")`r`n") } catch { }
+    $script:StartClock = $null
+}
+Add-StartMark 'launcher-gui.ps1 is read'
 $scripts = $PSScriptRoot
 $repo = Split-Path $scripts -Parent
 $script:ReadOnlyMode = [bool]$Snapshot
@@ -76,11 +89,47 @@ try { . (Join-Path $scripts 'launcher-native.ps1') } catch { }
 try { . (Join-Path $scripts 'launcher-mods.ps1') } catch { }
 try { . (Join-Path $scripts 'textures-ahead.ps1') } catch { }
 try { . (Join-Path $scripts 'get-ready.ps1') } catch { }
+try { . (Join-Path $scripts 'first-run.ps1') } catch { }
+Add-StartMark 'the files beside it'
 $script:XiaohuVersion = if (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue) { Get-XiaohuVersion $repo } else { '' }
 $script:XiaohuBrand = if ($script:XiaohuVersion) { "Xiaohu v$($script:XiaohuVersion)" } else { 'Xiaohu' }
 $script:LauncherTitle = "$($script:XiaohuBrand) Launcher"
 
+# The small window of scripts\launcher-start.ps1, which stands there while all of this is read ($null where this file was started itself). It goes when
+# the launcher's window is drawn, and before anything else is shown. $false where the player has closed it: then the launcher is closed.
+$script:StartWindow = $XiaohuStartWindow
+function Close-StartWindow {
+    $s = $script:StartWindow
+    if (-not $s) { return $true }
+    $script:StartWindow = $null
+    $s.Done = $true
+    try { if ($s.Dispatcher) { $s.Dispatcher.BeginInvokeShutdown([Windows.Threading.DispatcherPriority]::Send) } } catch { }
+    if ($s.Error) { Write-Host "the small window at the start: $($s.Error)" }
+    Add-StartMark "the small window was drawn at $($s.Shown)"
+    return (-not $s.Closed)
+}
+# The launcher's window takes its place, its size and its state; and it does not push itself in front of a program the player has gone to meanwhile.
+function Set-StartWindowPlace {
+    $s = $script:StartWindow
+    if (-not $s -or -not $s.Box) { return }
+    $b = $s.Box
+    try {
+        $window.WindowStartupLocation = 'Manual'
+        $window.Left = $b.Left; $window.Top = $b.Top; $window.Width = $b.Width; $window.Height = $b.Height
+        if ($b.State -ne 'Normal') { $window.WindowState = $b.State }
+        if (-not $s.Active -and $b.State -eq 'Normal') { $window.ShowActivated = $false }
+    } catch { }
+}
+# The player closed the small window before the launcher's came up: nothing is begun yet, so it ends here. (The new face was about to open, not stuck.)
+function Exit-ClosedStart([switch]$Shown) {
+    if ($script:NuOn -and $script:NuState.OpenMark) { $script:NuState.OpenMark = $false; try { Set-NewFaceKey $script:SettingsDir $NewFaceOpenKey '' } catch { } }
+    if ($Shown) { $window.Close(); return }
+    if (Get-Command Exit-LauncherSingleInstance -ErrorAction SilentlyContinue) { Exit-LauncherSingleInstance $script:LauncherInstanceLease }
+    [Environment]::Exit(0)
+}
+
 function Show-Fatal([string]$Text) {
+    [void](Close-StartWindow)
     try {
         if (-not $Snapshot -and -not $SelfTest) {
             $dir = Join-Path $env:LOCALAPPDATA 'victory\logs'
@@ -582,6 +631,11 @@ function Save-GameIniChoices($Choices) {
     if ($script:Engine -eq 'native' -and -not $sixty -and $Choices.Count -and $script:NativeScriptReady -and -not ($SelfTest -or $Snapshot -or $script:ReadOnlyMode)) {
         try { if ((Clear-NativeKeptRows (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) $repo $Choices ([bool]($script:Readings -and $script:Readings.NativeRadeon))) -eq 'plays') { $sixty = ' (Native is running: what its F1 menu says of this still counts there. Close it and choose again.)' } }
         catch { $sixty = " (What Native's F1 menu says of this could not be changed: $($_.Exception.Message))" }
+        # (Beside "60 fps": a row it sets is the player's own once he changes it here, and Native leaves it alone from the next start on.)
+        if (-not $sixty -and -not $Choices.Contains('fps60')) {
+            try { if ((Test-SixtyPlays) -and (Add-NativeSixtyMine (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo) @($Choices.Keys) ([bool](Get-NativeSixtyRadeon (Get-SixtyGpu)))) -eq 'plays') { $sixty = ' (Native is running: what its F1 menu says of this still counts there. Close it and choose again.)' } }
+            catch { $sixty = " (What Native's F1 menu says of this could not be changed: $($_.Exception.Message))" }
+        }
     }
     try { $null = Set-GameIniChoices (Get-WindowGameIni) $Choices; return $sixty }
     catch { return "$sixty (The game's settings.ini could not be changed: $($_.Exception.Message))" }
@@ -740,6 +794,28 @@ function Set-SavedCloseWhilePlaying([string]$Dir, [bool]$Enabled) {
     $h[$CloseWhilePlayingIniKey] = if ($Enabled) { '1' } else { '0' }
     Write-LauncherIni $Dir $h
     return $h
+}
+
+# Which face the window opens with (new face: scripts\ui\frame.ps1). launcher.ini: new_face = 0 is the old one, chosen by the player; 1 or no
+# line is the new one. XIAOHU_LAUNCHER_NEW (0 or 1) goes before it. new_face_open stands there from the moment the new face is put up until it
+# is drawn: a start that finds it knows that the last one never got so far, and opens the old face once.
+$NewFaceIniKey = 'new_face'
+$NewFaceOpenKey = 'new_face_open'
+$NewFaceByDefault = $true
+function Test-NewFace([string]$Said, [hashtable]$Ini, [bool]$Default = $NewFaceByDefault) {
+    $s = "$Said".Trim()
+    if ($s -in '0', '1') { return @{ On = ($s -eq '1'); Why = 'said' } }
+    $kept = if ($Ini) { "$($Ini[$NewFaceIniKey])".Trim() } else { '' }
+    if ($kept -eq '0') { return @{ On = $false; Why = 'kept' } }
+    if (-not $Default -and $kept -ne '1') { return @{ On = $false; Why = 'default' } }
+    if ($Ini -and "$($Ini[$NewFaceOpenKey])".Trim()) { return @{ On = $false; Why = 'stuck' } }
+    return @{ On = $true; Why = $(if ($kept) { 'kept' } else { 'default' }) }
+}
+function Set-NewFaceKey([string]$Dir, [string]$Key, [string]$Value) {
+    $h = Read-LauncherIni $Dir
+    if ("$($h[$Key])" -ceq $Value) { return }
+    if ($Value) { $h[$Key] = $Value } else { $h.Remove($Key) }
+    Write-LauncherIni $Dir $h
 }
 
 $AccentIniKey = 'accent'
@@ -2112,7 +2188,7 @@ function Get-F1SettingsSchema([string]$ExePath, [string]$WorkingDir) {
     }
 }
 
-$SupportedLocales = @('en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru', 'it')
+$SupportedLocales = @('en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru', 'it', 'cs')
 
 function Resolve-LocaleTag([string]$Requested) {
     $t = "$Requested".Trim()
@@ -2137,19 +2213,25 @@ function Resolve-LocaleTag([string]$Requested) {
 # Loads locales\en.json as the base fallback, then overlays locales\<tag>.json if present.
 function Read-LocaleCatalog([string]$RepoRoot, [string]$LangTag = '') {
     $cat = @{}
+    if ($script:LocaleFiles -isnot [hashtable]) { $script:LocaleFiles = @{} }
     $locDir = Join-Path $RepoRoot 'locales'
     $loadOne = {
         param([string]$Tag)
         $path = Join-Path $locDir "$Tag.json"
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
         try {
-            $raw = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
-            $json = $raw | ConvertFrom-Json
-            if ($json -and $json.messages) {
-                foreach ($prop in $json.messages.PSObject.Properties) {
-                    $cat[$prop.Name] = [string]$prop.Value
-                }
+            # Taken apart once for as long as the file stays the same (a start asks for the languages many times over).
+            $at = [IO.FileInfo]$path
+            $stamp = "$($at.LastWriteTimeUtc.Ticks)/$($at.Length)"
+            $kept = $script:LocaleFiles[$path]
+            if (-not $kept -or $kept.Stamp -cne $stamp) {
+                $own = @{}
+                $json = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($json -and $json.messages) { foreach ($prop in $json.messages.PSObject.Properties) { $own[$prop.Name] = [string]$prop.Value } }
+                $kept = @{ Stamp = $stamp; Messages = $own }
+                $script:LocaleFiles[$path] = $kept
             }
+            foreach ($e in $kept.Messages.GetEnumerator()) { $cat[$e.Key] = $e.Value }
         } catch { }
     }
     & $loadOne 'en'
@@ -2368,12 +2450,10 @@ function Get-ScaleDrawnSize([int]$Width, [int]$Height, [double]$Part, [bool]$Nat
         })
 }
 
-# Where the render scale ends, and the key of the text that says why: Series S has no room for more in Classic, "60 fps" holds it in Native,
-# and past 4096 pixels a side the game draws nothing.
-# $SixtyEnd: the most "60 fps" has drawn on this card (Get-SixtyPercent).
-function Get-ScaleEnd([int]$Width, [int]$Height, [bool]$Native, [bool]$SeriesS, [bool]$Sixty, [int]$SixtyEnd = 58) {
+# Where the render scale ends, and the key of the text that says why: Series S has no room for more in Classic, and past 4096 pixels a side the
+# game draws nothing. ("60 fps" does not end it: who moves the slider has chosen, and the line under the row says what it gives otherwise.)
+function Get-ScaleEnd([int]$Width, [int]$Height, [bool]$Native, [bool]$SeriesS) {
     $lit = [int][Math]::Min(100, [Math]::Floor(409600 / [Math]::Max(1, [Math]::Max($Width, $Height))))
-    if ($Native -and $Sixty -and $lit -ge $SixtyEnd) { return @{ End = $SixtyEnd; Why = 'launcher.scale.fps60' } }
     if (-not $Native -and $SeriesS -and $lit -ge 77) { return @{ End = 77; Why = 'menu.scale.series_s' } }
     if ($lit -lt 100) { return @{ End = $lit; Why = 'menu.scale.wide' } }
     return @{ End = 100; Why = '' }
@@ -2383,8 +2463,7 @@ function Get-ScaleEnd([int]$Width, [int]$Height, [bool]$Native, [bool]$SeriesS, 
 function Get-ScaleNote($Item, [string]$Id) {
     $w = $Item.Scale
     $n = Get-ScalePercent $Item.Slider $Id
-    # (Series S starts with Quality where all of it is asked for, and with Ultra Quality where more than that is. What "60 fps" holds is held at a start.)
-    if ($w.Why -eq 'launcher.scale.fps60') { $n = [Math]::Min($n, [int]$w.End) }
+    # (Series S starts with Quality where all of it is asked for, and with Ultra Quality where more than that is.)
     $part = if ($n -eq 100 -and $w.Why -eq 'menu.scale.series_s') { 2.0 / 3 } elseif ($n -gt 77 -and $w.Why -eq 'menu.scale.series_s') { 0.77 } elseif ($n -eq 67) { 2.0 / 3 } elseif ($n -eq 33) { 1.0 / 3 } else { $n / 100.0 }
     $drawn = Get-ScaleDrawnSize $w.Width $w.Height $part $w.Native
     $text = $w.Size.Replace('{0}', [string]$drawn[0]).Replace('{1}', [string]$drawn[1]).Replace('{2}', [string]$w.Width).Replace('{3}', [string]$w.Height)
@@ -2677,6 +2756,8 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             if ($isNativeEngine -and $sid -eq 'fps60' -and (Get-Command Get-SixtyKept -ErrorAction SilentlyContinue) -and (Get-SixtyKept)) { $curInfo.ValueId = if (Get-SixtyOn) { 'on' } else { 'off' } }
             # (So does all else F1 kept in Native's own files.)
             if ($isNativeEngine -and $sid -ne 'fps60' -and -not $curInfo.FromLegacyIni -and $script:NativeOwnWords -and $script:NativeOwnWords.ContainsKey($sid)) { $ownId = Find-MatchingChoiceId $s $script:NativeOwnWords[$sid]; if ($null -ne $ownId) { $curInfo.ValueId = $ownId } }
+            # (A line without our mark is Classic's: Native does not look at it, so the row says what counts there.)
+            if ($isNativeEngine -and $sid -eq 'reflex' -and [string]$curInfo.ValueId -in 'on', 'boost' -and -not ($script:NativeOwnWords -and $script:NativeOwnWords.ContainsKey($sid)) -and "$($LegacyIni['native_chose_reflex'])" -ne '1') { $curInfo.ValueId = 'default' }
             # (Native lets the mode decide there.)
             if ($sid -eq 'frame_generation' -and -not $isNativeEngine -and [string]$curInfo.ValueId -eq 'default' -and $keyMap.ContainsKey('VICTORY_MENU_FRAMEGEN')) { $curInfo.ValueId = 'off' }
             $choices = New-Object System.Collections.ArrayList
@@ -2706,6 +2787,9 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 if ($sid -eq 'ray_tracing' -and $vid -ieq 'default' -and $RtDefault -in 'on', 'off') {
                     $lbl = "$(Format-TitleCaseChoice (Resolve-LocaleText $msgs 'menu.value.default' 'default')) ($(Resolve-LocaleText $msgs "launcher.rt_default.$RtDefault" "this PC: $RtDefault"))"
                 }
+                if ($isNativeEngine -and $sid -eq 'reflex' -and $vid -ieq 'default') {
+                    $lbl = "$(Format-TitleCaseChoice (Resolve-LocaleText $msgs 'menu.value.default' 'default')) ($(Format-TitleCaseChoice (Resolve-LocaleText $msgs 'menu.choice.off' 'off')))"
+                }
                 if ($isNativeEngine -and $sid -eq 'upscaler_sharpening' -and $vid -ieq 'default') {
                     $lbl = "$(Format-TitleCaseChoice (Resolve-LocaleText $msgs 'menu.value.default' 'default')) (0.2)"
                 }
@@ -2725,7 +2809,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 Page          = $pageId
                 Section       = if ($s.section) { [string]$s.section } else { '' }
                 Label         = (Resolve-LocaleText $msgs ([string]$s.label_key) ([string]$s.label_fallback))
-                About         = (Resolve-LocaleText $msgs ([string]$s.about_key) ([string]$s.about_fallback))
+                About         = if ($isNativeEngine -and $sid -eq 'reflex') { Get-ReflexAbout ([string]$LocaleInfo.Tag) } else { (Resolve-LocaleText $msgs ([string]$s.about_key) ([string]$s.about_fallback)) }
                 Hint          = if ($radeonEnded) { Get-RadeonFastNote $radeonEnded } else { '' }
                 Key           = [string]$s.key
                 Kind          = [string]$s.kind
@@ -2816,6 +2900,13 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
         $itemsById['ray_tracing'].Hint = Get-RtSmallCardHint ([string]$itemsById['ray_tracing'].CurrentId) $CardMB $Card8BelowMB 7000 (
             (Get-Command Test-RtOnByItself -ErrorAction SilentlyContinue) -and (Test-RtOnByItself $GpuName))
     }
+    # A row that stands on a second page too (the render scale: Xiaohu and Picture) is made twice, and only the first had all
+    # this: the second gets the same. (Without it the page Picture showed no number beside that slider.)
+    foreach ($twin in $allItems) {
+        $first = $itemsById[$twin.Id]
+        if ([object]::ReferenceEquals($twin, $first)) { continue }
+        foreach ($part in 'Slider', 'Scale', 'Hint', 'About', 'Choices') { $twin.$part = $first.$part }
+    }
 
     return [pscustomobject]@{
         Version             = [int]$Schema.version
@@ -2862,6 +2953,49 @@ function Get-PlayScalePercent([bool]$Native, [int64]$CardMB = 0, [bool]$Radeon =
     return (ConvertTo-ScalePercent $part)
 }
 
+# Reflex is off by itself with Native since 4.3.1 (Classic has it on as before). What its row says of it, in every language: here and not in locales\,
+# as victory.exe is built from those.
+$ReflexAbout = @{
+    'en' = 'Quicker controls, but it costs some fps. Off by itself. Boost also holds the card at its highest clock. NVIDIA cards.'
+    'de' = 'Schnellere Steuerung, kostet aber einige fps. Von sich aus aus. Boost h\u00e4lt die Karte au\u00dferdem auf ihrem h\u00f6chsten Takt. Nur NVIDIA-Karten.'
+    'es' = 'Controles m\u00e1s r\u00e1pidos, pero cuesta algunos fps. Desactivado de serie. Boost adem\u00e1s mantiene la tarjeta a su frecuencia m\u00e1xima. Tarjetas NVIDIA.'
+    'fr' = 'Commandes plus rapides, mais cela co\u00fbte quelques fps. D\u00e9sactiv\u00e9 par d\u00e9faut. Boost garde aussi la carte \u00e0 sa fr\u00e9quence maximale. Cartes NVIDIA.'
+    'it' = 'Comandi pi\u00f9 rapidi, ma costa qualche fps. Disattivato di base. Boost tiene anche la scheda alla frequenza massima. Schede NVIDIA.'
+    'pl' = 'Szybsze sterowanie, ale kosztem kilku fps. Domy\u015blnie wy\u0142\u0105czone. Boost utrzymuje te\u017c kart\u0119 na najwy\u017cszym taktowaniu. Karty NVIDIA.'
+    'pt-BR' = 'Controles mais r\u00e1pidos, mas custa alguns fps. Desligado por padr\u00e3o. O Boost tamb\u00e9m mant\u00e9m a placa na frequ\u00eancia m\u00e1xima. Placas NVIDIA.'
+    'ru' = '\u0423\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435 \u0431\u044b\u0441\u0442\u0440\u0435\u0435, \u043d\u043e \u044d\u0442\u043e \u0441\u0442\u043e\u0438\u0442 \u043d\u0435\u0441\u043a\u043e\u043b\u044c\u043a\u0438\u0445 fps. \u041f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e \u0432\u044b\u043a\u043b\u044e\u0447\u0435\u043d\u043e. Boost \u0435\u0449\u0451 \u0438 \u0434\u0435\u0440\u0436\u0438\u0442 \u0432\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u0443 \u043d\u0430 \u043c\u0430\u043a\u0441\u0438\u043c\u0430\u043b\u044c\u043d\u043e\u0439 \u0447\u0430\u0441\u0442\u043e\u0442\u0435. \u0412\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u044b NVIDIA.'
+    'tr' = 'Kontroller daha h\u0131zl\u0131 olur ama birka\u00e7 fps''ye mal olur. Varsay\u0131lan olarak kapal\u0131. Boost ayr\u0131ca kart\u0131 en y\u00fcksek saat h\u0131z\u0131nda tutar. NVIDIA kartlar\u0131.'
+    'cs' = 'Rychlej\u0161\u00ed ovl\u00e1d\u00e1n\u00ed, ale stoj\u00ed to n\u011bkolik fps. Ve v\u00fdchoz\u00edm stavu vypnuto. Boost nav\u00edc dr\u017e\u00ed kartu na nejvy\u0161\u0161\u00edm taktu. Karty NVIDIA.'
+    'zh-CN' = '\u64cd\u63a7\u66f4\u5feb\uff0c\u4f46\u4f1a\u635f\u5931\u4e00\u4e9b fps\u3002\u9ed8\u8ba4\u5173\u95ed\u3002Boost \u8fd8\u4f1a\u8ba9\u663e\u5361\u4fdd\u6301\u6700\u9ad8\u9891\u7387\u3002\u4ec5\u9650 NVIDIA \u663e\u5361\u3002'
+    'zh-TW' = '\u64cd\u63a7\u66f4\u5feb\uff0c\u4f46\u6703\u640d\u5931\u4e00\u4e9b fps\u3002\u9810\u8a2d\u95dc\u9589\u3002Boost \u9084\u6703\u8b93\u986f\u793a\u5361\u4fdd\u6301\u6700\u9ad8\u983b\u7387\u3002\u50c5\u9650 NVIDIA \u986f\u793a\u5361\u3002'
+}
+function Get-ReflexAbout([string]$Tag) { return [regex]::Unescape($(if ($ReflexAbout.ContainsKey($Tag)) { $ReflexAbout[$Tag] } else { $ReflexAbout['en'] })) }
+
+# Once, at the first start of 4.3.1 or later: an old "on" or "boost" of Reflex goes out of our own file (Native does the same in its own). What is chosen after
+# that is the player's and stays. Returns what was done: 'gone', 'none' (nothing there), 'before' (done at an earlier start), 'later' (launcher.ini could not be read).
+$ReflexOnceKey = 'reflex_off_once'
+function Clear-ReflexOnce([string]$Dir, [string]$Path) {
+    $ini = Read-LauncherIni $Dir
+    if ($ini.ContainsKey('?unread')) { return 'later' }
+    if ($ini[$ReflexOnceKey]) { return 'before' }
+    $did = 'none'
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $entries = Read-SettingsFile $Path
+        $old = @($entries | Where-Object { $_.Kind -eq 'setting' -and "$($_.Name)".Trim() -in 'VICTORY_REFLEX', 'XIAOHU_REFLEX', 'VICTORY_REFLEX_BOOST', 'XIAOHU_REFLEX_BOOST' -and "$($_.Value)".Trim() -notin '', 'off', '0', 'false' })
+        if ($old.Count) { foreach ($n in @($old | ForEach-Object { [string]$_.Name } | Select-Object -Unique)) { [void](Set-SettingEntry $entries $n '') }; Write-SettingsFile $Path $entries; $did = 'gone' }
+    }
+    $ini[$ReflexOnceKey] = '4.3.1'
+    Write-LauncherIni $Dir $ini
+    return $did
+}
+
+# The two marks beside the names of the rows, in the language of the rows: the F1 menu's own words for it.
+function Get-F1WhenWords($Locale) {
+    if ($Locale.Tag -eq 'en') { return @('LIVE', 'NEXT START') }
+    $culture = [Globalization.CultureInfo]::GetCultureInfo([string]$Locale.Tag)
+    return @((Resolve-LocaleText $Locale.Messages 'menu.when.now' 'live').ToUpper($culture), (Resolve-LocaleText $Locale.Messages 'menu.when.start' 'next start').ToUpper($culture))
+}
+
 # Gives the row of the render scale what its slider needs beside the schema: where its default stands, where it ends, the size of the picture
 # and its words.
 function Set-ScaleItem($ItemsById, $Messages, [bool]$Native, [int64]$CardMB, [bool]$Radeon) {
@@ -2873,7 +3007,7 @@ function Set-ScaleItem($ItemsById, $Messages, [bool]$Native, [int64]$CardMB, [bo
     $size = @((& $id 'resolution'), $(if ($pro) { $pro.Size }), [string]$mode.Resolution, '1920x1080' | Where-Object { $_ -match '^\d+x\d+$' })[0] -split 'x'
     $console = & $id 'console'
     if ($console -notin 'series-s', 'series-x') { $console = [string]$mode.Console }
-    $end = Get-ScaleEnd ([int]$size[0]) ([int]$size[1]) $Native ($console -eq 'series-s') ((& $id 'fps60') -eq 'on') $(if ($Native -and (& $id 'fps60') -eq 'on') { Get-SixtyPercent ([int]$size[0]) ([int]$size[1]) } else { 58 })
+    $end = Get-ScaleEnd ([int]$size[0]) ([int]$size[1]) $Native ($console -eq 'series-s')
     $item.Slider = Get-F1Slider $item.Spec 0 (Get-PlayScalePercent $Native $CardMB $Radeon) $end.End
     $say = { param([string]$Key, [string]$English) Resolve-LocaleText $Messages $Key $English }
     $why = if ($end.Why) { (& $say $end.Why 'The slider ends at {0}%.').Replace('{0}', [string]$end.End) } else { '' }
@@ -5191,7 +5325,7 @@ function Test-IsProtectedUserDataPath([string]$RelPath) {
 function Test-IsDeferredUpdatePath([string]$RelPath) {
     if (-not $RelPath) { return $false }
     $lower = $RelPath.Replace('/', '\').TrimStart('\').ToLowerInvariant()
-    if ($lower -in @('scripts\launcher-gui.ps1', 'scripts\launch-checks.ps1', 'scripts\launcher-native.ps1', 'scripts\launcher-mods.ps1', 'xiaohu-launcher.cmd', 'version')) { return $true }
+    if ($lower -in @('scripts\launcher-gui.ps1', 'scripts\launcher-start.ps1', 'scripts\launch-checks.ps1', 'scripts\launcher-native.ps1', 'scripts\launcher-mods.ps1', 'xiaohu-launcher.cmd', 'version')) { return $true }
     if ($lower.StartsWith('release\')) { return $true }
     return $false
 }
@@ -6764,7 +6898,35 @@ function Invoke-SelfTestHeadless {
         & $check ((Test-Gtx16Fsr 'NVIDIA GeForce GTX 1650' @{} @{}) -and (Test-Gtx16Fsr 'NVIDIA GeForce GTX 1660 SUPER' $null $null) -and
             (-not (Test-Gtx16Fsr 'NVIDIA GeForce GTX 1650' @{ XIAOHU_GTX16_FSR = '0' } $null)) -and (-not (Test-Gtx16Fsr 'NVIDIA GeForce GTX 1650' $null @{ VICTORY_GTX16_FSR = 'off' })) -and
             (-not (Test-Gtx16Fsr 'NVIDIA GeForce RTX 2060' $null $null)) -and (-not (Test-Gtx16Fsr 'NVIDIA GeForce GTX 1080' $null $null)) -and (-not (Test-Gtx16Fsr 'AMD Radeon RX 6600' $null $null))) 'a GTX 16 starts with FSR as other cards do, unless XIAOHU_GTX16_FSR=0; no other card does'
-        & $check ((Resolve-LocaleTag 'it') -eq 'it' -and (Resolve-LocaleTag 'it-IT') -eq 'it') 'Resolve-LocaleTag supports Italian (it)'
+        & $check ((Resolve-LocaleTag 'it') -eq 'it' -and (Resolve-LocaleTag 'it-IT') -eq 'it' -and (Resolve-LocaleTag 'cs') -eq 'cs' -and (Resolve-LocaleTag 'cs_CZ') -eq 'cs') 'Resolve-LocaleTag supports Italian (it) and Czech (cs)'
+        $whenOff = @(foreach ($tag in $SupportedLocales) { $w = @(Get-F1WhenWords (Read-LocaleCatalog $repo $tag)); if ($w.Count -ne 2 -or -not $w[0] -or -not $w[1] -or ($tag -ne 'en' -and ($w[0] -ceq 'LIVE' -or $w[1] -ceq 'NEXT START'))) { $tag } })
+        & $check (-not $whenOff.Count -and (@(Get-F1WhenWords $locEn) -join '|') -ceq 'LIVE|NEXT START') "the marks at once and next start are said in every language$(if ($whenOff.Count) { ": not in $($whenOff -join ', ')" })"
+        # Reflex: off by itself with Native, said in every language, an old "on" gone once and a new one kept.
+        $rxTags = @($SupportedLocales | Where-Object { -not $ReflexAbout.ContainsKey($_) -or (Get-ReflexAbout $_) -notmatch 'fps' -or ($_ -ne 'en' -and (Get-ReflexAbout $_) -ceq (Get-ReflexAbout 'en')) })
+        $rxModel = { param([string]$Engine, [string]$Tag) $m = New-F1SettingsModel $schema @() (Read-LocaleCatalog $repo $Tag) @{} -Engine $Engine; $r = $m.ItemsById['reflex']; "$($r.CurrentId)/$(@($r.Choices | Where-Object { $_.Id -eq 'default' })[0].Label)/$($r.About.StartsWith((Get-ReflexAbout $Tag).Substring(0, 12)))" }
+        $rxSaid = "$(& $rxModel 'native' 'en') $(& $rxModel 'classic' 'en') $(& $rxModel 'native' 'de')"
+        & $check (-not $rxTags.Count -and $rxSaid -ceq 'default/Default (Off)/True default/Default (On)/False default/Standard (Aus)/True') "Reflex: with Native its row says that it is off by itself and what it costs, in every language ($rxSaid $($rxTags -join ' '))"
+        $rxDir = Join-Path $tmp 'reflex once'; [void][IO.Directory]::CreateDirectory("$rxDir\title"); $rxSet = Join-Path $rxDir 'victory-settings.txt'; $rxIni = "$rxDir\title\settings.ini"
+        $rxPlace = @{ Title = "$rxDir\title"; Data = $rxDir; Trouble = '' }
+        $rxNow = { $m = Read-VictorySettingsMap $rxSet; $k = Read-NativeKeptRows $rxPlace; "$($m['VICTORY_REFLEX'])$($m['XIAOHU_REFLEX'])|$($m['VICTORY_VSYNC'])|$($k.Ini['reflex'])|$($k.Ini['vsync'])|$((Read-LauncherIni $rxDir)['mode'])" }
+        [IO.File]::WriteAllText($rxSet, "# mine`r`nVICTORY_REFLEX=on`r`nXIAOHU_REFLEX=boost`r`nVICTORY_VSYNC=1`r`n"); [IO.File]::WriteAllText($rxIni, "; mine`r`n[picture]`r`nreflex = boost`r`nvsync = on`r`n"); [IO.File]::WriteAllText((Join-Path $rxDir 'launcher.ini'), "mode=3`r`n")
+        $rx1 = "$(Clear-ReflexOnce $rxDir $rxSet) $(& $rxNow)"
+        $rxE = Read-SettingsFile $rxSet; [void](Set-SettingEntry $rxE 'VICTORY_REFLEX' 'on'); Write-SettingsFile $rxSet $rxE   # (chosen anew)
+        $rx2 = "$(Clear-ReflexOnce $rxDir $rxSet) $(& $rxNow)"
+        [IO.File]::WriteAllText($rxSet, "VICTORY_REFLEX=off`r`n"); [IO.File]::Delete($rxIni); [IO.File]::WriteAllText((Join-Path $rxDir 'launcher.ini'), "mode=3`r`n")
+        $rx3 = "$(Clear-ReflexOnce $rxDir $rxSet) $(& $rxNow)"; [IO.File]::Delete($rxSet); [IO.File]::Delete((Join-Path $rxDir 'launcher.ini')); $rx4 = "$(Clear-ReflexOnce $rxDir $rxSet) $(Test-Path -LiteralPath $rxSet) $((Read-LauncherIni $rxDir)[$ReflexOnceKey])"
+        & $check ($rx1 -ceq 'gone |1|boost|on|3' -and $rx2 -ceq 'before on|1|boost|on|3' -and $rx3 -ceq 'none off||||3' -and $rx4 -ceq 'none False 4.3.1') "Reflex: an old on goes once from our file, Native's own is Native's to change, all else stays; what is chosen after that stays too ($rx1; $rx2; $rx3; $rx4)"
+        # What F1 kept of it counts from Native's own mark on: an older on is turned off at Native's next start, so the row does not show it.
+        $rxKept = foreach ($t in 'reflex = boost', "reflex = boost`r`nreflex_off_once = done", 'reflex = off', 'vsync = on') { [IO.File]::WriteAllText($rxIni, "[picture]`r`n$t`r`n"); "$((Get-NativeKeptWords $rxPlace (Read-NativeTable $repo))['reflex'])" }
+        & $check (($rxKept -join '|') -ceq '|boost|off|') "Reflex: an on that F1 kept is shown from Native's own mark on ($($rxKept -join '|'))"
+        # A choice made here is marked for Native, which looks at no other line of ours about it; the row says what counts there.
+        $rxMark = @{}; $rxOn = @(ConvertTo-SettingEntry 'VICTORY_REFLEX=on')
+        $rxRow = { param([string]$Engine) (New-F1SettingsModel $schema $rxOn $locEn $rxMark -Engine $Engine).ItemsById['reflex'].CurrentId }
+        $rxGot = @("$(& $rxRow 'native')/$(& $rxRow 'classic')"); foreach ($c in @('classic', 'on'), @('native', 'on'), @('native', 'boost'), @('native', 'off'), @('native', 'on'), @('classic', 'on'), @('native', 'on'), @('native', 'default')) { $null = Set-NativeChosenFromRow $rxMark $c[0] 'reflex' $c[1]; $rxGot += "$(Get-NativeChosenForNative $rxMark)/$(& $rxRow 'native')" }
+        & $check (($rxGot -join ' ') -ceq 'default/on /default reflex/on reflex/on /default reflex/on /default reflex/on /default') "Reflex: turned on here while Native is the engine it is handed to Native as chosen, and nothing else is ($($rxGot -join ' '))"
+        # Nothing the launcher sets by itself turns it on: the three looks, the modes, the plan for a card.
+        $rxSets = @([regex]::Matches((Get-Content -LiteralPath $PSCommandPath -Raw), "(?m)^(?!.*(?:\`$rx|\`$check|WriteAllText|Resolve-Reflex|VICTORY_REFLEX_BOOST)).*(?:Set-SettingEntry|writes =).*(?:VICTORY|XIAOHU)_REFLEX\b.*`$") | ForEach-Object { $_.Value.Trim() } | Where-Object { $_ -notmatch '"id": "(default|off|on|boost)"' })
+        & $check (-not $rxSets.Count) "Reflex: no look, mode or plan of the launcher writes it ($($rxSets -join ' | '))"
         & $check ((Format-TitleCaseChoice 'xess') -ceq 'XeSS' -and (Format-TitleCaseChoice 'dlaa') -ceq 'DLAA' -and (Format-TitleCaseChoice 'native') -ceq 'Native / DLAA') 'Format-TitleCaseChoice matches Rust casing for xess, dlaa, and native'
         $fgSecIds = @($model0.Pages[0].Sections[1].Items | ForEach-Object { $_.Id })
         $fgPos = [Array]::IndexOf($fgSecIds, 'frame_generation')
@@ -6951,7 +7113,7 @@ function Invoke-SelfTestHeadless {
             [IO.File]::WriteAllText($spIntro, "$swAlias=true`r`n", (New-Object Text.UTF8Encoding($false)))
             $mSwHand = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
             & $check ($mSwHand.ItemsById[$swId].CurrentId -eq $swOn) "$swAlias=true typed by hand shows as $swOn"
-            foreach ($swTag in @('de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW')) {
+            foreach ($swTag in @('cs', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW')) {
                 $swMsgs = (Read-LocaleCatalog $repo $swTag).Messages
                 & $check ($swMsgs["setting.$swId.about"] -and $swMsgs["setting.$swId.about"] -cne $locEn.Messages["setting.$swId.about"]) "$swId is translated ($swTag)"
             }
@@ -6994,7 +7156,7 @@ function Invoke-SelfTestHeadless {
         [IO.File]::WriteAllText($spIntro, "VICTORY_PRESET_KEY=7c3f7b63`r`n", (New-Object Text.UTF8Encoding($false)))
         $mGpHand = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
         & $check ($mGpHand.ItemsById['graphics_preset'].CurrentId -eq 'low') 'VICTORY_PRESET_KEY=7c3f7b63 typed by hand shows as low'
-        foreach ($gpTag in @('de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW')) {
+        foreach ($gpTag in @('cs', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW')) {
             $gpMsgs = (Read-LocaleCatalog $repo $gpTag).Messages
             & $check ($gpMsgs['setting.graphics_preset.about'] -and $gpMsgs['setting.graphics_preset.about'] -cne $locEn.Messages['setting.graphics_preset.about'] -and $gpMsgs['setting.frame_generator.about'].Contains('RTX 4070')) "graphics_preset and the MVFG sentence are translated ($gpTag)"
         }
@@ -7026,7 +7188,7 @@ function Invoke-SelfTestHeadless {
         $crLines = @(([IO.File]::ReadAllText($spIntro)) -split "`r`n")
         $mCrAfter = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
         & $check (($crLines -ccontains 'XIAOHU_CONSOLE=') -and ($crLines -ccontains 'VICTORY_MENU_CONSOLE=') -and ($crLines -ccontains 'XIAOHU_RAM16_PROFILE=1') -and ($crLines -ccontains 'VICTORY_RAM16_PROFILE=') -and $mCrAfter.ItemsById['console'].CurrentId -eq 'default' -and $mCrAfter.ItemsById['ram_profile'].CurrentId -eq 'on') 'console=default and ram_profile=on write XIAOHU_* and clear stale VICTORY_* aliases'
-        foreach ($crTag in @('de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW')) {
+        foreach ($crTag in @('cs', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW')) {
             $crMsgs = (Read-LocaleCatalog $repo $crTag).Messages
             & $check ($crMsgs['setting.console.about'] -and $crMsgs['setting.console.about'] -cne $locEn.Messages['setting.console.about'] -and $crMsgs['setting.ram_profile.about'] -and $crMsgs['setting.ram_profile.about'] -cne $locEn.Messages['setting.ram_profile.about']) "console and ram_profile are translated ($crTag)"
         }
@@ -7117,8 +7279,8 @@ function Invoke-SelfTestHeadless {
         $scDrags = foreach ($at in -5, 34, 35, 57.2, 60, 66.4, 71.4, 98, 99, 200) { Get-F1SliderPlace $scBar $at 50 $true }
         & $check (($scKeys -join ',') -ceq '34,33,68,66,100' -and ($scDrags -join ',') -ceq '33,33,35,58,60,67,71,98,100,100') "render scale: keys go by one, the mouse is caught by a name beside it ($($scKeys -join ',') | $($scDrags -join ','))"
         & $check ((Get-F1SliderAt $scBar 'default') -eq 58 -and (Get-F1SliderAt (Get-F1Slider $scSpec 0 75) 'default') -eq 75 -and (Get-F1SliderAt (Get-F1Slider $scSpec 0 58 77) 'native') -eq 77) 'render scale: the default stands at what a start draws, and what is past the end stands at the end'
-        $scEnds = foreach ($c in @(2560, 1440, $false, $false, $false), @(1920, 1080, $false, $true, $false), @(1920, 1080, $true, $true, $false), @(3840, 2160, $true, $false, $true), @(5120, 1440, $false, $false, $false), @(5120, 1440, $true, $false, $false)) { $e = Get-ScaleEnd @c; "$($e.End)$($e.Why -replace '^.*\.', ':')" }
-        & $check (($scEnds -join ' ') -ceq '100 77:series_s 100 58:fps60 80:wide 80:wide') "render scale: ends where more cannot be drawn, and says why ($($scEnds -join ' '))"
+        $scEnds = foreach ($c in @(2560, 1440, $false, $false), @(1920, 1080, $false, $true), @(1920, 1080, $true, $true), @(5120, 1440, $false, $false), @(5120, 1440, $true, $false)) { $e = Get-ScaleEnd @c; "$($e.End)$($e.Why -replace '^.*\.', ':')" }
+        & $check (($scEnds -join ' ') -ceq '100 77:series_s 100 80:wide 80:wide') "render scale: ends where more cannot be drawn, and says why ($($scEnds -join ' '))"
         # The sizes both engines draw, side by side: never larger than the picture, never smaller than for the percent before, one step apart at most.
         $scBad = @(foreach ($o in @(1280, 720), @(1920, 1080), @(2560, 1440), @(3440, 1440), @(3840, 2160), @(5120, 1440)) {
                 $was = @(0, 0, 0, 0)
@@ -7152,6 +7314,15 @@ function Invoke-SelfTestHeadless {
         $scItem.Scale.Upscaler = 'fsr'
         $scWords = foreach ($id in 'quality', '0.71', 'native', 'ultra performance') { Get-F1SliderText $scItem $id }
         & $check (($scWords -join '|') -ceq 'Quality 67%|Custom 71%|Native AA 100%|Ultra Performance 33%' -and (Get-F1SliderText $scItem 'default') -clike 'Default (*%)' -and (Get-ScaleNote $scItem 'quality') -cmatch '^Draws \d+ x \d+ of \d+ x \d+\.') "render scale: its names and its size ($($scWords -join '|') $(Get-ScaleNote $scItem 'quality'))"
+        # The same row on a second page (victory.exe gives the render scale and the cap on Xiaohu and on Picture) says the same there.
+        $twSchema = $schema | Select-Object -Property *
+        $twSchema.settings = @($schema.settings) + @(foreach ($id in 'upscaler_mode', 'frame_rate') { $tw = @($schema.settings | Where-Object { $_.id -eq $id })[0] | Select-Object -Property *; $tw.page = 'picture'; $tw.section = $null; $tw })
+        $twModel = New-F1SettingsModel $twSchema (Read-SettingsFile $scSp) $locEn @{} -ScreenHz 144
+        $twSaid = @(foreach ($id in 'upscaler_mode', 'frame_rate') {
+                $twRows = @($twModel.AllItems | Where-Object { $_.Id -eq $id })
+                $twTexts = @($twRows | ForEach-Object { try { "$(Get-F1SliderText $_ $_.CurrentId) $(Get-F1SliderText $_ 'default') $(if ($_.Scale) { Get-ScaleNote $_ $_.CurrentId })" } catch { 'nothing' } })
+                "$($twRows.Count) $($twTexts[0] -ceq $twTexts[1] -and $twTexts[0] -cmatch '\d')" })
+        & $check (($twSaid -join '|') -ceq '2 True|2 True' -and @($twModel.Pages | Where-Object { $_.Id -eq 'picture' })[0].Items.Count -ge 3) "slider: a row that stands on two pages says the same on both ($($twSaid -join '|'))"
         # Chosen as Series X and started as Series S: held, and the size says so.
         $scItem.Scale.Native = $false; $scItem.Scale.Width = 1920; $scItem.Scale.Height = 1080; $scItem.Scale.Why = 'menu.scale.series_s'
         $scHeld = foreach ($id in '0.95', 'ultra quality', 'native') { ((Get-ScaleNote $scItem $id) -split '\.')[0] }
@@ -9946,7 +10117,7 @@ function Invoke-SelfTestHeadless {
     exit 0
 }
 
-if ($SelfTest -and -not $Preview -and -not $Snapshot) {
+if ($SelfTest -and -not $Preview -and -not $Snapshot -and -not $New) {   # new face: its self-test needs the window part
     Invoke-SelfTestHeadless
 }
 
@@ -9955,6 +10126,7 @@ if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.Apartme
     $self = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     $again = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', $PSCommandPath)
     if ($SelfTest) { $again += '-SelfTest' }
+    if ($New) { $again += '-New' }; if ($NewPage) { $again += @('-NewPage', $NewPage) }   # new face
     if ($SchemaFixture) { $again += @('-SchemaFixture', $SchemaFixture) }
     if ($Preview) {
         $again += @('-Preview', $Preview, '-PreviewSize', $PreviewSize, '-PreviewPage', $PreviewPage)
@@ -10001,6 +10173,7 @@ try {
     exit 1
 }
 
+Add-StartMark 'WPF'
 # ---- Background work (the window never waits) ------------------------------------------------------------------
 
 # This PC, as the launch scripts read it. Runs in its own runspace; returns a hashtable.
@@ -12048,6 +12221,7 @@ $Xaml = @'
                         ToolTip="Check GitHub Releases for a newer Xiaohu version"/>
                 <Button x:Name="LinkLogs" Style="{StaticResource NavLink}" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}" Tag="&#xE838;" Content="Logs folder"/>
                 <Button x:Name="LinkCache" Style="{StaticResource NavLink}" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}" Tag="&#xE8B7;" Content="Shader cache"/>
+                <Button x:Name="LinkNewFace" Style="{StaticResource NavLink}" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}" Tag="&#xE72C;" Content="" Visibility="Collapsed"/>
                 <Button x:Name="LinkGuide" Style="{StaticResource NavLink}" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}" Tag="&#xE7C3;" Content="How to run"/>
                 <Button x:Name="LinkKbm" Style="{StaticResource NavLink}" ToolTip="{Binding Content, RelativeSource={RelativeSource Self}}" Tag="&#xE765;" Content="Keyboard and mouse"/>
               </UniformGrid>
@@ -12202,9 +12376,10 @@ $Xaml = @'
                     </Border>
                     <TextBlock x:Name="SixtyTitle" Text="60 fps" Style="{StaticResource H2}" FontSize="24" VerticalAlignment="Center"/>
                   </DockPanel>
-                  <TextBlock x:Name="SixtyAbout" Text="Aims for 60 real fps in the city by day, without frame generation. That is an aim and no promise: smaller cards and heavy places stay below. The game draws a smaller picture and simpler far things, and the controls answer slightly later." Style="{StaticResource Muted}" FontSize="13" LineHeight="18" Margin="0,3,0,0"/>
+                  <TextBlock x:Name="SixtyAbout" Text="Aims for 60 real fps in the city by day, without frame generation. That is an aim and no promise: smaller cards and heavy places stay below. The game draws a smaller picture and simpler far things." Style="{StaticResource Muted}" FontSize="13" LineHeight="18" Margin="0,3,0,0"/>
                   </StackPanel>
                   <TextBlock x:Name="SixtyFor" Text="For GeForce RTX 20, 30, 40 and 50. Counts from the next start." FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource AccentLightFFCF68}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                  <TextBlock x:Name="SixtyPlan" Text="" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0" Visibility="Collapsed"/>
                   <Button x:Name="SixtyFgOffBtn" Style="{StaticResource GhostBtn}" Content="Turn frame generation off" Padding="11,5" Margin="-8,4,0,-4" HorizontalAlignment="Left" Visibility="Collapsed"/>
                 </StackPanel>
               </Border>
@@ -13606,6 +13781,7 @@ $Xaml = $Xaml.Replace('@@MODECARDS@@', (($Modes | ForEach-Object { New-ModeCardX
 $Xaml = $Xaml.Replace('@@PRESETS@@', $presetXaml)
 $Xaml = $Xaml.Replace('@@RESETABOUT@@', (ConvertTo-XmlText $ResetEnglish.about))
 
+Add-StartMark 'the text of the window'
 try {
     $window = [Windows.Markup.XamlReader]::Parse($Xaml)
     # Read-only text boxes are set here, not in the XAML: one player's Windows refused IsReadOnly in the XAML
@@ -13638,6 +13814,7 @@ if ($null -ne $headerIcon -and $ui.HeaderAppIcon) {
     } catch { }
 }
 
+Add-StartMark 'the window is built'
 # ---- Window helpers ---------------------------------------------------------------------------------------------
 
 $BrushConv = New-Object Windows.Media.BrushConverter
@@ -13711,7 +13888,7 @@ $LauncherTips = @(
     @{ Id = 'profiles'; Page = ''; Title = 'Keep your settings under a name'
         Text = 'Keep up to 10 sets of picture settings, for example one for playing and one for screenshots. In the game: F1, Picture, My profiles.' }
     @{ Id = 'fps60'; Page = ''; Title = '60 fps with one switch'
-        Text = 'For GeForce RTX cards, and as a beta for Radeon RX 6000, 7000 and 9000. On our RTX 4070, at 1440p in the city by day and without frame generation, the game drew 63 frames a second instead of 50. The picture gets a little softer. Cards with 8 GB, most RTX 20 and 30 and every Radeon play without ray tracing then, and can stay below 60. Turn on "60 fps" on this page; it counts from the next start.' }
+        Text = 'For GeForce RTX cards, and as a beta for Radeon RX 6000, 7000 and 9000. The picture gets a little softer. Cards with 8 GB, most RTX 20 and 30 and every Radeon play without ray tracing then, and can stay below 60. Turn on "60 fps" on this page; it counts from the next start.' }
     @{ Id = 'hz60'; Page = ''; Title = '60 Hz screen? Try it without frame generation'
         Text = 'With frame generation 2x on a 60 Hz screen, only 30 of the frames are real. It looks smooth, but the controls answer late. You can turn it off in the game under F1, Frame generation.' }
     @{ Id = 'mvfg'; Page = ''; Title = 'Frame generation on any card'
@@ -16658,14 +16835,42 @@ function Get-NativeScaleShown {
     $known = @{ native = 100; dlaa = 100; ultraquality = 77; quality = 67; balanced = 58; performance = 50; ultraperformance = 33 }
     $percent = if (-not $word) { Get-PlayScalePercent $true (Get-NativeCardMB) ([bool]($script:Readings -and $script:Readings.NativeRadeon)) } elseif ($known.ContainsKey($word)) { $known[$word] } else { ConvertTo-ScalePercent $said }
     $end = 100
-    if ($percent -gt 50 -and (Test-SixtyPlays)) {
-        $size = switch -Regex ("$(Get-NativeKeptSize $menu $place)".Trim()) { '^\d+x\d+$' { $_; break } '^(?:4k|2160p?)$' { '3840x2160'; break } '^1440p?$' { '2560x1440'; break } '^1080p?$' { '1920x1080'; break } default { '' } }
-        if (-not $size) { $pro = Get-ProStart (Get-NativeCardMB); $size = if ($pro -and "$($pro.Size)" -match '^\d+x\d+$') { "$($pro.Size)" } else { [string](Get-ModeExpectedValues "$($script:Mode)" 'native' (Get-NativeCardMB)).Resolution } }
-        $w, $h = $size -split 'x'
+    # (Not where the player changed the scale himself beside it: it is his then.)
+    if ($percent -gt 50 -and (Test-SixtyPlays) -and 'scale' -notin @(Get-NativeSixtyMine $place)) {
+        $w, $h = (Get-SixtySize $menu $place) -split 'x'
         $end = Get-SixtyPercent ([int]$w) ([int]$h)
     }
     $held = $percent -gt $end
-    return @{ Percent = [int]$(if ($held) { $end } else { $percent }); Held = $held; End = $end }
+    return @{ Percent = [int]$(if ($held) { $end } else { $percent }); Held = $held; End = $end; Chosen = [int]$percent }
+}
+# The size of the picture at the next start, "2560x1440": the player's, else the mode's.
+function Get-SixtySize($Menu, $Place) {
+    $size = switch -Regex ("$(Get-NativeKeptSize $Menu $Place)".Trim()) { '^\d+x\d+$' { $_; break } '^(?:4k|2160p?)$' { '3840x2160'; break } '^1440p?$' { '2560x1440'; break } '^1080p?$' { '1920x1080'; break } default { '' } }
+    if (-not $size) { $pro = Get-ProStart (Get-NativeCardMB); $size = if ($pro -and "$($pro.Size)" -match '^\d+x\d+$') { "$($pro.Size)" } else { [string](Get-ModeExpectedValues "$($script:Mode)" 'native' (Get-NativeCardMB)).Resolution } }
+    return $size
+}
+# What "60 fps" does on this PC at the next start (Get-NativeSixtyPlan), chosen or not. Plan: $null where it is not for the card. Mine: the words of the rows
+# the player changed himself beside it. Model: the DLSS model he chose.
+function Get-SixtyPlanHere {
+    $menu = Read-VictorySettingsMap (Get-SettingsPath); $place = Get-NativePlace $menu $repo
+    $card = Get-SixtyGpu; $mb = Get-SixtyCardMB; $radeon = [bool](Get-NativeSixtyRadeon $card)
+    $mine = @(Get-NativeSixtyMine $place $radeon)
+    $w, $h = (Get-SixtySize $menu $place) -split 'x'
+    $shown = Get-NativeScaleShown
+    $part = switch ([int]$shown.Chosen) { 67 { 2.0 / 3 } 33 { 1.0 / 3 } default { $shown.Chosen / 100.0 } }
+    $held = Test-NativeRaysHeldOn $menu $script:EngineTry
+    $rays = $held -or (Test-NativeHasRays $card "$($script:Mode)" $mb $menu $place $radeon)
+    $plan = Get-NativeSixtyPlan $card $mb ([int]$w) ([int]$h) $rays (Test-NativeHasRr $menu $place) (Test-NativeMakesFrames (Get-SixtyMode) $mb $menu $place $radeon) $part $mine $held
+    return @{ Plan = $plan; Mine = $mine; Model = "$(Get-NativeKept 'dlss_preset' @('XIAOHU_DLSS_PRESET', 'VICTORY_DLSS_PRESET') $menu $place)".Trim().ToLowerInvariant() }
+}
+# The names the rows have on the settings page, by the words of the player's own rows.
+function Get-SixtyLabels {
+    $out = @{}
+    if (-not $script:F1Model) { return $out }
+    foreach ($row in 'ray_tracing', 'dlss_rr_shadows', 'upscaler_mode', 'dlss_preset') {
+        if ($script:F1Model.ItemsById.ContainsKey($row)) { $out[$NativeSixtyRows[$row]] = [string]$script:F1Model.ItemsById[$row].Label }
+    }
+    return $out
 }
 # The mode as far as generated frames go: where a preset by card begins without them (NoFg, as Start-NativeGame has it) it is one of a mode that has none.
 # (What the player chose of them by hand goes before the mode, here as there.)
@@ -16740,7 +16945,7 @@ function Update-ModeVisuals {
         } catch { }
     }
     if ($ui.ScaleHeld) {
-        $ui.ScaleHeld.Text = if ($held) { Get-LauncherText 'launcher.scale.fps60' '"60 fps" is on and holds this at {0}% or less, so that the card can reach 60. Turn it off to choose more.' @($shown.End) (Get-AskLanguage) } elseif ($full) { Get-LauncherText 'launcher.scale.full' '"Full resolution" is on: the game draws all of your screen, whatever is chosen here. Turn it off to choose.' @() (Get-AskLanguage) } else { '' }
+        $ui.ScaleHeld.Text = if ($held) { Get-LauncherText 'launcher.scale.fps60' '"60 fps" is on and draws {0}% here, so that the card comes nearer to 60. Change the scale yourself, and your choice counts from then on.' @($shown.End) (Get-AskLanguage) } elseif ($full) { Get-LauncherText 'launcher.scale.full' '"Full resolution" is on: the game draws all of your screen, whatever is chosen here. Turn it off to choose.' @() (Get-AskLanguage) } else { '' }
         $ui.ScaleHeld.Visibility = if ($held -or $full) { 'Visible' } else { 'Collapsed' }
     }
     # (4x by itself is Classic's: Native starts with 2x, and with none on a card of 8 GB.)
@@ -18870,6 +19075,7 @@ function Show-Readings($r, $err) {
     Start-Vram
     $errs = @($r.Errors)
     Set-Status $(if ($errs.Count) { "This PC read, with gaps: $($errs -join '; ')" } else { 'This PC read.' })
+    try { Show-FirstRunByItself } catch { }
 }
 
 # ---- Settings page ----------------------------------------------------------------------------------------------
@@ -18888,6 +19094,7 @@ $script:F1Built = $false
 $script:F1Fresh = $false   # the model has just been made from the file as it is
 $script:F1Syncing = $false
 $script:F1LocaleTag = ''
+$script:F1When = @('LIVE', 'NEXT START')   # the mark beside a row's name: a change counts at once, or from the next start
 $script:F1Engine = ''
 $script:F1RtDefault = ''
 $script:F1RtMode = ''
@@ -19060,7 +19267,7 @@ function New-F1SettingRowControl($Item, [hashtable]$Controls, [switch]$NoAbout) 
     $pill.VerticalAlignment = 'Center'
     $pillText = New-Object Windows.Controls.TextBlock
     $pillText.Style = $ui.RootBorder.FindResource('PillText')
-    $pillText.Text = if ($Item.RestartNeeded) { 'NEXT START' } else { 'LIVE' }
+    $pillText.Text = if ($Item.RestartNeeded) { $script:F1When[1] } else { $script:F1When[0] }
     $pill.Child = $pillText
     [void]$hdr.Children.Add($pill)
     [void]$left.Children.Add($hdr)
@@ -19152,6 +19359,8 @@ function New-F1SettingRowControl($Item, [hashtable]$Controls, [switch]$NoAbout) 
     [void]$left.Children.Add($engineNote)
     $made = $Controls[$Item.Id]
     $made[$made.Count - 1].EngineNote = $engineNote
+    # (A player looked for Tune my PC and took this one, which is Classic's: its name says so while Native is the engine.)
+    if ($Item.Id -eq 'tune_pc' -and (Get-Command Get-FirstRunText -ErrorAction SilentlyContinue)) { $made[$made.Count - 1].NameText = $lbl }
     $made[$made.Count - 1].Fade = @(@($left.Children | Where-Object { $_ -ne $engineNote }) + $grid.Children[1])
     Set-EngineRowNote $made[$made.Count - 1] $Item
     return $grid
@@ -19317,6 +19526,7 @@ function Build-F1SettingsUi($Entries) {
     $langReq = Get-DesiredLocaleTag $Entries
     $loc = Read-LocaleCatalog $repo $langReq
     $script:F1LocaleTag = $loc.Tag
+    $script:F1When = Get-F1WhenWords $loc
     $engForUi = if ($script:Engine) { [string]$script:Engine } else { 'classic' }
     $script:F1Engine = $engForUi
     Set-ResetTexts $loc
@@ -20185,7 +20395,7 @@ function Reset-Ask {
     $own = Get-OwnMarks $ini
     foreach ($n in @($own.Keys)) { if ($n -ne 'mode') { $own.Remove($n) } }
     Set-OwnMarks $ini $own
-    $ini.Remove('native_chose_rr'); $ini.Remove('native_chose_fg'); $ini.Remove('native_chose_sun_rays')
+    $ini.Remove('native_chose_rr'); $ini.Remove('native_chose_fg'); $ini.Remove('native_chose_sun_rays'); $ini.Remove('native_chose_reflex')
     Clear-WishUndo $ini $script:SettingsDir
     Clear-ModeUndo $ini $script:SettingsDir
     Write-LauncherIni $script:SettingsDir $ini
@@ -21653,10 +21863,14 @@ function Show-SixtyCard {
     $row = if ($fits -and $card) { Get-NativeSixtyRow $card (Get-SixtyCardMB) } else { $null }
     $radeon = [bool](Get-NativeSixtyRadeon $card)
     # (Not where a variable from outside holds the rays on: then they stay.)
-    $raysStay = $row -and $row.NoRays -and (Test-NativeRaysHeldOn (Read-VictorySettingsMap (Get-SettingsPath)) $script:EngineTry)
+    # (Nor where the player turned them on himself beside it.)
+    $here = $null
+    if ($native -and $fits -and $card) { try { $here = Get-SixtyPlanHere } catch { } }
+    $raysStay = $row -and $row.NoRays -and ((Test-NativeRaysHeldOn (Read-VictorySettingsMap (Get-SettingsPath)) $script:EngineTry) -or ($here -and 'rays' -in $here.Mine))
     $ui.SixtyFor.Text = if (-not $fits) { 'Not for this card: only for GeForce RTX and Radeon RX 6000, 7000 and 9000 so far.' } elseif (-not $native) { '60 fps belongs to Native: choose Native above to have it.' } elseif ($radeon -and $raysStay) { 'Beta on Radeon RX 6000, 7000 and 9000: an aim, no promise, and hardly tried yet. Counts from the next start.' } elseif ($radeon) { 'Beta on Radeon RX 6000, 7000 and 9000: an aim, no promise, and hardly tried yet. It also turns ray tracing off. Counts from the next start.' } elseif ($row -and $row.NoRays -and -not $raysStay) { 'On this card it also turns ray tracing off, and 60 is not reached everywhere. Counts from the next start.' } else { 'For GeForce RTX 20, 30, 40 and 50. Counts from the next start.' }
     # (Whatever the card can do: with a limit under 60 the switch cannot keep its word, and only this page knows of both.)
     $ui.SixtyFgOffBtn.Visibility = 'Collapsed'
+    $under = $null
     # (Behind the loss PLAY starts Classic in this window, and the player is to read here too why the switch is off.)
     if (($native -or $script:EngineLost) -and $fits -and -not $on) { try { if (Test-NativeSixtyLost (Get-NativePlace (Read-VictorySettingsMap (Get-SettingsPath)) $repo)) { $ui.SixtyFor.Text = '60 fps is off: the graphics card stopped with it on in the last run. That need not be the reason; you can turn it on again.' } } catch { } }
     if ($on) {
@@ -21669,6 +21883,11 @@ function Show-SixtyCard {
                 -not "$((Read-NativeKeptRows (Get-NativePlace $menu $repo)).Ini['frame_generation'])") { $ui.SixtyFgOffBtn.Visibility = 'Visible' }
         } catch { }
     }
+    # What it does on this PC, and whether 60 can be expected there. (In a small window only to who has it on: what it is stands there for the others.)
+    $plan = ''
+    if ($here -and $here.Plan -and ($on -or -not $script:CompactPlayBar)) { try { $plan = Get-NativeSixtySaid $here.Plan $(if ($on) { $here.Mine } else { @() }) (Get-SixtyLabels) ([bool]$under) (Get-AskLanguage) } catch { } }
+    $ui.SixtyPlan.Text = $plan
+    $ui.SixtyPlan.Visibility = if ($plan) { 'Visible' } else { 'Collapsed' }
     $ui.SixtyCard.BorderBrush = $ui.RootBorder.Resources[$(if ($on) { 'ModeEdge' } else { 'FieldEdge' })]
     $ui.SixtyCard.Background = $ui.RootBorder.Resources[$(if ($on) { 'ModeFace' } else { 'PanelInk' })]
     foreach ($n in 'Off', 'On') { [Windows.Automation.AutomationProperties]::SetName($ui["Sixty$n"], "$($ui.SixtyTitle.Text): $($ui["Sixty${n}Text"].Text)") }
@@ -21987,6 +22206,15 @@ function Set-EngineRowNote($Rec, $Item) {
             @{ Dim = $true; Why = (Get-LauncherText 'launcher.scale.full_row' '"Full resolution" on the Play page holds this now. What is chosen here counts again once that is off.' @() (Get-AskLanguage)) }
         } else { Get-NativeRowNote $script:EngineTable ([string]$Item.Id) ([string]$Item.CurrentId) $label (Get-AskLanguage) -HideClassic:(-not $script:ShowClassic) }
     } else { @{ Dim = $false; Why = '' } }
+    # (Beside "60 fps": that it sets the row, or that the row is the player's own.)
+    if ($script:Engine -eq 'native' -and -not $note.Dim -and -not $note.Why -and $NativeSixtyRows -and $NativeSixtyRows.ContainsKey([string]$Item.Id)) {
+        try { if (Test-SixtyPlays) { $here = Get-SixtyPlanHere; $note = @{ Dim = $false; Why = (Get-NativeSixtyRowSaid ([string]$Item.Id) $here.Plan $here.Mine $here.Model (Get-AskLanguage)) } } } catch { }
+    }
+    if ($Rec.NameText) {
+        $native = $script:Engine -eq 'native'
+        if ($native) { $note = @{ Dim = $true; Why = (Get-FirstRunText 'old_note' @() (Get-AskLanguage)) } }
+        $Rec.NameText.Text = if ($native) { Get-FirstRunText 'old_name' @([string]$Item.Label) (Get-AskLanguage) } else { [string]$Item.Label }
+    }
     $Rec.EngineNote.Text = $note.Why
     $Rec.EngineNote.Visibility = if ($note.Why) { 'Visible' } else { 'Collapsed' }
     foreach ($e in $Rec.Fade) { $e.Opacity = if ($note.Dim) { 0.5 } else { 1.0 } }
@@ -22295,6 +22523,8 @@ function Show-NativePanel([string]$lang) {
     $ui.NatHow.Text = ''
     foreach ($p in 'PrebuildChoicePanel', 'PrebuildPreparePanel', 'PrebuildProgressPanel', 'PrebuildTxAskPanel') { if ($ui[$p]) { $ui[$p].Visibility = 'Collapsed' } }
     $ui.PrebuildNativePanel.Visibility = 'Visible'
+    # (The first steps, a page of the new face, show the same themselves.)
+    if ($script:First -and $script:First.Run) { return }
     # (Below the title bar: this takes many minutes, and over it the window's own buttons, Minimize too, were dead. Close asks first.)
     [Windows.Controls.Grid]::SetRow($ui.PrebuildOverlay, 1); [Windows.Controls.Grid]::SetRowSpan($ui.PrebuildOverlay, 2)
     $ui.PrebuildOverlay.Visibility = 'Visible'
@@ -22324,8 +22554,11 @@ function Confirm-NativeFirst($Menu, $Place, [string]$GameDir, [string]$Exe = '')
 }
 
 # PLAY with the second engine: what it needs is looked at first, then its folder, then its setup, then the game.
-function Start-NativeGame([switch]$SkipPrepare) {
+# $First: a step of the first steps (first-run.ps1) wants it: 'shaders' ends before the game, 'tune' has the game tune itself, and this window stays for the result.
+function Start-NativeGame([switch]$SkipPrepare, [string]$First = '') {
     if ($script:EngineBusy) { return }
+    # (Tune my PC was asked for before PLAY, by the page before the game: the window stays for the result, and no later PLAY tunes.)
+    if (-not $First -and $NativeTuneVar -and [Environment]::GetEnvironmentVariable($NativeTuneVar)) { $First = 'tune' }
     Stop-TexturesAheadForGame
     $lang = Get-AskLanguage
     $NativeLanguage = $lang   # (for what is asked for its words further in)
@@ -22352,7 +22585,9 @@ function Start-NativeGame([switch]$SkipPrepare) {
     Save-StartVisPlayed
     Save-RenderScale
     $script:Nat = @{ Exe = $exe; Place = $place; Game = $game; Menu = $menu; Play = @{}; Again = $again; SkipPrepare = [bool]$SkipPrepare; Phase = 'look'; Proc = $null; Reads = $null; Lines = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]')
-        State = (New-NativeProgress); Stop = $false; Killed = $false; Said = ''; HeapSaid = ''; CardSaid = ''; HeapRun = $null; Gentle = 0; StopAt = $null; Awake = 0.0; Tick = $null; Started = $null; LineAt = $null; Ids = @{}; Seen = $false; Stable = $false; WindowSince = $null; IdleSince = $null; LogBytes = [int64]-1; LogAt = $null; Cpu = -1.0; CpuAt = $null; Close = (Get-SavedCloseWhilePlaying $script:SettingsDir) }
+        State = (New-NativeProgress); Stop = $false; Killed = $false; Said = ''; HeapSaid = ''; CardSaid = ''; HeapRun = $null; Gentle = 0; StopAt = $null; Awake = 0.0; Tick = $null; Started = $null; LineAt = $null; Ids = @{}; Seen = $false; Stable = $false; WindowSince = $null; IdleSince = $null; LogBytes = [int64]-1; LogAt = $null; Cpu = -1.0; CpuAt = $null; Close = ((Get-SavedCloseWhilePlaying $script:SettingsDir) -and $First -ne 'tune'); First = $First }
+    # (Asked for by the page before the game and not by the first steps: what the watch below needs to know of it.)
+    if ($First -eq 'tune' -and -not $script:First) { $script:Nat.Tune = @{ Stamp = @("$([Environment]::GetEnvironmentVariable($NativeTuneVar))" -split ' ')[-1]; When = "$((Read-NativeTuneFile (Join-Path $place.Title 'tune-state.txt'))['when'])" } }
     $script:EngineBusy = $true
     Set-LaunchButtonsEnabled $false
     Show-NativePanel $lang
@@ -22540,9 +22775,10 @@ function Start-NativePrepare {
     }
 }
 
-# Ends a start: '' was stopped by the player, else the title of what went wrong.
-function Stop-NativeStart([string]$Title, [string]$Why = '', [string]$Log = '', [switch]$CanPlayAnyway) {
+# Ends a start: '' was stopped by the player, else the title of what went wrong. $Prepared: its setup is through, and no game was wanted.
+function Stop-NativeStart([string]$Title, [string]$Why = '', [string]$Log = '', [switch]$CanPlayAnyway, [switch]$Prepared) {
     $NativeTimer.Stop()
+    $firstOf = if ($script:Nat -and $script:Nat.First) { $script:Nat } else { $null }
     if ($script:Nat -and $script:Nat.Proc) { try { $script:Nat.Proc.Dispose() } catch { } }
     $script:Nat = $null
     $script:EngineBusy = $false
@@ -22554,7 +22790,10 @@ function Stop-NativeStart([string]$Title, [string]$Why = '', [string]$Log = '', 
     Update-SdkReadings
     Show-DlssNotice
     if ($script:Minimized) { $script:Minimized = $false; $window.WindowState = 'Normal'; [void]$window.Activate() }
-    if ($Title) { Show-EngineFail $Title $Why $Log -CanPlayAnyway:$CanPlayAnyway } else { Set-Status (Get-NativeText 'stopped' @() (Get-AskLanguage)) }
+    if ($Title) { Show-EngineFail $Title $Why $Log -CanPlayAnyway:$CanPlayAnyway }
+    elseif ($Prepared) { Set-Status (Get-FirstRunText 's_done' @() (Get-AskLanguage)) }
+    else { Set-Status (Get-NativeText 'stopped' @() (Get-AskLanguage)) }
+    if ($firstOf) { try { Complete-FirstRunPart $firstOf $Title $Why -Prepared:$Prepared } catch { Set-Status $_.Exception.GetBaseException().Message } }
 }
 
 function Stop-NativePreparing {
@@ -22656,7 +22895,7 @@ $NativeTimer.Add_Tick({
                 # (An end of its own. A gentle one that was not finished goes on gently.)
                 Set-NativeBuildMark $(if ($n.Gentle -and $end.Action -ne 'go') { 'gentle' } else { '' })
                 switch ($end.Action) {
-                    'go' { Start-NativeProgram 'run' }
+                    'go' { if ($n.First -eq 'shaders') { Stop-NativeStart '' -Prepared } else { Start-NativeProgram 'run' } }
                     # (Stopped while it compiles: the game can begin without the rest, which is made behind it. Before that there is nothing to start.)
                     'stopped' { if (Test-NativeCanSkipPrepare $n.Exe $n.Place $n.State) { Stop-NativeStart 'stopped' -CanPlayAnyway } else { Stop-NativeStart '' } }
                     default { Stop-NativeStart 'fail_prepare' $end.Why (Get-NativeReason $n.Place $n.Started.AddSeconds(-5)).Log -CanPlayAnyway:(Test-NativeCanSkipPrepare $n.Exe $n.Place $n.State) }
@@ -22677,6 +22916,12 @@ $NativeTimer.Add_Tick({
                 -StarterQuiet ([Math]::Min(($now - $n.LineAt).TotalSeconds, [Math]::Min($logQuiet, $cpuQuiet))) -GameLeft (@($bare | Where-Object { $n.Ids.ContainsKey([int]$_.Id) }).Count -gt 0) `
                 -Seen $n.Seen -Stable $n.Stable -LogQuiet $logQuiet -CpuQuiet $cpuQuiet -SinceStart ($now - $n.Started).TotalSeconds -WithWindow $(if ($n.WindowSince) { ($now - $n.WindowSince).TotalSeconds } else { 0 }) `
                 -Idle $(if ($n.IdleSince) { ($now - $n.IdleSince).TotalSeconds } else { 0 }) -CloseWhilePlaying $n.Close -Reason $reason.Why
+            # (Tune my PC has the game begin anew into the measuring and back: while its program works on it, that is no end.)
+            $tuneOf = if ($script:First) { $script:First } else { $n.Tune }
+            if ($n.First -eq 'tune' -and $over -and $step.Action -in 'ended', 'failed' -and $tuneOf -and $bare.Count -and -not (Test-NativeBackground $n.Exe)) {
+                $tuneNow = Read-NativeTuneFile (Join-Path $n.Place.Title 'tune-state.txt')
+                if (Test-FirstRunGoesOn $tuneNow $tuneOf.Stamp $tuneOf.When $reason.Why $true ([Math]::Min($logQuiet, $cpuQuiet)) ($now - $n.IdleSince).TotalSeconds) { $step.Action = 'grace' }
+            }
             if ($step.Stable -and -not $n.Stable) { Set-NativeStartMark $false }
             $n.Seen = $step.Seen; $n.Stable = $step.Stable
             # (While it plays it is asked every two seconds: each look costs some 10 ms, and the game wants the processor.)
@@ -22705,7 +22950,7 @@ $NativeTimer.Add_Tick({
                     if ($end.Why) { Stop-NativeStart 'fail_ended' $end.Why $end.Log } else { Stop-NativeStart '' }
                     if (-not (Show-NativeCardLost $end.Why $(if ($end.Why) { $end.Log } else { '' })) -and -not $end.Why) {
                         Set-NativeCardLostCount 0
-                        Set-Status (Get-NativeText 'ended' @() $lang)
+                        Set-Status $(if ($script:NuOn) { Get-NuText 'frame.ended' @("$(Get-NuText 'frame.tab.help') > $(Get-NuText 'help.wrong')") } else { Get-NativeText 'ended' @() $lang })   # (the new face has no page Report)
                     }
                 }
                 default { Set-GameState 'warn' (Get-NativeText $(if (-not $n.Seen -and ($now - $n.Started).TotalSeconds -gt 90) { 'still_loading' } else { 'starting' }) @() $lang) }
@@ -23859,6 +24104,7 @@ $window.Add_PreviewKeyDown({
         elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { Start-Game; $e.Handled = $true } }
     })
 
+Add-StartMark 'its functions and wiring'
 # ---- Start ------------------------------------------------------------------------------------------------------
 
 function Initialize-Window {
@@ -23869,36 +24115,51 @@ function Initialize-Window {
     $script:RenderScaleChangedInSession = $false
     $script:FlipCoverChangedInSession = $false
     $script:PipelineLruCapChangedInSession = $false
+    if (-not $script:ReadOnlyMode -and -not $Snapshot -and -not $SelfTest) {
+        # (Our own file alone. Native turns its own off itself, once, with the mark beside it in its settings.ini: ours lies in this folder, and a new one would
+        # take the choice of F1 away once more.)
+        try { $null = Clear-ReflexOnce $script:SettingsDir (Get-SettingsPath) } catch { Write-Host "Reflex was not turned off: $($_.Exception.Message)" }
+    }
     $ini = Read-LauncherIni $script:SettingsDir
     $script:ModeSaved = Test-SavedModeChoice $ini
     Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } else { '3' })
     Select-RenderScale ([string]$ini[$RenderScaleIniKey])
     Select-FlipCover ([string]$ini[$FlipCoverIniKey])
+    Add-StartMark 'the mode'
     Select-PipelineLruCap ([string]$ini[$PipeLruCapIniKey])
     Sync-PrebuildPrefCombo
     Sync-CloseWhilePlayingChk
     Sync-AccentChoice
+    Add-StartMark 'small choices'
     Update-LastRunBanner
+    Add-StartMark 'the last run'
     if ($script:LauncherOpenedAfterHang -and $ui.HungLauncherCard -and $ui.HungLauncherText) {
         $ui.HungLauncherText.Text = Get-StartText 'launcher_hung'
         $ui.HungLauncherCard.Visibility = 'Visible'
     }
     Update-SettingsUi
+    Add-StartMark 'settings, language, engine'
     if (-not $script:ReadOnlyMode -and -not $SelfTest) { Show-LastNativeStart }
+    Add-StartMark 'the last start of Native'
     # The window first. What fills it goes on behind it, and needs the same processor: begun before the first picture, it held that up.
     # (Saves and Mods are read when their page is opened, by Show-Page.)
     if ($SelfTest -or $Snapshot) { Update-SavesUi; Update-ModsUi; Start-WindowWork; return }
     [void]$window.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [Action] { Start-WindowWork })
+    Open-LauncherFace   # new face
+    Add-StartMark 'the face is built'
 }
 
 # What the launcher reads and asks at its start, all of it in the background.
 function Start-WindowWork {
+    Add-StartMark 'the window answers'
     Start-F1SchemaLoad
     Start-Readings
     if (-not $script:ReadOnlyMode -and -not $Snapshot -and -not $SelfTest -and $CloseAfter -le 0) {
         Start-UpdateCheck
         Start-CameraSuiteCheck -Daily
     }
+    Add-StartMark 'work behind the window is begun'
+    Save-StartClock
 }
 
 # Never larger than the screen's work area (large text scaling on a small screen).
@@ -24187,6 +24448,21 @@ function Test-EngineParts([scriptblock]$check, [string]$Dir) {
         & $check ($shown -and $over -and $asked -ceq 'config setup run' -and $ui.PrebuildOverlay.Visibility -eq 'Collapsed' -and $ui.PlayBtn.IsEnabled) "PLAY goes through folders, setup and start ($asked)"
         & $check ($ui.EngineFailCard.Visibility -eq 'Visible' -and $ui.EngineFailTitle.Text -ceq $NativeEnglish.fail_start -and $ui.EngineFailText.Text -ceq "a stand-in is no game`nIts log: C:\x\native.log" -and $ui.EngineFailClassicBtn.Content -ceq $NativeEnglish.use_classic) "a start that fails says why and offers Classic ($($ui.EngineFailText.Text))"
         & $check (-not [IO.Directory]::Exists((Join-Path $Dir 'home\data')) -and -not [IO.File]::Exists((Join-Path $Dir 'home\data-native\7952987A\settings.ini'))) 'nothing is made where Classic reads, and no line in its own settings that its menu did not write'
+        # The first steps (first-run.ps1, shown by the new face): the shaders end before the game; Tune my PC has the game, and no later PLAY tunes.
+        if (Get-Command Open-FirstRun -ErrorAction SilentlyContinue) {
+            $frGot = foreach ($frStep in 'shaders', 'tune') {
+                [IO.File]::Delete((Join-Path (Split-Path $exe -Parent) 'asked.txt'))
+                Open-FirstRun -ByHand
+                $script:First.Run = $frStep
+                if ($frStep -eq 'tune') { $script:First.Stamp = @((Start-NativeTune 60) -split ' ')[-1] }
+                Start-NativeGame -First $frStep
+                $frOwn = "$($ui.PrebuildOverlay.Visibility)/$($script:Nat.Close)"
+                $over = & $run { -not $script:EngineBusy }
+                "$frOwn $over $([IO.File]::ReadAllText((Join-Path (Split-Path $exe -Parent) 'asked.txt')).Trim()) $(@(Get-FirstRunView (Get-FirstRunNow) 'en' | ForEach-Object { $_.Word }) -join '/') [$env:XIAOHU_NATIVE_TUNE_AT_START]"
+                Close-FirstRun
+            }
+            & $check ($frGot[0] -clike 'Collapsed/* True config setup done/*/todo `[]' -and $frGot[1] -clike 'Collapsed/False True config setup run */fail/todo `[]' -and -not $script:First) "the first steps: the shaders without a game, and Tune my PC with it ($($frGot -join '; '))"
+        }
         # Stop while it prepares.
         [IO.File]::WriteAllText((Join-Path (Split-Path $exe -Parent) 'slow.txt'), '')
         Start-NativeGame
@@ -24366,7 +24642,7 @@ function Invoke-SelfTest {
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunLimit', 'LastRunReportBtn', 'AskCard', 'AskTitle', 'AskText', 'AskBtn1', 'AskBtn2', 'AskBtn3', 'AskBtn4', 'AskQuietBtn', 'AskAgainBtn', 'WeakCpuCard', 'WeakCpuTitle', 'WeakCpuText', 'WeakCpuUseBtn', 'WeakCpuLaterBtn', 'CpuNote', 'CpuActions', 'CpuPresetBtn', 'RebarActions', 'RebarHowBtn', 'RebarHow', 'RebarSteps', 'RebarLinkBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'SetResetTitle', 'SetResetAbout', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
-        'SixtyCard', 'SixtyBody', 'SixtyOn', 'SixtyOff', 'SixtyFor', 'SixtyFgOffBtn', 'FullCard', 'FullBody', 'FullOn', 'FullOff', 'FullDlaaChk', 'FullFor', 'RailDrawer', 'AccentChoices', 'AccentName', 'AccentSaveHint', 'PlayAbout', 'ModeHeaderTitle', 'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'Card6Actions', 'Card6ApplyBtn', 'NvHeapActions', 'NvHeapFixBtn', 'DlssNoticeCard', 'DlssNoticeText', 'DlssNoticeGetBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
+        'SixtyCard', 'SixtyBody', 'SixtyOn', 'SixtyOff', 'SixtyFor', 'SixtyPlan', 'SixtyFgOffBtn', 'FullCard', 'FullBody', 'FullOn', 'FullOff', 'FullDlaaChk', 'FullFor', 'RailDrawer', 'AccentChoices', 'AccentName', 'AccentSaveHint', 'PlayAbout', 'ModeHeaderTitle', 'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'Card6Actions', 'Card6ApplyBtn', 'NvHeapActions', 'NvHeapFixBtn', 'DlssNoticeCard', 'DlssNoticeText', 'DlssNoticeGetBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"
@@ -25286,8 +25562,10 @@ function Invoke-SelfTest {
             & $check (@($ui.F1TabBar.Children | Where-Object { [string]$_.Tag -eq 'controller' }).Count -eq 0) 'the Settings tab leaves the controller page to its own tab'
             # As for a player: behind another page the rows wait until they are shown, and are the same then.
             $rowsWere = "$($script:F1Controls.Count)/$($ui.F1TabBar.Children.Count)/$($ui.F1SearchCount.Text)"
+            # (But not with what the player of this PC chose in F1: with "uncapped" there the cap's slider begins at its right end.)
             $rowsSaw = & {
                 $SelfTest = $false
+                function Update-GameIniRows { $script:GameIniRows = @{}; $script:NativeOwnWords = @{} }
                 Build-F1SettingsUi (Read-SettingsFile (Get-SettingsPath)); "$($script:F1Built)/$($script:F1Controls.Count)"
                 Show-F1Rows; "$($script:F1Built)"; "$($script:F1Controls.Count)/$($ui.F1TabBar.Children.Count)/$($ui.F1SearchCount.Text)"
             }
@@ -25876,6 +26154,43 @@ function Invoke-Snapshot {
     exit 0
 }
 
+# The new face (scripts\ui\frame.ps1). For tests and pictures only the written -New counts. Where it does not load or build, or the last start
+# with it never came to be drawn, the old face opens and says so in one sentence.   # new face
+$script:NuLoaded = $false   # new face
+$script:NuOn = $false
+$script:NuSwitchTo = ''     # the other face was asked for: this window closes, and the launcher opens again with it
+$script:NuWhyOld = ''
+$NuWant = if ($New) { @{ On = $true; Why = 'said' } } elseif ($SelfTest -or $Snapshot) { @{ On = $false; Why = 'test' } } else { Test-NewFace "$($env:XIAOHU_LAUNCHER_NEW)" (Read-LauncherIni $script:SettingsDir) }
+if ($NuWant.Why -eq 'stuck') { $script:NuWhyOld = 'stuck'; try { Set-NewFaceKey $script:SettingsDir $NewFaceOpenKey '' } catch { } }
+if ($NuWant.On) {   # new face
+    try { . (Join-Path $scripts 'ui\frame.ps1') } catch { $script:NuLoaded = $false; $script:NuWhyOld = 'load'; Write-Host "new face: not loaded: $($_.Exception.Message)"; if ($SelfTest -or $Snapshot) { exit 1 } }   # new face
+    if ($script:NuLoaded -and $Snapshot) { Invoke-NuSnapshot }   # new face
+    if ($script:NuLoaded -and $SelfTest) { Invoke-NuSelfTest }   # new face
+}   # new face
+
+Add-StartMark 'the files of the new face'
+
+# The other face: written down, and this window closes; the launcher opens again behind it (the end of this file). Where it does not close (a
+# question was answered with no), it is so at the next start.
+function Switch-LauncherFace([bool]$ToNew) {
+    if ($script:ReadOnlyMode) { return }
+    try { Set-NewFaceKey $script:SettingsDir $NewFaceIniKey $(if ($ToNew) { '1' } else { '0' }) } catch { Set-Status (Get-SaveFailureText $_ 'Not saved: '); return }
+    $script:NuSwitchTo = if ($ToNew) { '1' } else { '0' }
+    $window.Close()
+    if ($window.IsVisible) { $script:NuSwitchTo = '' }
+}
+# In the old face: the way to the new one among the quick links, and why this one opened where nobody chose it.
+function Show-OldFaceLink {
+    if (-not $ui.LinkNewFace) { return }
+    $ui.LinkNewFace.Content = Get-LauncherText 'launcher.new.frame.new' 'New launcher' @() (Get-AskLanguage)
+    [Windows.Automation.AutomationProperties]::SetName($ui.LinkNewFace, [string]$ui.LinkNewFace.Content)
+    $ui.LinkNewFace.Visibility = 'Visible'
+    if ($script:NuWhyOld -and $ui.HungLauncherCard -and $ui.HungLauncherCard.Visibility -ne 'Visible') {
+        $ui.HungLauncherText.Text = Get-LauncherText 'launcher.new.frame.old_opened' 'The new launcher could not open, so this is the old one. "New launcher" on the left tries it again.' @() (Get-AskLanguage)
+        $ui.HungLauncherCard.Visibility = 'Visible'
+    }
+}
+$ui.LinkNewFace.Add_Click({ Switch-LauncherFace $true })
 if ($Snapshot) { Invoke-Snapshot }
 if ($SelfTest) { Invoke-SelfTest }
 
@@ -25892,7 +26207,18 @@ $window.Add_SourceInitialized({
             } catch { }
         }
     })
-$window.Add_ContentRendered({ Update-Layout; [void]$ui.PlayBtn.Focus() })
+# The small window goes when this one is on the screen in its place. (Minimized, this one is never drawn: then at once.) Closed by the player in the last
+# moment, it closes this one too.
+$window.Add_Loaded({ if ($window.WindowState -eq 'Minimized' -and -not (Close-StartWindow)) { Exit-ClosedStart -Shown } })
+# (A third of a second later: Windows lets a new window grow into its place, white at first, and behind it stood the desktop.)
+$window.Add_ContentRendered({
+        if (-not $script:StartWindow -or $script:StartAway) { return }
+        $script:StartAway = New-Object Windows.Threading.DispatcherTimer
+        $script:StartAway.Interval = [TimeSpan]::FromMilliseconds(350)
+        $script:StartAway.Add_Tick({ $script:StartAway.Stop(); if ($script:StartWindow -and -not (Close-StartWindow)) { Exit-ClosedStart -Shown } })
+        $script:StartAway.Start()
+    })
+$window.Add_ContentRendered({ Add-StartMark 'the window is drawn'; Update-Layout; [void]$ui.PlayBtn.Focus() })
 if ($CloseAfter -gt 0) {
     $window.WindowStartupLocation = 'Manual'; $window.Left = -30000; $window.Top = -30000
     $window.ShowActivated = $false; $window.ShowInTaskbar = $false
@@ -25901,10 +26227,20 @@ if ($CloseAfter -gt 0) {
     $closer.Add_Tick({ $closer.Stop(); $window.Close() })
     $closer.Start()
 }
+# The face the window opens with, put into it before it is shown: the end of Initialize-Window.   # new face
+# (The release's trial puts its steps before the two lines below and looks for them word for word: they stay as they are.)
+function Open-LauncherFace {
+    if ($script:StartWindow -and $script:StartWindow.Closed) { Exit-ClosedStart }
+    if ($script:NuLoaded) { try { $null = Enter-NuFace } catch { $script:NuOn = $false; Write-Host "new face: $($_.Exception.Message)" }; if (-not $script:NuOn) { $script:NuWhyOld = 'build' } }
+    if (-not $script:NuOn) { try { Show-OldFaceLink } catch { } }
+    if ($script:StartWindow -and $script:StartWindow.Closed) { Exit-ClosedStart }
+    Set-StartWindowPlace
+}
 Initialize-Window
 try { [void]$window.ShowDialog() }
 catch { Show-Fatal "The launcher window stopped: $($_.Exception.Message)`r`nPLAY_FRAMEGEN.cmd still works." }
 finally {
+    [void](Close-StartWindow)   # (closed in its first moment: the small one still stands behind it, and would for as long as the end takes)
     # The setup of the second engine ends with the window; what is made is kept. Its game goes on by itself. (Before another launcher
     # is let in: it would meet the setup that is still ending.)
     try {
@@ -25922,6 +26258,12 @@ $endUntil = (Get-Date).AddSeconds(5)
 foreach ($e in $ends) {
     while (-not $e.Run.IsCompleted -and (Get-Date) -lt $endUntil) { Start-Sleep -Milliseconds 50 }
     if ($e.Run.IsCompleted) { try { $e.Job.Ps.Dispose(); $e.Job.Rs.Dispose() } catch { } }
+}
+# (The other face was asked for. What the variable says counted for this window alone.)
+if ($script:NuSwitchTo) {
+    [Environment]::SetEnvironmentVariable('XIAOHU_LAUNCHER_NEW', $null)
+    # (Not Start-Process: it takes the folder for a pattern, and in one called "[Repack] Xiaohu" nothing opened again. As in Start-CmdWindow.)
+    try { $again = New-Object Diagnostics.ProcessStartInfo (Join-Path $repo 'Xiaohu-Launcher.cmd'); $again.WorkingDirectory = $repo; $again.UseShellExecute = $true; [void][Diagnostics.Process]::Start($again) } catch { Write-Host "the launcher did not open again: $($_.Exception.Message)" }
 }
 if ($CloseAfter -gt 0) {
     Write-Host "status: $($ui.StatusText.Text)"

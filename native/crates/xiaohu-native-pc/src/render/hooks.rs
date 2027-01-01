@@ -1266,8 +1266,10 @@ extern "system" fn frame_ends() -> u64 {
         // (Where that waits for room, the wait counts as this thread's for who says when a tick begins, below: a frame that is built meanwhile lies there until
         // this thread has it, and its tick could have begun later by as much. Told before it, the wait would be part of a tick's way, and ticks came sooner.)
         s.r.frame();
+        s.buffers.frame();
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
+        crate::engine::body_detail::frame(s.r.counts.dispatches.load(Relaxed));
         super::record::frame();
         super::lead::ended();
         gap::booked("the frame's numbers");
@@ -1391,6 +1393,9 @@ impl State {
             tracing::info!("PC renderer: {line}");
         }
         tracing::info!("PC renderer: buffers: {}", super::porter::line());
+        if let Some(line) = self.buffers.census() {
+            tracing::info!("PC renderer: {line}");
+        }
         stood("the threads beside the recording");
         // SAFETY: the engine's image.
         unsafe {
@@ -1402,6 +1407,9 @@ impl State {
         }
         stood("the engine's pools");
         if let Some(line) = super::nvidia::line() {
+            tracing::info!("PC renderer: {line}");
+        }
+        if let Some(line) = super::nvidia::tests_line() {
             tracing::info!("PC renderer: {line}");
         }
         stood("the driver");
@@ -1530,7 +1538,7 @@ fn stood_for(of: &str, took: Duration) {
 }
 
 fn others_lines() {
-    let one: [(&str, fn() -> Option<String>); 27] = [
+    let one: [(&str, fn() -> Option<String>); 42] = [
         ("the screen", || STATE.get().map(|s| format!("PC renderer: {}", s.screen.line()))),
         ("the files' textures", || STATE.get().map(|s| format!("PC renderer: {}", s.r.views.files.line()))),
         ("memory and files", crate::system::line),
@@ -1541,19 +1549,34 @@ fn others_lines() {
         ("what rays can hit", crate::engine::ray_gather::line),
         ("the water", crate::engine::water_rest::line),
         ("the shallow water", crate::engine::wave_rest::line),
+        ("the puddles", crate::engine::puddle_rest::line),
         ("the light caches", crate::engine::probe_rest::line),
         ("the light around", crate::engine::gather_rest::line),
         ("the reflections", crate::engine::mirror_rest::line),
         ("reflection depth", super::reflection_depth::line),
+        ("the light on glass and smoke", super::smoke_light::line),
         ("the fog", crate::engine::fog_rest::line),
+        ("the sky", crate::engine::sky_rest::line),
+        ("the lamps' maps", crate::engine::lamp_budget::line),
+        ("the beats", crate::engine::beats::line),
+        ("the sun's far maps", crate::engine::cascade_rest::line),
+        ("what was hidden", super::history_rest::line),
+        ("the blur behind the radar", super::backdrop::line),
+        ("the ground's plants", super::grass_depth::line),
         ("the pieces of effects", crate::engine::empty_effects::line),
+        ("the enlarged depth", super::light::line),
+        ("the colour tables", super::tables_rest::line),
         ("what is hidden", crate::engine::hidden_wide::line),
         ("the sun's shadows", crate::engine::sun_form::line),
+        ("the sun's tiles", super::sun_chequered::line),
+        ("the lamps' squares", super::recorder::lamp_squares::line),
         ("far trees' shadows", super::shadow_rests::line),
         ("the world's objects", crate::engine::object_room::line),
         ("Reflex", super::reflex::line),
+        ("Reflex's frames", super::reflex_frames::line),
         ("Anti-Lag 2", super::antilag::line),
         ("the lead", super::lead::line),
+        ("the delay", super::delay::line),
         ("the hold", super::hold::line),
         ("the engine's thread", super::tick::line),
         ("Frame Warp", super::warp::line),

@@ -67,7 +67,7 @@ fn farther() -> bool {
             return false;
         }
         let memory = crate::render::card_memory_to_be();
-        let simpler = own_word(SIMPLER).is_some_and(|said| said.trim() == "2") || xiaohu_native_core::switch::on(SIMPLER);
+        let simpler = own_word(SIMPLER).is_some_and(|said| matches!(said.trim(), "2" | "3")) || xiaohu_native_core::switch::on(SIMPLER);
         let raised = raised();
         let on = goes_farther(memory, simpler, raised);
         let what = match (on, simpler, raised) {

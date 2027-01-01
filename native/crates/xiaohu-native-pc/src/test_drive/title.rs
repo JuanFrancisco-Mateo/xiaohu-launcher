@@ -2,6 +2,9 @@
 //!
 //! The places, numbers and layouts are those of Classic's `apps/xiaohu/src/test_drive.rs`, for the same build of the title; the texts there say how
 //! each was found. What a scene of Native does not do is left out: cars, weapons, slow motion.
+use std::f32::consts::{PI, TAU};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
 use super::course::{Handle, Near, World};
 use super::route::{Link, Node, NodeId, Point, Roads, flat};
 use super::sky::{Heavens, Kind};
@@ -145,6 +148,67 @@ pub(super) struct Title {
     pub(super) base: usize,
     /// The loaded game has a small map.
     pub(super) map: bool,
+    /// `look=ahead`: the camera is put behind the player again behind every bend.
+    pub(super) ahead: Option<Ahead>,
+}
+
+/// The camera of a player who is moved along the way (`look=ahead`; without it as before).
+///
+/// The title's camera goes behind a player who walks, not behind one who is put somewhere: it is put behind them once, while they stand, and keeps that
+/// heading for the whole way. So where the way goes another way than at its start, the camera looks across it, and at 12 m/s every frame brings 3 to 5 % of
+/// the picture in at one edge (run `opus-pair430-1-2B-150`, 1 Jan 2027: 0.00 % wherever the way goes east, as at its start, and 142 to 149 of 300 frames at
+/// rest; 2.6 to 5.1 % and none of 300 where it goes south or north, which is most of it). Whatever rests while the view does not turn
+/// (`engine/gather_rest.rs`, `engine/mirror_rest.rs`) hardly ever rested on such a way.
+///
+/// Putting the camera behind the player is a cut to the title (in that run nothing rested for two seconds behind the one at the start), so it is not done
+/// in every frame of a bend: once for a bend, when the way has turned the player more than [`Ahead::OFF`] from where the camera looks and has all but done
+/// turning them. Less than that is left: it brings less in at the edge than the strictest rest allows.
+pub(super) struct Ahead {
+    /// The headings the camera was last put behind and the player had in the frame before, as bits; [`Ahead::NONE`]: none yet.
+    behind: AtomicU32,
+    before: AtomicU32,
+    /// How often the camera was put behind the player.
+    cuts: AtomicU32,
+    /// A frame that turns the player less than this is the end of a bend (radians).
+    still: f32,
+}
+
+impl Ahead {
+    const NONE: u32 = u32::MAX;
+    /// So far the player may be turned from where the camera looks (radians; 3 degrees: at 12 m/s that moves the camera 1 cm a frame across its view, a
+    /// fifth of a hundredth of the picture at 5 m, where the strictest rest allows a quarter).
+    const OFF: f32 = 0.052;
+    /// What a frame turns the player by at the end of a bend, for each metre a second of the way (radians; 0.05 degrees at 12 m/s). The way turns them by
+    /// what is left, times the frame's step over 8 m (`BEND` of the course): at 60 frames a second 2 degrees are still to come then, at fewer frames less,
+    /// at a walk as at a run. That is less than [`Ahead::OFF`], so a bend is one cut.
+    const STILL: f32 = 0.000_072_7;
+
+    /// `speed`: of the way, metres a second.
+    pub(super) fn new(speed: f32) -> Ahead {
+        Ahead { behind: AtomicU32::new(Ahead::NONE), before: AtomicU32::new(Ahead::NONE), cuts: AtomicU32::new(0), still: Ahead::STILL * speed }
+    }
+
+    /// The player is placed with this heading: whether the camera has to be put behind them now. (Not the first time: the way itself does that once they
+    /// stand.)
+    pub(super) fn turned(&self, heading: f32) -> bool {
+        let apart = |bits: u32| ((heading - f32::from_bits(bits) + PI).rem_euclid(TAU) - PI).abs();
+        let (behind, before) = (self.behind.load(Relaxed), self.before.swap(heading.to_bits(), Relaxed));
+        if behind == Ahead::NONE {
+            self.behind.store(heading.to_bits(), Relaxed);
+            return false;
+        }
+        let turned = apart(behind) > Ahead::OFF && apart(before) < self.still;
+        if turned {
+            self.behind.store(heading.to_bits(), Relaxed);
+            self.cuts.fetch_add(1, Relaxed);
+        }
+        turned
+    }
+
+    /// How often the camera was put behind the player so far.
+    pub(super) fn cuts(&self) -> u32 {
+        self.cuts.load(Relaxed)
+    }
 }
 
 fn float(v: f32) -> u64 {
@@ -325,6 +389,11 @@ impl World for Title {
     fn place(&self, [a, b]: Handle, at: Point, heading: f32) {
         let [x, y] = vector(at);
         self.call(SET_COORDS_AND_HEADING, &[a, b, x, y, float(heading), 0, 0, 0], 0);
+        if let Some(ahead) = self.ahead.as_ref().filter(|ahead| ahead.turned(heading)) {
+            self.call(RESET_CAMERA, &[], 0);
+            // (The log's lines of what rests count the two seconds behind each as "a cut".)
+            tracing::info!("test drive: the camera is put behind the player, who was turned (look=ahead): {} times so far", ahead.cuts());
+        }
     }
 
     fn hold(&self, [a, b]: Handle, held: bool) {
@@ -434,6 +503,45 @@ mod tests {
         assert!(!GROUND.is_itself(&code));
         code[136..144].copy_from_slice(&GROUND.number.to_le_bytes());
         assert!(GROUND.is_itself(&code) && !FREEZE.is_itself(&code));
+    }
+
+    /// The headings of a way that turns the player by `by` from `from`, a fortieth of what is left in every frame (12 m/s, 60 frames a second), for `frames`.
+    fn bend(from: f32, by: f32, frames: usize) -> Vec<f32> {
+        slow_bend(from, by, frames, 0.975)
+    }
+
+    /// The same where every frame leaves so much of what was left.
+    fn slow_bend(from: f32, by: f32, frames: usize, left: f32) -> Vec<f32> {
+        (1..=frames).map(|n| (from + by * (1.0 - left.powi(n as i32))).rem_euclid(TAU)).collect()
+    }
+
+    #[test]
+    fn the_camera_is_put_behind_the_player_once_for_a_bend_and_left_alone_on_a_straight_stretch() {
+        let ahead = Ahead::new(12.0);
+        // Standing, and a straight stretch: the way itself put the camera behind them.
+        assert!((0..600).all(|_| !ahead.turned(1.0)) && ahead.cuts() == 0);
+        // A corner of 90 degrees: once, when the player has all but been turned, and not more than 3 degrees before the end.
+        let corner = bend(1.0, 0.5 * PI, 600);
+        let cuts: Vec<usize> = (0..corner.len()).filter(|&n| ahead.turned(corner[n])).collect();
+        assert_eq!((cuts.len(), ahead.cuts()), (1, 1), "{cuts:?}");
+        assert!((100..240).contains(&cuts[0]) && (1.0 + 0.5 * PI - corner[cuts[0]]).abs() < Ahead::OFF, "{cuts:?}");
+        // A road that wanders 2 degrees to one side and back: never.
+        let road = Ahead::new(12.0);
+        let wanders = [2.0].into_iter().chain(bend(2.0, 0.035, 300)).chain(bend(2.035, -0.035, 300));
+        assert_eq!(wanders.filter(|&heading| road.turned(heading)).count(), 0);
+        // A bend of 5 degrees: once.
+        let road = Ahead::new(12.0);
+        let slight = [2.0].into_iter().chain(bend(2.0, 0.087, 600));
+        assert_eq!(slight.filter(|&heading| road.turned(heading)).count(), 1);
+        // At a walk of 2 m/s a frame turns them by a sixth of that: one cut all the same, near the end.
+        let walk = Ahead::new(2.0);
+        let corner: Vec<f32> = [1.0].into_iter().chain(slow_bend(1.0, 0.5 * PI, 6000, 1.0 - 0.025 / 6.0)).collect();
+        let cuts: Vec<usize> = (0..corner.len()).filter(|&n| walk.turned(corner[n])).collect();
+        assert!(cuts.len() == 1 && (1.0 + 0.5 * PI - corner[cuts[0]]).abs() < Ahead::OFF, "{cuts:?}");
+        // North is one heading, from whichever side.
+        let north = Ahead::new(12.0);
+        assert!(!north.turned(TAU - 0.03) && !north.turned(0.02) && !north.turned(0.0201) && north.cuts() == 0);
+        assert!(!north.turned(0.03) && north.turned(0.0301) && north.cuts() == 1);
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub(super) struct Start {
 }
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
+/// Who times the frames with Reflex (`crate::render::reflex`, `TIMING`).
+const REFLEX_TIMING: &[(&str, &str)] = &[("0", "look.value.timing_nvidia"), ("1", "look.value.timing_more_fps")];
 /// Photo Mode: off, on from the next start, and a choice that opens it now.
 const PHOTO_MODE: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on"), (PHOTO_OPEN, "photo.choice.open")];
 const PHOTO_OPEN: &str = "open";
@@ -41,6 +43,8 @@ const GRADE_PCT: &[(&str, &str)] = &[
     ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%"),
     ("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"),
 ];
+/// The two steps of `base/extra_fps.rs`.
+const EXTRA_FPS: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.extra_faster"), ("2", "menu.choice.extra_fastest")];
 /// The two sets of `settings/optimised.rs`.
 const OPTIMISED: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.optimised_all"), ("2", "menu.choice.optimised_small")];
 
@@ -164,6 +168,7 @@ pub(super) fn words(row: &str, what: &str) -> &'static str {
         ("light_halves", "about") if super::base::begin::by_itself(row) => "light_halves_here",
         ("rayless_light", "about") if super::base::begin::by_itself(row) => "rayless_light_here",
         ("optimised", "about") if super::base::begin::by_itself(row) => "optimised_here",
+        ("extra_fps", "about") if super::base::begin::by_itself(row) => "extra_fps_here",
         // (The last run with it did not end well.)
         ("far_detail", "about") if crate::engine::threads_async::is_left_out(row) => "far_detail_left_out",
         ("ds_swipe_up_hold" | "ds_swipe_down_hold" | "ds_swipe_left_hold" | "ds_swipe_right_hold", "about") => "ds_swipe_hold",
@@ -226,6 +231,16 @@ const VIBRATION_STRENGTHS: &[(&str, &str)] = &[
     ("10", "10%"), ("9", "9%"), ("8", "8%"), ("7", "7%"), ("6", "6%"), ("5", "5%"), ("4", "4%"), ("3", "3%"), ("2", "2%"), ("1", "1%"),
     ("0", "0%"),
 ];
+
+/// How a pad's sticks and triggers answer (`xiaohu_native_input::sticks`), as it is first: the values of Classic's rows.
+const STICK_DEAD: &[(&str, &str)] =
+    &[("0", "menu.choice.off"), ("2", "2%"), ("5", "5%"), ("8", "8%"), ("10", "10%"), ("15", "15%"), ("20", "20%"), ("25", "25%"), ("30", "30%")];
+const TRIGGER_DEAD: &[(&str, &str)] = &[("0", "menu.choice.off"), ("5", "5%"), ("10", "10%"), ("15", "15%"), ("20", "20%"), ("30", "30%")];
+const STICK_SENSITIVITY: &[(&str, &str)] = &[
+    ("100", "100%"), ("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("110", "110%"), ("120", "120%"), ("130", "130%"),
+    ("150", "150%"), ("200", "200%"),
+];
+const STICK_CURVE: &[(&str, &str)] = &[("linear", "menu.choice.linear"), ("quadratic", "menu.choice.quadratic")];
 
 /// The step keys' steps: 5 % (the default) first.
 const STRENGTH_STEPS: &[(&str, &str)] = &[("5", "5%"), ("1", "1%"), ("2", "2%"), ("10", "10%"), ("20", "20%"), ("25", "25%")];
@@ -315,6 +330,14 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "vibration_crashes", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_landings", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_gunfire", store: Store::Controls, values: OFF_ON, first: None },
+    // How a pad's sticks and triggers answer (live, kept in `controls.ini`; left out without `XIAOHU_NATIVE_STICKS`).
+    Start { key: "pad_left_dead", store: Store::Controls, values: STICK_DEAD, first: None },
+    Start { key: "pad_left_sens", store: Store::Controls, values: STICK_SENSITIVITY, first: None },
+    Start { key: "pad_left_curve", store: Store::Controls, values: STICK_CURVE, first: None },
+    Start { key: "pad_right_dead", store: Store::Controls, values: STICK_DEAD, first: None },
+    Start { key: "pad_right_sens", store: Store::Controls, values: STICK_SENSITIVITY, first: None },
+    Start { key: "pad_right_curve", store: Store::Controls, values: STICK_CURVE, first: None },
+    Start { key: "pad_trigger_dead", store: Store::Controls, values: TRIGGER_DEAD, first: None },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("XIAOHU_NATIVE_WHEEL_SCROLL_INVERT") },
     // No stick acceleration for mouse (live): `crate::mousehook::linearlook`.
     Start { key: "mouse_linear_look", store: Store::Controls, values: ON_OFF, first: Some("XIAOHU_NATIVE_MOUSE_LINEAR_LOOK") },
@@ -510,7 +533,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "dlss_preset",
         store: Store::Menu,
-        values: &[("default", "look.dlss_preset.default"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L"), ("e", "E")],
+        values: &[("default", "look.dlss_preset.default"), ("faster", "look.dlss_preset.faster"), ("sharper", "look.dlss_preset.sharper"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L"), ("e", "E")],
         first: Some("XIAOHU_NATIVE_DLSS_PRESET"),
     },
     Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_HDR") },
@@ -770,6 +793,8 @@ pub(super) const STARTS: &[Start] = &[
     // CONTROLLER. `xiaohu-native run` hands each to the next start as its variable.
     Start { key: "mouse_capture", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_MOUSE_CAPTURE") },
     Start { key: "menu_mouse", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_MENU_MOUSE") },
+    // Which page F1 opens on (`look::front`): the first one, or the one that was open last.
+    Start { key: "menu_opens", store: Store::Menu, values: &[("first", "look.menu_opens.first"), ("last", "look.menu_opens.last")], first: None },
     // F1 as a box in the middle, or a column down the left edge (anth_iv, 12-17).
     Start { key: "menu_layout", store: Store::Menu, values: &[("middle", "look.menu_layout.middle"), ("left", "look.menu_layout.left"), ("right", "look.menu_layout.right")], first: Some("XIAOHU_NATIVE_MENU_LAYOUT") },
     Start { key: "menu_graphs", store: Store::Menu, values: ON_OFF, first: Some("XIAOHU_NATIVE_MENU_GRAPHS") },
@@ -791,8 +816,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "picture_preset", store: Store::Menu, values: PICTURE_PRESETS, first: None },
     // For one start (`base::begin::before_settings`): nothing of it is written into the other rows.
     Start { key: "fps60", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_FPS60") },
+    // As "60 fps": nothing of it is written into the other rows (`base/extra_fps.rs` has the parts).
+    Start { key: "extra_fps", store: Store::Menu, values: EXTRA_FPS, first: Some(super::base::extra_fps::SWITCH) },
     Start { key: "optimised", store: Store::Menu, values: OPTIMISED, first: Some("XIAOHU_NATIVE_OPTIMISED") },
-    Start { key: "reflex_own_lead", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_REFLEX_OWN_LEAD") },
+    Start { key: super::base::begin::TIMING, store: Store::Menu, values: REFLEX_TIMING, first: Some(crate::render::reflex::TIMING) },
     // Some of the light beside the draws (`crate::engine::threads_async`), with lists of ours that go on there (`crate::render::hooks`): a beta, for players to try.
     Start { key: "second_queue", store: Store::Menu, values: OFF_ON, first: Some("XIAOHU_NATIVE_SECOND_QUEUE") },
     // A draw takes the other form of its pipeline while its own is not there (`crate::render`'s `relative.rs`). Not for a Radeon.
@@ -1053,6 +1080,11 @@ pub(super) fn current(s: &State, i: usize) -> usize {
             key if key.starts_with("vibration_") || key == "trigger_vibration_strength" => {
                 return vibration_now(o, key);
             }
+            key if xiaohu_native_input::sticks::is(key) => {
+                let _ = mouse::look_sensitivity(); // reads controls.ini the first time
+                let now = xiaohu_native_input::sticks::now(key).unwrap_or_default();
+                return o.values.iter().position(|(v, _)| *v == now).unwrap_or_else(|| nearest(o, now.parse().unwrap_or(0.0)));
+            }
             "wheel_invert" => return usize::from(mouse::wheel_invert()),
             "mouse_linear_look" => return usize::from(!mouse::linear_look()),
             "lmb_melee" => Some(mouse::lmb_melee().ini_value().to_owned()),
@@ -1104,6 +1136,7 @@ fn default_of(o: &Start) -> usize {
     let usual = match o.key {
         "panel_scale" => "100",
         "second_queue" if crate::engine::threads_async::by_itself() => "1",
+        "aniso" => super::base::begin::aniso_by_itself().unwrap_or("16"),
         key if super::base::begin::by_itself(key) => super::base::begin::value_by_itself(key),
         _ => return 0,
     };
@@ -1192,8 +1225,11 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
             // (Any other word leaves it to the program, as `render::streamline` reads it.)
             _ => Some("auto".to_owned()),
         },
-        "XIAOHU_NATIVE_FG_KEEP_FULL" | "XIAOHU_NATIVE_FG_ROOM" | "XIAOHU_NATIVE_FPS60" | "XIAOHU_NATIVE_OPTIMISED" | "XIAOHU_NATIVE_REFLEX_OWN_LEAD" => match v.to_ascii_lowercase().as_str() {
+        super::base::extra_fps::SWITCH => Some(super::base::extra_fps::token(v).to_owned()),
+        "XIAOHU_NATIVE_FG_KEEP_FULL" | "XIAOHU_NATIVE_FG_ROOM" | "XIAOHU_NATIVE_FPS60" | "XIAOHU_NATIVE_OPTIMISED" | crate::render::reflex::TIMING => match v.to_ascii_lowercase().as_str() {
             "2" if o.key == "optimised" => Some("2".to_owned()),
+            // (Both sets together, which only "60 fps" says: the row shows the one that lowers more.)
+            "3" if o.key == "optimised" => Some("1".to_owned()),
             "1" | "on" | "true" | "yes" => Some("1".to_owned()),
             _ => Some("0".to_owned()),
         },
@@ -1264,6 +1300,7 @@ pub fn by_menu(var: &str) -> bool {
 /// Rows whose feature reads its variable again when F1 sets it
 /// (`crate::panels::f1::base::core::live`): they change at once ([`set_live_row`]).
 pub(super) const LIVE_ROWS: &[&str] = &[
+    "menu_opens",
     "menu_layout",
     "menu_graphs",
     "mouse_capture",
@@ -1323,6 +1360,7 @@ pub(super) fn from_next_start(key: &str) -> bool {
         || super::lighting::live(key)
         || live_row(key)
         || xiaohu_native_input::dualsense::is(key)
+        || xiaohu_native_input::sticks::is(key)
         || matches!(
             key,
             "display_mode" | "fps_line" | "what_limits_fps" | "map_key_speed" | "perf_overlay" | "lt_strength" | "rt_strength" | "strength_step" | "sensitivity"
@@ -1347,7 +1385,8 @@ fn began(s: &mut State) {
 
 /// The value this run has of row `i`, where that was changed since and counts from the next start on.
 pub(super) fn this_run(s: &State, i: usize) -> Option<usize> {
-    let was = BEGAN.get()?.get(i).copied().flatten()?;
+    // (A row "60 fps" held when the run began and the player has taken since: this run goes on with what "60 fps" gave it.)
+    let was = super::base::sixty_own::ran_as(STARTS[i].key).or_else(|| BEGAN.get()?.get(i).copied().flatten())?;
     (was != current(s, i) && !fixed(i) && from_next_start(STARTS[i].key)).then_some(was)
 }
 
@@ -1446,7 +1485,8 @@ pub(super) fn pick(s: &mut State, i: usize, to: usize) {
 pub(super) fn clear(s: &mut State, i: usize) -> bool {
     let _ = began(s);
     let key = STARTS[i].key;
-    if (key == "rt_faster" || super::base::begin::BY_THEMSELVES.contains(&key)) && super::of_classic(key).is_none() {
+    let by_card = key == "aniso" && super::base::begin::aniso_by_itself().is_some();
+    if (key == "rt_faster" || by_card || super::base::begin::BY_THEMSELVES.contains(&key)) && super::of_classic(key).is_none() {
         if menu::kept(&s.menu, &s.path, key) {
             menu::set_value(s, key, None);
             tracing::info!("settings       menu: {key} at the next start -> as it is by itself");
@@ -1520,6 +1560,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 key if key.starts_with("vibration_") || key == "trigger_vibration_strength" => {
                     mouse::set_vibration_option(key, value)
                 }
+                key if xiaohu_native_input::sticks::is(key) => mouse::set_stick_option(key, value),
                 "lmb_melee" => mouse::set_lmb_melee(mouse::LmbMelee::parse(value).unwrap_or_default()),
                 "gas_rise" => mouse::set_gas_rise(value.parse().unwrap_or(0)),
                 "vehicle_auto_center" => mouse::set_vehicle_auto_center_mode(

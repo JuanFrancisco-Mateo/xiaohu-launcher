@@ -139,6 +139,36 @@ pub(super) fn complete_at_start() -> bool {
     *ON
 }
 
+/// `XIAOHU_NATIVE_PC_RENDER_AHEAD_OWN=1` (off by itself): a PC with 16 GB of memory or less, where 4,096 pipelines may stay, makes at the start all of its
+/// own list that may stay, but for [`MIRROR_RESERVE`], and not three quarters. Nothing more of the carried list, and no more stay than before: what it makes
+/// earlier it had within the first minutes of play anyway, one by one, while draws stood for them. (A player's RTX 5060 with 15.9 GB, 31 Dec 2026: 3,105
+/// pipelines there after 42 s, 90 s more in the menu with room for 991, and then 1,651 from disk in play, for which draws stood 41 s in all; at most 736 of those had been in its list.) Not with less
+/// than [`OWN_FREE`] free.
+fn own_at_start() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let asked = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_AHEAD_OWN");
+        let free = crate::system::ram::now().map_or(0, |ram| ram.free.min(ram.promise));
+        let on = asked && crate::system::ram::is_careful() && free >= OWN_FREE;
+        if asked {
+            tracing::info!(
+                "PC renderer: a start makes {} ({} MiB of memory free; XIAOHU_NATIVE_PC_RENDER_AHEAD_OWN=1)",
+                if on { "all of this PC's own pipelines that may stay, but for the mirrors' room" } else { "no more pipelines than ever: that is for a PC with 16 GB or less, 6 of them free" },
+                free >> 20
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The seven hundred pipelines more take 0.2 to 0.4 GB.
+const OWN_FREE: u64 = 6 << 30;
+
+/// `limit`, or with `own` ([`own_at_start`]) the whole room less the mirrors', where as few may stay as on a PC with little memory.
+fn with_own(limit: usize, most: usize, own: impl FnOnce() -> bool) -> usize {
+    if most == super::pipelines::KEPT && own() { limit.max(most - MIRROR_RESERVE) } else { limit }
+}
+
 /// Whether a compute program of this name traces the sun's shadows. There are 20: by quality, by rays a point (whole, a half, a quarter, an eighth), in
 /// tiles or not, and for far things alone.
 fn of_ray_shadows(name: &str) -> bool {
@@ -370,6 +400,7 @@ impl Programs {
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
         let limit = ahead_limit(self.pipelines.most(), complete_at_start(), full_at_start(), mirrors_ahead_on(), super::pipelines::much_memory, nearly_all);
+        let limit = with_own(limit, self.pipelines.most(), own_at_start);
         for (of, quad) in ahead_order(before, limit, self.defer.is_some()) {
             drop(self.pipelines.prepare(of, *quad));
         }
@@ -598,6 +629,7 @@ impl Programs {
     /// The same for a draw, which may go without what is not there yet ([`defer`]). `draw` says what it is like, and is asked only then.
     pub(super) fn ready_for<'a>(&self, p: &'a Program, quad: bool, draw: impl FnOnce(&super::plan::Plan) -> Option<Draw>) -> Option<&'a Arc<Made>> {
         if light::left_out(p.light) {
+            light::counts(p.light);
             return None;
         }
         // (Until it is made, and if it never is, the usual one goes on.)
@@ -867,7 +899,7 @@ impl Programs {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIRROR_RESERVE, ahead_limit, ahead_order, at_start, at_start_of, of_a_mirror, of_ray_shadows, usual_limit};
+    use super::{MIRROR_RESERVE, ahead_limit, ahead_order, at_start, at_start_of, of_a_mirror, of_ray_shadows, usual_limit, with_own};
     use crate::render::ahead::{
         Beside, name_of,
         tests::{compute, of},
@@ -901,6 +933,16 @@ mod tests {
         assert_eq!(at_start_of(small, true, || panic!("short-circuited when full")), 4_096);
         let roomy = kept_with(16 << 30, 12 << 30, Some(2048));
         assert_eq!(at_start_of(roomy, true, || false), 8_192);
+    }
+
+    #[test]
+    fn a_small_pc_can_make_all_of_its_own_list_but_the_mirrors_room() {
+        let small = kept_with(16 << 30, 6 << 30, None);
+        let stock = at_start(small, false);
+        assert_eq!([false, true].map(|own| with_own(stock, small, || own)), [3_072, 4_096 - MIRROR_RESERVE]);
+        // It never takes any away, and where more or fewer may stay it is not even asked.
+        assert_eq!(with_own(4_096, small, || true), 4_096);
+        assert_eq!([(6_144, 8_192), (75, 100)].map(|(limit, most)| with_own(limit, most, || panic!("not asked"))), [6_144, 75]);
     }
 
     #[test]

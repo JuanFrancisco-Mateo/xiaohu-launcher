@@ -26,7 +26,7 @@
 # among the values is left out with a line in the log: it never stops a start. Add a row here when Classic gets one; a test counts them.
 
 # ---- The picture (settings.ini, [picture])
-language | mapped | language XIAOHU_LANGUAGE VICTORY_LANGUAGE | menu language | en;de;fr;pl;tr;zh-CN;zh-TW;es;pt-BR;ru;it;auto,system=default |
+language | mapped | language XIAOHU_LANGUAGE VICTORY_LANGUAGE | menu language | en;de;fr;pl;tr;zh-CN;zh-TW;es;pt-BR;ru;it;cs;auto,system=default |
 resolution | same | resolution XIAOHU_NATIVE_OUTPUT VICTORY_NATIVE_OUTPUT XIAOHU_NATIVE_SIZE VICTORY_NATIVE_SIZE XIAOHU_RESOLUTION VICTORY_RESOLUTION | set resolution | 5120x1440;3840x2400;3840x2160,4k,2160p,2160;3840x1600;3840x1200;3840x1080;3440x1440;2880x1920;2880x1800;2560x1600;2560x1440,1440p,1440,1080to1440;2560x1080;2160x1440;1920x1200;1920x1080,1080p,1080;1680x1050;1664x936,936p,936;1600x1200;1600x900;1440x1080;1440x900;1280x960;1280x800;1280x720,720p,720 |
 frame_rate | mapped | frame_rate XIAOHU_FRAME_RATE VICTORY_FRAME_RATE | set frame_rate | uncapped,off,0,1000=unlimited;10..999 |
 vsync | mapped | vsync XIAOHU_VSYNC VICTORY_VSYNC | menu tearing | off,0,false,no=1;on,1,true,yes=0 |
@@ -170,6 +170,7 @@ fg_by_load | classic | fg_by_load XIAOHU_FG_AUTO VICTORY_FG_AUTO | | |
 fg_room | mapped | fg_room XIAOHU_FG_ROOM VICTORY_FG_ROOM | menu fg_room | @01 |
 # (Only in Native: Classic does not read it.)
 fps60 | mapped | fps60 XIAOHU_FPS60 VICTORY_FPS60 | menu fps60 | @01 |
+extra_fps | mapped | extra_fps XIAOHU_EXTRA_FPS | menu extra_fps | off,0,false,no=0;faster,1,on,true,yes=1;fastest,2=2 |
 display_monitor | mapped | display_monitor XIAOHU_NATIVE_DISPLAY XIAOHU_DISPLAY | menu monitor | auto,0=default;1=#1;2=#2;3=#3;4=#4 |
 adaptive_frame | mapped | adaptive_frame XIAOHU_BRAIN VICTORY_BRAIN | set quicker_controls | @switch |
 # (Native has it too, `neural_forecast`, but nobody's Classic turns it on there before it was measured.)

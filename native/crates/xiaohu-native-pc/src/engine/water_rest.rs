@@ -62,7 +62,7 @@ const READ_BY: [(usize, &[u8]); 12] = [
 ];
 
 /// The console's frame, in microseconds, and how early a run may come: a frame rate just above 30 is not to lose every second one.
-const PERIOD_US: u64 = 33_333;
+pub(super) const PERIOD_US: u64 = 33_333;
 const EARLY_US: u64 = 1_500;
 
 /// When the phase is due next.
@@ -190,6 +190,30 @@ pub(crate) fn line() -> Option<String> {
         .then(|| format!("the water: in the picture in {seen} frames; not in it in {}, and left out of {left_out} of those", unseen + left_out))
 }
 
+/// The pieces of [`READ_BY`] that read the two bytes [`goes_beside`] goes by.
+const BESIDE: std::ops::Range<usize> = 1..3;
+
+/// Whether the title's word for this frame is that the water goes to the second queue, and there is some to work out. (`second`: [`SECOND_QUEUE`].)
+fn is_beside(second: u8, nothing_to_do: u8) -> bool {
+    second != 0 && nothing_to_do == 0
+}
+
+/// The same for the frame the title has prepared last; `false` where its code is not the one expected. For counting alone: nothing goes by it.
+///
+/// # Safety
+/// `base`: where the title's program is mapped.
+pub(super) unsafe fn goes_beside(base: usize) -> bool {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    // SAFETY: code and two bytes of data of the program mapped at `base`, by contract.
+    unsafe {
+        *KNOWN.get_or_init(|| READ_BY[BESIDE].iter().all(|(at, code)| std::slice::from_raw_parts((base + at) as *const u8, code.len()) == *code))
+            && is_beside(
+                (*((base + SECOND_QUEUE) as *const AtomicU8)).load(Acquire),
+                (*((base + NOTHING_TO_DO) as *const AtomicU8)).load(Acquire),
+            )
+    }
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) {
@@ -277,6 +301,11 @@ mod tests {
         assert_eq!(given.map(|(paused, one, stopped)| step_of(0.02, paused, one, stopped)), [0.02, 0.02, 0.0, 0.0, 0.0, 0.0]);
     }
 
+    #[test]
+    fn it_goes_beside_only_with_the_titles_word_and_something_to_do() {
+        assert_eq!([(0, 0), (1, 0), (0, 1), (1, 1)].map(|(second, nothing)| is_beside(second, nothing)), [false, true, false, false]);
+    }
+
     /// What the displacement at `at` of a piece of [`READ_BY`] reaches; the instruction has `after` bytes more behind it.
     fn reached(piece: usize, at: usize, after: usize) -> usize {
         let (rva, code) = READ_BY[piece];
@@ -293,6 +322,8 @@ mod tests {
         assert_eq!((reached(8, 2, 1), reached(8, 13, 0)), (PAUSED_IF_ONE, STEP));
         let within = usize::from(READ_BY[11].1[8]);
         assert_eq!([9, 10].map(|piece: usize| u32::from_le_bytes(READ_BY[piece].1[3..7].try_into().unwrap()) as usize + within), SUMS);
+        // What counts the water on the second queue reads these two and no others.
+        assert_eq!(READ_BY[BESIDE].iter().map(|(at, _)| *at).collect::<Vec<_>>(), [READ_BY[1].0, READ_BY[2].0]);
         // The first piece of the phase behind what our jump takes.
         assert_eq!(READ_BY[2].0, SIMULATE.rva + SIMULATE.entry.len());
     }

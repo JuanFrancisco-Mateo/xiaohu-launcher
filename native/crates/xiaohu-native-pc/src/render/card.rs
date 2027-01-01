@@ -209,7 +209,8 @@ pub(super) fn shares() -> bool {
 /// What this process has of the card's memory and what Windows gives it, before any limit. (Where the card's and the PC's are one, whichever of the two
 /// Windows gives it as, but no more than the card counts as: the rest is the PC's to live on.)
 pub(super) fn raw() -> Option<[u64; 2]> {
-    let own = memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+    // (Without what is held for measuring, [`super::ballast`]: one load where nobody asked for that.)
+    let own = super::ballast::without(memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?);
     if !SHARES.load(Relaxed) {
         return Some(own);
     }
@@ -227,6 +228,11 @@ static IS_SHORT: AtomicBool = AtomicBool::new(false);
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
     reserve_vram_once();
+    if super::ballast::on()
+        && let Some(card) = get().filter(|_| !shares())
+    {
+        super::ballast::look(&card.device, memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL), super::frames::of_the_world());
+    }
     let raw = raw();
     super::guard::frame(
         raw,
@@ -464,7 +470,8 @@ fn in_a_processor(maker: u32, device: u32) -> bool {
 }
 
 fn bytes_of(said: &DXGI_ADAPTER_DESC1) -> u64 {
-    counts_as(said.DedicatedVideoMemory as u64, said.SharedSystemMemory as u64, in_a_processor(said.VendorId, said.DeviceId))
+    // (For measuring a large card can count as a small one: [`super::ballast`].)
+    super::ballast::counts_as(counts_as(said.DedicatedVideoMemory as u64, said.SharedSystemMemory as u64, in_a_processor(said.VendorId, said.DeviceId)))
 }
 
 fn name_of(said: &DXGI_ADAPTER_DESC1) -> String {
@@ -711,7 +718,7 @@ pub(super) fn make() -> Result<(), String> {
         renewed::drawn_with(said.VendorId, &name, driver, crate::panels::on_wine());
         let _ = NUMBERS.set([said.VendorId, said.DeviceId]);
         let _ = RX_9000.set(is_rx_9000(said.VendorId, said.DeviceId));
-        super::nvidia::drawn_with(said.VendorId, crate::panels::on_wine());
+        super::nvidia::drawn_with(said.VendorId, &name, crate::panels::on_wine());
         super::faster_rays::say(renewed::sun_is_fast());
         super::leaner_objects::say();
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {

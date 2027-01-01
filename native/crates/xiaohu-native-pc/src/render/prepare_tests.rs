@@ -606,13 +606,13 @@ fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
         all.sort();
         all
     };
-    for name in ["pipelines.bin", "pipelines.list", "broken.txt", "ready-1.bin", "finished-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt", "in-hand.bin"] {
+    for name in ["pipelines.bin", "pipelines.list", "broken.txt", "ready-1.bin", "finished-2.bin", "created.bin", "drawn.bin", "places.bin", "squares.bin", "ready-notes.txt", "in-hand.bin"] {
         std::fs::write(at.join(name), "x").unwrap();
     }
     assert_eq!(gone_from(&at, false).unwrap(), 1);
-    assert_eq!(there().len(), 9);
+    assert_eq!(there().len(), 10);
     assert_eq!(gone_from(&at, true).unwrap(), 5);
-    assert_eq!(there(), ["created.bin", "drawn.bin", "places.bin", "ready-notes.txt"]);
+    assert_eq!(there(), ["created.bin", "drawn.bin", "places.bin", "ready-notes.txt", "squares.bin"]);
     std::fs::remove_dir_all(&at).unwrap();
 }
 

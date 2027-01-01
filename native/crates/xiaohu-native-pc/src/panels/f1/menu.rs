@@ -109,6 +109,8 @@ struct Rebind {
     control_idx: usize,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
+    /// A click began it: no key is taken before this, or the second press of a double click would be the row's new key.
+    not_before: Option<Instant>,
     /// Add the key to the row's keys (Right) instead of replacing its first (Enter).
     add: bool,
 }
@@ -278,7 +280,29 @@ pub(super) fn pick(index: usize) -> Pick {
 /// Controls tab does: the new look's KEY BINDINGS rows (Xiaohu Native's).
 pub(super) fn start_rebind(s: &mut State, control_idx: usize, add: bool) {
     mouse::set_capturing_rebind(true);
-    s.menu.rebind = Some(Rebind { control_idx, wait_release: true, add });
+    s.menu.rebind = Some(Rebind { control_idx, wait_release: true, not_before: None, add });
+}
+
+/// A click began to listen for a key, just now.
+pub(super) fn mouse_began_rebind(s: &mut State) {
+    if let Some(rb) = s.menu.rebind.as_mut() {
+        rb.not_before = Some(Instant::now() + super::look::double_click());
+    }
+}
+
+/// The time of a double click is over.
+#[cfg(test)]
+pub(super) fn double_click_is_over(s: &mut State) {
+    if let Some(rb) = s.menu.rebind.as_mut() {
+        rb.not_before = Some(Instant::now());
+    }
+}
+
+/// Listens no longer.
+#[cfg(test)]
+pub(super) fn stop_rebind(s: &mut State) {
+    s.menu.rebind = None;
+    mouse::set_capturing_rebind(false);
 }
 
 /// The control whose key is being listened for, if one is.
@@ -529,7 +553,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         let mouse_down = super::look::rebind_mouse_down();
         if rb.wait_release {
             let _ = mouse::take_rebind_mouse_vk();
-            if (held & (CONFIRM | RIGHT)) == 0 && raw_vks.is_empty() && !mouse_down {
+            let in_time = rb.not_before.is_none_or(|at| now >= at);
+            if in_time && (held & (CONFIRM | RIGHT)) == 0 && raw_vks.is_empty() && !mouse_down {
                 rb.wait_release = false;
                 s.menu.rebind = Some(rb);
             }
@@ -788,6 +813,7 @@ pub(super) fn open_now(s: &mut State) {
     read_values(s);
     super::renew(s);
     super::look::studio::opened(s);
+    super::look::front::opened(s);
     s.menu.open = true;
     super::set_menu_open(true);
     s.menu.swallow = None;

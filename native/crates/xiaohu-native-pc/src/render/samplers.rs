@@ -20,12 +20,16 @@ const ROOM: usize = 4096;
 pub(super) type Record = [u32; 4];
 /// `D3D12_SAMPLER_DESC` as words.
 pub(super) type Desc = [u32; 13];
+/// Which live parts work just now, a bit for each ([`Samplers::live`]).
+pub(super) const CAP: u8 = 1;
+pub(super) const CALM: u8 = 2;
+pub(super) const SEEN: u8 = 4;
 /// The engine's un-sharpened `D3D12_SAMPLER_DESC` words plus the bits of its upscaler bias word (`described[12]`).
 type Origin = [u32; 14];
 
 pub(super) struct Samplers {
     numbers: Numbers<Desc>,
-    /// Engine-own origins when live parts (`ANISO_CAP` or `CALM_MIP`) are in place; `None` otherwise so default runs allocate nothing.
+    /// Engine-own origins when live parts (`ANISO_CAP`, `CALM_MIP` or `ANISO_SEEN`) are in place; `None` otherwise so default runs allocate nothing.
     origins: Option<Numbers<Origin>>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
@@ -39,14 +43,32 @@ pub(super) struct Samplers {
     aniso_cap: Option<u32>,
     /// Live mip softening while `CALM_MIP` works (`0.0`: part not in place).
     calm_mip: f32,
+    /// Only what reads surfaces has the many samples while `ANISO_SEEN` works (`None`: part not in place).
+    seen: Option<Seen>,
+}
+
+/// What the part `ANISO_SEEN` goes by.
+pub(super) struct Seen {
+    /// Whether the engine marks the samplers of its materials in this run: only for an upscaler ([`for_its_upscaler`]).
+    marks: bool,
+    /// Places whose samplers are the title's own whatever they are (`XIAOHU_NATIVE_ANISO_SEEN_BUT`).
+    but: Vec<u32>,
 }
 
 impl Samplers {
     pub(super) fn new() -> Samplers {
         let aniso_cap = aniso_cap_wanted();
         let calm_mip = calm_mip_wanted();
-        let origins = (aniso_cap.is_some() || calm_mip > 0.0).then(|| Numbers::new(ROOM));
-        Samplers { numbers: Numbers::new(ROOM), origins, finer: finer(), bias, follows: follows(), calm, aniso_cap, calm_mip }
+        let seen = aniso_seen_wanted();
+        let origins = (aniso_cap.is_some() || calm_mip > 0.0 || seen.is_some()).then(|| Numbers::new(ROOM));
+        Samplers { numbers: Numbers::new(ROOM), origins, finer: finer(), bias, follows: follows(), calm, aniso_cap, calm_mip, seen }
+    }
+
+    /// With `ANISO_SEEN` in place, for the tests of the heaps.
+    #[cfg(test)]
+    pub(super) fn for_a_turn() -> Samplers {
+        let seen = Some(Seen { marks: true, but: Vec::new() });
+        Samplers { numbers: Numbers::new(8), origins: Some(Numbers::new(8)), finer: (16, true), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen }
     }
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
@@ -77,7 +99,7 @@ impl Samplers {
         self.follows
     }
 
-    /// Whether live parts (`ANISO_CAP`, `CALM_MIP`) may rewrite samplers on turn boundaries.
+    /// Whether live parts (`ANISO_CAP`, `CALM_MIP`, `ANISO_SEEN`) may rewrite samplers on turn boundaries.
     pub(super) fn has_parts(&self) -> bool {
         self.origins.is_some()
     }
@@ -94,26 +116,43 @@ impl Samplers {
         Some(words(&for_its_upscaler(d, calmer(second_at(part), (self.calm)()))))
     }
 
-    /// What a record's sampler is for live `part` (if size changed) and live part toggles (`aniso_on`, `calm_on`).
+    /// What the engine described for a record, and its second number. (Only where live parts are in place.)
+    fn origin(&self, r: &Record) -> Option<(D3D12_SAMPLER_DESC, f32)> {
+        let o = self.origins.as_ref()?.at(r[3].checked_sub(1).filter(|_| r[0] == TAG)? as usize)?;
+        Some((as_desc::<_, 13>(o[..13].try_into().ok()?), f32::from_bits(o[13])))
+    }
+
+    /// For the log: what the sampler in place `slot` is, and whether it keeps the many samples. `None`: `ANISO_SEEN` is not in place.
+    pub(super) fn says(&self, slot: u32, r: &Record) -> Option<String> {
+        let seen = self.seen.as_ref()?;
+        let (d, second) = self.origin(r)?;
+        let keeps = match (sharpened(d, self.finer).MaxAnisotropy > d.MaxAnisotropy, seen.keeps(slot, &d, second)) {
+            (false, _) => "never had more",
+            (true, true) => "keeps them",
+            (true, false) => "goes back",
+        };
+        Some(format!(
+            "sampler {slot}: filter {:#x}, edges {} {} {}, {} samples, levels {} to {} and {:+.2}, second number {second:.3}: {keeps}",
+            d.Filter.0, d.AddressU.0, d.AddressV.0, d.AddressW.0, d.MaxAnisotropy, d.MinLOD, d.MaxLOD, d.MipLODBias
+        ))
+    }
+
+    /// What a record's sampler is in place `slot` for live `part` (if size changed) while the parts of `on` work ([`CAP`], [`CALM`], [`SEEN`]).
     /// `None`: this record has no live rewrite for the given state.
-    pub(super) fn live(&self, r: &Record, part: Option<f32>, aniso_on: bool, calm_on: bool) -> Option<Desc> {
+    pub(super) fn live(&self, slot: u32, r: &Record, part: Option<f32>, on: u8) -> Option<Desc> {
         if r[0] != TAG {
             return None;
         }
-        if let Some(origins) = &self.origins
-            && let Some(idx) = r[3].checked_sub(1)
-        {
-            let o = origins.at(idx as usize)?;
-            let raw_words: &[u32; 13] = o[..13].try_into().ok()?;
-            let raw: D3D12_SAMPLER_DESC = as_desc(raw_words);
-            let second = f32::from_bits(o[13]);
+        if let Some((raw, second)) = self.origin(r) {
+            let back = on & SEEN != 0 && self.seen.as_ref().is_some_and(|seen| !seen.keeps(slot, &raw, second));
+            let finer = if back { (0, false) } else { self.finer };
             let d = match self.aniso_cap {
-                Some(cap) if aniso_on => capped(raw, cap, self.finer),
-                _ => sharpened(raw, self.finer),
+                Some(cap) if on & CAP != 0 => capped(raw, cap, finer),
+                _ => sharpened(raw, finer),
             };
             let eff_second = if self.follows && second.is_finite() && second != 0.0 { part.map_or(second, second_at) } else { second };
             let base_calm = (self.calm)();
-            let eff_calm = if calm_on && self.calm_mip > 0.0 { base_calm.max(self.calm_mip) } else { base_calm };
+            let eff_calm = if on & CALM != 0 && self.calm_mip > 0.0 { base_calm.max(self.calm_mip) } else { base_calm };
             let out = match (self.bias)() {
                 Some(bias) => moved(d, bias),
                 None => for_its_upscaler(d, calmer(eff_second, eff_calm)),
@@ -295,6 +334,47 @@ fn aniso_cap_of(said: Option<&str>) -> u32 {
     said.and_then(|s| s.trim().parse::<u32>().ok()).map_or(4, |n| n.min(16))
 }
 
+/// `XIAOHU_NATIVE_ANISO_SEEN=1` (part `aniso_seen`, off by default): only samplers that read surfaces get the samples of `XIAOHU_NATIVE_ANISO`
+/// ([`Seen::keeps`]), all others are what the title asks for. `XIAOHU_NATIVE_ANISO_SEEN_BUT=<number>[,...]`, for measuring: so are those in these places.
+fn aniso_seen_wanted() -> Option<Seen> {
+    if !crate::engine::parts::ANISO_SEEN.wanted() {
+        return None;
+    }
+    let marks = super::upscaler::part().is_some_and(|p| p < 0.999);
+    let but = places_of(&std::env::var("XIAOHU_NATIVE_ANISO_SEEN_BUT").unwrap_or_default());
+    crate::engine::parts::ANISO_SEEN.is_there(&format!(
+        "only samplers of surfaces take many samples; the engine {} those of its materials in this run; as the title asks in places {but:?} too (XIAOHU_NATIVE_ANISO_SEEN_BUT)",
+        if marks { "marks" } else { "does not mark" }
+    ));
+    Some(Seen { marks, but })
+}
+
+fn places_of(said: &str) -> Vec<u32> {
+    said.split(',').filter_map(|n| n.trim().parse().ok()).collect()
+}
+
+impl Seen {
+    /// Whether the sampler in place `slot` reads what a player sees at a slant, as far as it says so itself. (Who uses it cannot be told where it is written: the
+    /// title's programs name its samplers by number, the same ones in draws and in what lights the hits of rays. All else in compute names the level it
+    /// reads, and that takes one sample whatever the sampler says.) In doubt it does: nobody is to see the difference.
+    fn keeps(&self, slot: u32, d: &D3D12_SAMPLER_DESC, second: f32) -> bool {
+        let edges = [d.AddressU, d.AddressV];
+        if self.but.contains(&slot) {
+            return false;
+        }
+        // The title wants several samples itself, or marks it as one of its materials' (decals and writing past whose edges there is nothing are among those).
+        if d.Filter.0 & 0x40 != 0 || second.is_finite() && second != 0.0 {
+            return true;
+        }
+        // A colour past the edges is a map's, and with less than a level to go through there is nothing a slant could blur.
+        if edges.contains(&D3D12_TEXTURE_ADDRESS_MODE_BORDER) || d.MaxLOD - d.MinLOD < 1.0 {
+            return false;
+        }
+        // Tables and atlases end at their edges; what repeats in one direction at least is a surface. (Without marks nothing tells a decal from a table.)
+        !self.marks || edges.iter().any(|e| [D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR].contains(e))
+    }
+}
+
 /// `XIAOHU_NATIVE_CALM_MIP=1` (part `calm_mip`, off by default): softens the engine's upscaler mip bias by `XIAOHU_NATIVE_CALM_MIP_BY` (default 0.5,
 /// clamped to 0.0..=1.0), also when ray tracing is on, so its GPU cost and visual effect can be measured in turns in one run.
 fn calm_mip_wanted() -> f32 {
@@ -411,7 +491,7 @@ mod tests {
     #[test]
     fn what_the_engine_adds_for_its_upscaler_is_kept_unless_the_player_chose() {
         let level = |second: f32, bias: fn() -> Option<f32>| {
-            let all = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0 };
+            let all = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None };
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
             let d: D3D12_SAMPLER_DESC = as_desc(all.read(&all.record(&w).unwrap()).unwrap());
@@ -427,7 +507,7 @@ mod tests {
     #[test]
     fn samplers_go_with_the_size_that_is_drawn() {
         let near = |a: f32, b: f32| assert!((a - b).abs() < 2e-3, "{a} {b}");
-        let all = |follows, bias: fn() -> Option<f32>| Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows, calm: || 0.0, aniso_cap: None, calm_mip: 0.0 };
+        let all = |follows, bias: fn() -> Option<f32>| Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None };
         let of = |second: f32| {
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
@@ -451,7 +531,7 @@ mod tests {
         let r = off.record(&of(-1.585)).unwrap();
         assert_eq!((r, off.again(&r, 0.5)), ([TAG, 0, 0, 0], None));
         // No room for the second description: it stays as it was made.
-        let full = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias: || None, follows: true, calm: || 0.0, aniso_cap: None, calm_mip: 0.0 };
+        let full = Samplers { numbers: Numbers::new(1), origins: None, finer: (16, true), bias: || None, follows: true, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None };
         assert_eq!(full.record(&of(-1.585)).map(|r| r[2]), Some(0));
         assert!(on.again(&[0, 0, 1, 0], 0.5).is_none(), "none of ours");
     }
@@ -467,7 +547,7 @@ mod tests {
         assert_eq!([calmer(0.0, 1.0), calmer(0.5, 1.0), calmer(-0.25, 1.0), calmer(f32::NEG_INFINITY, 1.0)], [0.0, 0.5, 0.0, f32::NEG_INFINITY]);
         assert!(calmer(f32::NAN, 1.0).is_nan());
         let level = |second: f32, bias: fn() -> Option<f32>| {
-            let all = Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows: true, calm: || 0.5, aniso_cap: None, calm_mip: 0.0 };
+            let all = Samplers { numbers: Numbers::new(8), origins: None, finer: (16, true), bias, follows: true, calm: || 0.5, aniso_cap: None, calm_mip: 0.0, seen: None };
             let mut w = described([1, 1, 2], 0, 0);
             w[12] = second.to_bits();
             let r = all.record(&w).unwrap();
@@ -481,7 +561,7 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), origins: None, finer: (16, false), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0 };
+        let all = Samplers { numbers: Numbers::new(2), origins: None, finer: (16, false), bias: || None, follows: false, calm: || 0.0, aniso_cap: None, calm_mip: 0.0, seen: None };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
@@ -506,6 +586,7 @@ mod tests {
             calm: || 0.0,
             aniso_cap: Some(cap),
             calm_mip,
+            seen: None,
         };
         let mut tri = described([1, 1, 2], 0, 0);
         tri[12] = (-1.585f32).to_bits();
@@ -520,7 +601,7 @@ mod tests {
         assert_eq!(r_tri[1], r_a8[1], "same baseline descriptor");
         assert_ne!(r_tri[3], r_a8[3], "distinct engine-own origins");
 
-        let of = |s: &Samplers, r: &Record, part, aniso_on, calm_on| -> D3D12_SAMPLER_DESC { as_desc(&s.live(r, part, aniso_on, calm_on).unwrap()) };
+        let of = |s: &Samplers, r: &Record, part, aniso_on, calm_on| -> D3D12_SAMPLER_DESC { as_desc(&s.live(0, r, part, u8::from(aniso_on) * CAP | u8::from(calm_on) * CALM | SEEN).unwrap()) };
         let near = |a: f32, b: f32| assert!((a - b).abs() < 2e-3, "{a} vs {b}");
 
         // Baseline (both off): 16x aniso and -2.085 bias (-0.5 + -1.585).
@@ -573,5 +654,66 @@ mod tests {
         let dtb = of(&sb, &rtb, Some(0.5), true, true);
         assert_eq!(dtb.MaxAnisotropy, 4);
         near(dtb.MipLODBias, -1.5);
+    }
+
+    #[test]
+    fn only_surfaces_keep_the_many_samples() {
+        assert_eq!(places_of(" 66, 75,x,"), [66, 75]);
+        let make = |marks, but: &[u32], cap| Samplers {
+            numbers: Numbers::new(64),
+            origins: Some(Numbers::new(64)),
+            finer: (16, true),
+            bias: || None,
+            follows: false,
+            calm: || 0.0,
+            aniso_cap: cap,
+            calm_mip: 0.0,
+            seen: Some(Seen { marks, but: but.to_vec() }),
+        };
+        // (1 repeats, 2 mirrors, 3 clamps, 4 has a colour past the edges.)
+        let sampler = |filters, edges: [u32; 2], second: f32, last: f32| {
+            let mut w = described(filters, 0, 0);
+            w[6..8].copy_from_slice(&edges);
+            (w[10], w[12]) = (last.to_bits(), second.to_bits());
+            w
+        };
+        let samples = |s: &Samplers, w: &[u32; 27], on| {
+            let d: D3D12_SAMPLER_DESC = as_desc(&s.live(5, &s.record(w).unwrap(), None, on).unwrap());
+            (d.Filter, d.MaxAnisotropy)
+        };
+        let (many, own) = ((D3D12_FILTER_ANISOTROPIC, 16), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
+        let s = make(true, &[], None);
+        for (edges, second, last, wanted) in [
+            ([1, 1], -1.585, 13.0, many),
+            ([1, 1], 0.0, 13.0, many),
+            ([3, 2], 0.0, 13.0, many),
+            ([3, 3], -1.585, 13.0, many),
+            ([4, 4], -1.585, 13.0, many),
+            ([3, 3], 0.0, 13.0, own),
+            ([3, 3], f32::NAN, 13.0, own),
+            ([4, 4], 0.0, 13.0, own),
+            ([1, 1], 0.0, 0.5, own),
+        ] {
+            let w = sampler([1, 1, 2], edges, second, last);
+            assert_eq!(samples(&s, &w, SEEN), wanted, "{edges:?} {second} {last}");
+            assert_eq!(samples(&s, &w, 0), many, "held off: as ever");
+        }
+        // The title's own wish for several counts, and without an upscaler nothing is marked: only a map's goes back.
+        assert_eq!(samples(&s, &sampler([3, 3, 2], [3, 3], 0.0, 13.0), SEEN), many);
+        let bare = make(false, &[], None);
+        assert_eq!([[3, 3], [4, 4]].map(|edges| samples(&bare, &sampler([1, 1, 2], edges, 0.0, 13.0), SEEN)), [many, own]);
+        // A place that is named goes back whatever it is; the level stays the title's; and the cap goes on top of both.
+        let (w, but) = (sampler([1, 1, 2], [1, 1], -1.585, 13.0), make(true, &[5], Some(8)));
+        assert_eq!([0, SEEN, CAP].map(|on| samples(&but, &w, on)), [many, own, (D3D12_FILTER_ANISOTROPIC, 8)]);
+        assert_eq!(samples(&but, &w, SEEN | CAP), own);
+        let r = but.record(&w).unwrap();
+        let bias = |on| as_desc::<D3D12_SAMPLER_DESC, 13>(&but.live(5, &r, None, on).unwrap()).MipLODBias;
+        assert_eq!(bias(0), bias(SEEN));
+        assert!(but.says(5, &r).unwrap().ends_with("goes back") && but.says(6, &r).unwrap().ends_with("keeps them"));
+        // What compares, or takes the least, was never another.
+        for (makes, compares) in [(0, 4), (1, 0)] {
+            let w = described([1, 1, 2], makes, compares);
+            assert_eq!(samples(&s, &w, SEEN), samples(&s, &w, 0));
+        }
     }
 }

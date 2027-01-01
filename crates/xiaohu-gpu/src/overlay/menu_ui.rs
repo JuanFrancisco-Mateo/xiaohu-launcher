@@ -3395,7 +3395,7 @@ mod tests {
     fn tab_bar_fits_all_locales_at_1080p_and_1440p() {
         let prev_lang = xiaohu_core::i18n::language();
         let langs: Vec<&'static str> = xiaohu_core::i18n::languages().map(|(tag, _)| tag).collect();
-        assert_eq!(langs.len(), 11);
+        assert_eq!(langs.len(), 12);
 
         for (back_w, back_h) in [(1920u32, 1080u32), (2560u32, 1440u32)] {
             let s = menu_scale(back_w, back_h);
@@ -3446,7 +3446,7 @@ mod tests {
     fn footer_with_restart_shortcut_and_top_row_label_fit_all_locales_at_720p_to_4k() {
         let prev_lang = xiaohu_core::i18n::language();
         let langs: Vec<&'static str> = xiaohu_core::i18n::languages().map(|(tag, _)| tag).collect();
-        assert_eq!(langs.len(), 11);
+        assert_eq!(langs.len(), 12);
 
         for (back_w, back_h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
             let s = menu_scale(back_w, back_h);
@@ -3529,7 +3529,8 @@ mod tests {
             .collect()
     }
 
-    const LOCALES: [(&str, &str); 11] = [
+    const LOCALES: [(&str, &str); 12] = [
+        ("cs", include_str!("../../../../locales/cs.json")),
         ("de", include_str!("../../../../locales/de.json")),
         ("en", include_str!("../../../../locales/en.json")),
         ("es", include_str!("../../../../locales/es.json")),

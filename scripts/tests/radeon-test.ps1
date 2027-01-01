@@ -51,8 +51,6 @@ function Invoke-NativeGroupRun {
     $log = @(
         ((& $stamp 0) + '  INFO xiaohu_native_pc::start: this version: 4.2.4'),
         ((& $stamp 1) + '  INFO xiaohu_native_pc::start: the game''s files: ' + $GameRoot + '; the player''s: ' + $data),
-        ((& $stamp 2) + '  INFO xiaohu_native_pc::engine::parts: the engine: post_rest: off (XIAOHU_NATIVE_PC_POST_REST)'),
-        ((& $stamp 2) + '  INFO xiaohu_native_pc::engine::parts: the engine: sky_rest: off (XIAOHU_NATIVE_PC_SKY_REST)'),
         ((& $stamp 2) + '  INFO xiaohu_native_pc::engine::parts: the engine: discards: off (XIAOHU_NATIVE_PC_DISCARDS)'),
         ((& $stamp 3) + '  INFO xiaohu_native_pc::render::fsr: FSR: made for at most [1280, 720] to [1920, 1080], marks 0x29: ' + $(if ($GroupEnv['XIAOHU_NATIVE_RADEON_FSR31_DEFAULT'] -eq '1') { '3.1.6' } else { '4.0.2' })),
         ((& $stamp 4) + '  INFO xiaohu_native_pc::x: ' + $said),
@@ -166,13 +164,13 @@ try {
     $first = 'warm-up,base-first,relatives,more-shaders'
     $a = Invoke-Case 'RX 6000 (RDNA2)' '' ''; $made += $a
     Check ($a.Code -eq 0) "an RX 6000, nothing lost: the kit ends with 0 ($($a.Code))"
-    Check ($a.Runs -eq "$first,fsr31,post-rest,sky-rest,discards,submit-batch,near,near-written,base-last") "twelve runs in order, the two about long frames first ($($a.Runs))"
+    Check ($a.Runs -eq "$first,fsr31,discards,submit-batch,near,near-written,base-last") "ten runs in order, the two about long frames first ($($a.Runs))"
     Check ($a.Text -match '(?m)^near\s+OK\s+yes\s+52\.6\s+19\.00' -and $a.Text -match '\+5\.3 % fps') 'a switch has its numbers, and how it stands against the base runs'
     Check ($a.Text -match '(?m)^base-first\s+OK\s+50\.0\s+20\.00\s+50\.0\s+20\.00\s+3\s+2\s+1\s+120\.0' -and $a.Text -match '(?m)^base-first,OK,,400,[\d.,]+,803,[\d.]+,3,2,1,120,') 'every run has its long frames over 33, 50 and 100 ms, of the whole drive'
     Check ($a.Text -match '(?m)^relatives\s+OK\s+yes.*long frames 0/0/0, the base runs 3/2/1 and 3/2/1' -and $a.Text -match '(?m)^more-shaders\s+OK\s+yes.*long frames 0/0/0') 'the two about long frames are held against the base runs'' long frames, not their fps'
     Check ((Get-RunEnv $a 'relatives') -match 'XIAOHU_NATIVE_PC_RENDER_RELATIVES=1\s+for=200 skip=85 long=True load=480' -and (Get-RunEnv $a 'more-shaders') -match 'XIAOHU_NATIVE_PC_RENDER_AHEAD_COMPLETE=1\s+for=200 skip=85 long=True load=1200') 'each of the two sets its one switch, and more shaders get more time to start'
     Check ($a.Text -match '(?m)^fsr31\s+OK\s+yes' -and $a.Text -match 'FSR: made for at most .*: 3\.1\.6' -and $a.Text -match '(?ms)^--- base-first.*?FSR: made for at most [^\r\n]*: 4\.0\.2') 'the run with FSR 3.1 says which FSR answered, and so does the base run'
-    Check ($a.Text -match 'off, as the log says: discards, post-rest, sky-rest; the log does NOT name: submit-batch' -and (Get-RunEnv $a 'base-first') -match 'off=4') 'the base run says which switches the log names as off'
+    Check ($a.Text -match 'off, as the log says: discards; the log does NOT name: submit-batch' -and (Get-RunEnv $a 'base-first') -match 'off=2') 'the base run says which switches the log names as off'
     Check ($a.Text -match 'they differ by 0 %') 'the two base runs are held against each other'
     Check ($a.Text -cnotmatch '\sOTHER\s' -and $a.Text -match '(?m)^near,OK,1,.*,1,\w{8},2100,0\r?$') 'a drive that got a point further counts as the same way'
     Check ($a.Text -notmatch [regex]::Escape($a.Root) -and $a.Text -notmatch '(?i)xrkflow|the game|[A-Z]:\\(?!<)' -and $a.Text -match 'Lines left out at the last look: 0\.') 'no folder of this PC is in the report'
@@ -184,18 +182,18 @@ try {
     Check ($a.Text -notmatch '(?m)^(second-queue|compute-waits|exact-waits)\b') 'what the notes warn of is no run any more'
 
     $b = Invoke-Case 'RX 9000 (RDNA4)' 'discards' ''; $made += $b
-    Check ($b.Runs -eq "$first,post-rest,sky-rest,discards,submit-batch,base-last") "an RX 9000 that loses the card in discards: no fsr31, no near, the rest goes on ($($b.Runs))"
+    Check ($b.Runs -eq "$first,discards,submit-batch,base-last") "an RX 9000 that loses the card in discards: no fsr31, no near, the rest goes on ($($b.Runs))"
     Check ($b.Text -match '(?m)^fsr31\s+LEFT_OUT' -and $b.Text -match 'left out: it does nothing on this card' -and $b.Text -match '(?m)^near\s+LEFT_OUT' -and $b.Text -match 'left out: it has next to nothing to gain on this card') 'fsr31 and near are in the report as left out, each with its reason'
     Check ($b.Text -match '(?m)^discards\s+LOST_CARD' -and $b.Text -match 'end of log: .*0x887A0006' -and $b.Text -match 'record: lost: at cs=0926a680fc26dcba') 'the lost run has the end of its log and Native''s record'
-    Check ($b.Text -match '(?m)^submit-batch,OK,1,.*,2100,1\r?$' -and $b.Text -match '(?m)^sky-rest,OK,1,.*,2100,0\r?$') 'runs behind a lost card are marked so, those before it are not'
+    Check ($b.Text -match '(?m)^submit-batch,OK,1,.*,2100,1\r?$' -and $b.Text -match '(?m)^more-shaders,OK,1,.*,2100,0\r?$') 'runs behind a lost card are marked so, those before it are not'
     Check (($b.Said -join ' ') -match 'restart the PC') 'the player is told to restart the PC'
 
     $c = Invoke-Case 'RX 7000 (RDNA3)' 'discards,near' ''; $made += $c
-    Check ($c.Runs -eq "$first,fsr31,post-rest,sky-rest,discards,submit-batch,near") "after a second lost card nothing more is started ($($c.Runs))"
+    Check ($c.Runs -eq "$first,fsr31,discards,submit-batch,near") "after a second lost card nothing more is started ($($c.Runs))"
     Check ($c.Text -match 'Ended early:\s+the card was lost twice' -and $c.Text -match '(?m)^near-written\s+LEFT_OUT' -and $c.Text -notmatch '(?m)^base-last') 'the report says why it ended, and has the rest as left out'
 
     $g = Invoke-Case 'RX 6000 (RDNA2)' 'near' ''; $made += $g
-    Check ($g.Runs -eq "$first,fsr31,post-rest,sky-rest,discards,submit-batch,near,base-last") "where near loses the card, near-written is not tried ($($g.Runs))"
+    Check ($g.Runs -eq "$first,fsr31,discards,submit-batch,near,base-last") "where near loses the card, near-written is not tried ($($g.Runs))"
     Check ($g.Text -match '(?m)^near-written\s+LEFT_OUT' -and $g.Text -match "it has the switch of 'near' in it") 'near-written says why it was left out'
 
     $d = Invoke-Case 'RX 6000 (RDNA2)' 'base-first' ''; $made += $d
@@ -206,7 +204,7 @@ try {
     Check ($f.Runs -eq 'warm-up,base-first,near,near-written,base-last') "-Only near-written runs near before it ($($f.Runs))"
 
     $h = Invoke-Case 'RX 6000 (RDNA2)' '' '' 16300; $made += $h
-    Check ($h.Runs -eq 'warm-up,base-first,relatives,fsr31,post-rest,sky-rest,discards,submit-batch,near,near-written,base-last') "with 16 GB of memory no more shaders are loaded at the start ($($h.Runs))"
+    Check ($h.Runs -eq 'warm-up,base-first,relatives,fsr31,discards,submit-batch,near,near-written,base-last') "with 16 GB of memory no more shaders are loaded at the start ($($h.Runs))"
     Check ($h.Text -match '(?m)^more-shaders\s+LEFT_OUT' -and $h.Text -match 'left out: it is for a PC with more than 16 GB of memory') 'the report says why'
 } finally {
     foreach ($x in $made) { try { Remove-Item -LiteralPath $x.Root -Recurse -Force -ErrorAction SilentlyContinue } catch { } }

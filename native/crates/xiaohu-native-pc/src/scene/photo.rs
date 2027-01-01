@@ -970,6 +970,7 @@ impl Run {
         xiaohu_native_input::panel_mouse(true);
         ACTIVE.store(true, Relaxed);
         super::hud::hide(true);
+        crate::engine::parts::rest_for_a_photo(true);
         tracing::info!("photo mode: open");
         self.strip(now);
     }
@@ -977,6 +978,7 @@ impl Run {
     fn closed(&mut self, why: Why) {
         LINGERS.store(now_ms() + LINGERS_MS, Relaxed);
         ACTIVE.store(false, Relaxed);
+        crate::engine::parts::rest_for_a_photo(false);
         super::hud::hide(false);
         xiaohu_native_input::panel_mouse(false);
         PRESSED.lock().unwrap_or_else(PoisonError::into_inner).clear();

@@ -17,12 +17,12 @@
 //! The places in the engine and the way are taken over from another project (`native/NOTICE.md`), the clock is [`super::water_rest`]'s.
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
 
 use xiaohu_native_game::hooks::Function;
 
+use super::beats::{self, Who};
 use super::parts::PROBE_REST;
-use super::water_rest::Turn;
+use super::water_rest::{PERIOD_US, Turn};
 
 /// `update()`: the caches of a frame (push r14; push rsi; push rdi; push rbx; sub rsp, 0E8h), called once a frame.
 const UPDATE: Function = Function { rva: 0x22_CBA0, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xE8, 0, 0, 0], rip_relative: &[] };
@@ -86,15 +86,15 @@ const ROOM: usize = 0x9E5_813C;
 const LIGHTNING: usize = 0x9AA_CAC0;
 const CLOCK_STEP: usize = 0x8D7_A990;
 /// The frame's lamps, with their number; the camera in use of two.
-const LAMPS: usize = 0x6B5_2050;
-const LAMPS_COUNT: usize = 0x88C_D814;
+pub(super) const LAMPS: usize = 0x6B5_2050;
+pub(super) const LAMPS_COUNT: usize = 0x88C_D814;
 pub(super) const CAMERAS: usize = 0xA94_BBB0;
 pub(super) const CAMERA_IN_USE: usize = 0xA21_0D10;
 pub(super) const CAMERA: usize = 0x730;
-const CAMERA_PLACE: usize = 0xF0;
+pub(super) const CAMERA_PLACE: usize = 0xF0;
 /// Of a lamp, which begins with its place: the building it is a part of, and that it came off it.
-const LAMP: usize = 0x3D0;
-const MOST_LAMPS: usize = 0x180;
+pub(super) const LAMP: usize = 0x3D0;
+pub(super) const MOST_LAMPS: usize = 0x180;
 const LAMP_FIXTURE: usize = 0x288;
 const LAMP_CAME_OFF: usize = 0x366;
 
@@ -147,6 +147,25 @@ const NAMED_AT: [(usize, usize, usize); 29] = [
 /// Where the displacement at `at` leads whose instruction has `after` bytes more.
 pub(super) fn leads(at: usize, displacement: [u8; 4], after: usize) -> usize {
     (at + 4 + after).wrapping_add_signed(i32::from_le_bytes(displacement) as isize)
+}
+
+/// Whether the places [`Light`] reads, the lamps and the camera among them, are where the title's code has them: for whoever looks at the light beside this part.
+///
+/// # Safety
+/// The program is mapped at `base`.
+pub(super) unsafe fn light_is_there(base: usize) -> Result<(), String> {
+    const READ: [usize; 9] = [INDOORS, BUILDING, ROOM, LIGHTNING, CLOCK_STEP, LAMPS, LAMPS_COUNT, CAMERAS, CAMERA_IN_USE];
+    // SAFETY: code of the program mapped at `base`, by contract.
+    let code = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
+    // (The first four are the questions, which each part compares itself.)
+    if let Some((rva, _)) = CODE[4..].iter().find(|(rva, bytes)| code(*rva, bytes.len()) != *bytes) {
+        return Err(format!("+{rva:#x} is not the code expected"));
+    }
+    let named = |&&(place, at, after): &&(usize, usize, usize)| leads(at, code(at, 4).try_into().unwrap_or_default(), after) != place;
+    match NAMED_AT.iter().filter(|(place, ..)| READ.contains(place)).find(named) {
+        Some((place, at, _)) => Err(format!("the code at +{at:#x} does not name +{place:#x}")),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -266,9 +285,9 @@ const HURRIED: u32 = 5;
 const NEAR: f32 = 40.0;
 const LOOKED_AT: f32 = 50.0;
 /// Two lamps of two frames are one if they are as near as this: headlights at 90 m/s.
-const SAME: f32 = 1.5;
+pub(super) const SAME: f32 = 1.5;
 
-type Place = [f32; 3];
+pub(super) type Place = [f32; 3];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Change {
@@ -278,14 +297,14 @@ pub(super) enum Change {
 }
 
 /// What the light was in the frame before.
-struct Light {
+pub(super) struct Light {
     room: (u32, usize, u32),
     looked: bool,
     before: Vec<(Place, bool)>,
     now: Vec<(Place, bool)>,
 }
 
-fn within(a: Place, b: Place, reach: f32) -> bool {
+pub(super) fn within(a: Place, b: Place, reach: f32) -> bool {
     a.into_iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() <= reach * reach
 }
 
@@ -303,7 +322,7 @@ fn one_is_new(lamps: &[(Place, bool)], known: &[(Place, bool)]) -> bool {
 }
 
 impl Light {
-    const fn new() -> Light {
+    pub(super) const fn new() -> Light {
         Light { room: (0, 0, 0), looked: false, before: Vec::new(), now: Vec::new() }
     }
 
@@ -311,7 +330,7 @@ impl Light {
     ///
     /// # Safety
     /// On the thread of the update.
-    unsafe fn changes(&mut self, title: Title, look: bool) -> Change {
+    pub(super) unsafe fn changes(&mut self, title: Title, look: bool) -> Change {
         // SAFETY: by contract; places the title's code reads the same way ([`NAMED_AT`]).
         let (room, lightning, step) = unsafe { ((title.read(INDOORS), title.read(BUILDING), title.read(ROOM)), title.read::<u32>(LIGHTNING), title.read::<i32>(CLOCK_STEP)) };
         let moved = std::mem::replace(&mut self.room, room) != room;
@@ -380,6 +399,8 @@ pub(super) struct Beat {
     turn: Turn,
     /// So much later than a period after a frame that had to run is the next one's turn: two with half a period between them take turns.
     behind_us: u64,
+    /// Where in the common period its turns lie, when all go by one ([`Beat::choose_in`]).
+    place_us: u64,
     last_us: Option<u64>,
     took_us: u64,
     calm_until_us: u64,
@@ -387,7 +408,12 @@ pub(super) struct Beat {
 
 impl Beat {
     pub(super) const fn new(behind_us: u64) -> Beat {
-        Beat { turn: Turn { due_us: 0 }, behind_us, last_us: None, took_us: 0, calm_until_us: 0 }
+        Beat::placed(behind_us, behind_us)
+    }
+
+    /// As [`Beat::new`], with another place in the common period than it has behind a frame that had to run.
+    pub(super) const fn placed(behind_us: u64, place_us: u64) -> Beat {
+        Beat { turn: Turn { due_us: 0 }, behind_us, place_us, last_us: None, took_us: 0, calm_until_us: 0 }
     }
 
     /// A frame begins; `anew`: with a cut, or behind one.
@@ -398,7 +424,8 @@ impl Beat {
         }
     }
 
-    fn may_rest(&self, now_us: u64) -> bool {
+    /// Whether nothing of the pace and of what lies behind speaks against a rest.
+    pub(super) fn may_rest(&self, now_us: u64) -> bool {
         !self.is_calm(now_us) && self.took_us <= SLOW_US
     }
 
@@ -407,7 +434,15 @@ impl Beat {
         now_us < self.calm_until_us
     }
 
+    /// As [`Beat::choose_in`], going by its own last run alone.
+    #[cfg(test)]
     pub(super) fn choose(&mut self, now_us: u64, works: bool, change: Change, wanted: bool) -> Step {
+        self.choose_in(now_us, works, change, wanted, false)
+    }
+
+    /// `common`: its turns lie at its own place in a period that is the same for all who go by one ([`super::beats`]), whenever each of them last had to run.
+    /// (`now_us` has to be of one clock for all then: [`beats::now_us`].)
+    pub(super) fn choose_in(&mut self, now_us: u64, works: bool, change: Change, wanted: bool, common: bool) -> Step {
         if change == Change::Whole {
             self.calm_until_us = now_us + CALM_US;
         }
@@ -422,6 +457,9 @@ impl Beat {
         if must.is_some() {
             self.turn.due_us += self.behind_us;
         }
+        if runs && common && self.turn.due_us % PERIOD_US != self.place_us % PERIOD_US {
+            self.turn.due_us = beats::next_place(now_us, self.place_us);
+        }
         if runs { must.unwrap_or(Step::Due) } else { Step::Rests }
     }
 }
@@ -434,26 +472,30 @@ static STATE: Mutex<(Beat, Light)> = Mutex::new((Beat::new(0), Light::new()));
 static FRAMES: [AtomicU64; STEPS] = [const { AtomicU64::new(0) }; STEPS];
 
 unsafe extern "system" fn update() {
-    static BEGAN: OnceLock<Instant> = OnceLock::new();
     // SAFETY: what the detour left of the function this stands in for.
     let original = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn()>(UPDATE_BODY.load(Acquire)) };
     let Some(&caches) = PLACED.get() else {
         // SAFETY: as the title calls it.
         return unsafe { original() };
     };
-    let now_us = BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64;
+    let now_us = beats::now_us();
     let step = {
         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
         let (beat, light) = &mut *state;
         let title = caches.title;
         // SAFETY: we are on the thread of the update, which asks the same.
-        let anew = unsafe { title.says(CUT) || title.says(TIME_JUMPS) || !title.says(RAYS) } || caches.begins_anew();
+        let jumped = unsafe { title.says(CUT) || title.says(TIME_JUMPS) };
+        // SAFETY: the same.
+        let anew = jumped || unsafe { !title.says(RAYS) } || caches.begins_anew();
         beat.frame(now_us, anew);
         let works = PROBE_REST.works() && !crate::script_watch::cutscene_plays();
         // SAFETY: the same.
         let change = unsafe { light.changes(title, works && beat.may_rest(now_us)) };
-        beat.choose(now_us, works, change, caches.wanted_now())
+        // SAFETY: the same.
+        unsafe { super::sky_rest::told(title, now_us, jumped || change == Change::Whole) };
+        beat.choose_in(now_us, works, change, caches.wanted_now(), beats::common())
     };
+    beats::chose(Who::Caches, step);
     FRAMES[step as usize].fetch_add(1, Relaxed);
     if step == Step::Rests { caches.rests() } else { caches.runs(original) }
 }

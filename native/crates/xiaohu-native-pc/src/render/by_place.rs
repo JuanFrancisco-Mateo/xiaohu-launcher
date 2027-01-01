@@ -18,8 +18,8 @@
 //! * **No more than [`MOST_ASKED`] a turn**, and what a draw wanted within the last [`APART`] turns is not asked for: it is there.
 //! * **A load, a cut or a journey by taxi is no place**: more than [`MOST_AT_ONCE`] that come in one turn are not learnt, nor anything in a turn in
 //!   which the camera was somewhere else all at once ([`JUMP`]).
-//! * **The file** (`places.bin` beside `drawn.bin`) has squares and names, [`MOST_CELLS`] squares of [`MOST_OF_A_CELL`] names at the most (16 MB;
-//!   a city walked through has some hundred kilobytes). It is written anew every two minutes, if something came.
+//! * **The file** (`squares.bin` beside `drawn.bin`; not `places.bin`, which is [`super::sampler_places`]'s in the same folder) has squares and names, [`MOST_CELLS`] squares of [`MOST_OF_A_CELL`] names at the most (16 MB;
+//!   a city walked through has some hundred kilobytes). It is written anew every half minute, if something came.
 //! * **Held off** ([`crate::engine::parts`]) it asks for nothing and learns on. What it brought before stays, so its turns say little: a drive with it
 //!   and one without are what tells.
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -30,7 +30,9 @@ use super::ahead::{Wanted, name_of};
 use super::compiled::Name;
 use super::desc::Pipeline;
 
-const FILE: &str = "places.bin";
+/// (Until 1 Jan 2027 this was `places.bin`, as the file of [`super::sampler_places`]: each start took the other's for damaged and wrote its own there, so
+/// no run ever knew what one before had learnt.)
+const FILE: &str = "squares.bin";
 /// In front of the file. Behind it each square: where (two i16, in squares), how many names (u32), the names (16 bytes each). The squares nobody came to
 /// for longest stand first.
 const TAG: &[u8; 8] = b"HPCPLAC1";
@@ -54,8 +56,11 @@ const LEAD: f32 = 3.0;
 const JUMP: f32 = 150.0;
 /// After more turns than this without a look, how the camera moved is not known.
 const GAP: u32 = 3;
-/// The file is written, and the log has a line, after so many turns in which something came.
-const WRITTEN_EVERY: u32 = 120;
+/// The file is written after so many turns, if something came. (A game that ends loses what came since. With 120 a drive of two minutes lost most of it,
+/// for the turns count from the start of the game.)
+const WRITTEN_EVERY: u32 = 30;
+/// The log has a line after so many.
+const SAID_EVERY: u32 = 120;
 
 /// A square of the map, counted from its origin.
 type Cell = (i16, i16);
@@ -335,7 +340,9 @@ pub(super) fn work(folder: &Path, before: Vec<Wanted>, every: Duration, hands: H
         if !look.is_multiple_of(WRITTEN_EVERY) {
             continue;
         }
-        if let Some(line) = run.line() {
+        if look.is_multiple_of(SAID_EVERY)
+            && let Some(line) = run.line()
+        {
             tracing::info!("PC renderer: {line}");
         }
         if std::mem::take(&mut run.new)
@@ -444,6 +451,15 @@ mod tests {
         (turn + 1..back).for_each(|turn| _ = walk.turn(&mut places, turn, here(turn), &[], true));
         assert_eq!(walk.turn(&mut places, back, here(back), &[7], true).learnt, 1);
         assert_eq!(places.size(), (2, 2));
+    }
+
+    /// Both lie in the folder of `drawn.bin`, and so does what each writes before it is in its place.
+    #[test]
+    fn the_file_is_nobody_elses() {
+        let other = super::super::sampler_places::FILE;
+        assert_ne!(FILE, other);
+        assert_ne!(Path::new(FILE).with_extension("new"), Path::new(other).with_extension("new"));
+        assert!(SAID_EVERY.is_multiple_of(WRITTEN_EVERY), "the line is said in a look in which the file is written");
     }
 
     #[test]

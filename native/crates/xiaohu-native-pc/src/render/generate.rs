@@ -531,6 +531,16 @@ pub(crate) fn times_to_be() -> u32 {
     }
 }
 
+/// Whether DLSS makes the pictures, or would if any were asked for: the menu has numbers for its memory alone (`panels/f1/card_line.rs`). Never on a card that
+/// is not known to make them.
+pub(crate) fn is_dlss_to_be() -> bool {
+    use super::arch::{DlssTier, dlss_tier};
+    let (asked, number) = (ASKED.load(Relaxed), WHO.load(Relaxed));
+    matches!(dlss_tier(), DlssTier::Ada | DlssTier::Blackwell)
+        && !super::present_hook::stays_out()
+        && chosen(asked.max(1), number, Can::of(&answers()), by_count()) == Generator::Dlss
+}
+
 /// Who is planned to generate frames, how many to each engine frame (`1` = 2x), and whether Streamline owns the swap chain.
 pub(super) fn planned() -> Option<(Generator, u32, bool)> {
     let (asked, number, answers) = (ASKED.load(Relaxed), WHO.load(Relaxed), answers());
@@ -575,11 +585,11 @@ fn allowed(count: u32, who: Generator, number: u32, answers: &[Result<u32, Strin
 /// The engine's camera: its matrix (rows right, up, back and place), how near and far it sees, the angle from top to bottom in degrees, and width by
 /// height.
 #[derive(Clone, Copy, Debug)]
-struct Camera {
-    matrix: [[f32; 4]; 4],
+pub(super) struct Camera {
+    pub(super) matrix: [[f32; 4]; 4],
     near: f32,
     far: f32,
-    degrees: f32,
+    pub(super) degrees: f32,
     aspect: f32,
 }
 
@@ -593,7 +603,7 @@ pub(super) fn camera_is(base: usize, hooks: &Hooks) {
 }
 
 /// The camera of the frame this thread of the engine's records: the one its upscaler's description is made of, picked as the engine picks it.
-fn camera() -> Option<Camera> {
+pub(super) fn camera() -> Option<Camera> {
     let (v, base) = VIEWPORTS.get()?;
     let block = crate::engine::thread_block();
     if block == 0 {

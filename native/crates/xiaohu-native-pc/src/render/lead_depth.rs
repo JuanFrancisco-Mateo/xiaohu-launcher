@@ -10,7 +10,7 @@
 //! In a model of the engine (recording as uneven as in the city) it loses less than a tenth of a millisecond against no wait at all, where
 //! the first rule loses two thirds of one; what the player does is seen some 6 ms later than with that, and 25 sooner than without.
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -36,10 +36,10 @@ const HELD: f64 = 0.3;
 /// What is added where it stood goes by so much with each frame that is well, and is never more than this.
 const GOES: f64 = 0.015;
 const FLOOR: f64 = 8.0;
-/// `XIAOHU_NATIVE_LEAD_LEAN=1`: for so long the card may stand in a frame, on average. What lies in front of it goes up by a part of what it stood
+/// Lean (`XIAOHU_NATIVE_LEAD_LEAN=0`: not): for so long the card may stand in a frame, on average. What lies in front of it goes up by a part of what it stood
 /// beyond that, of so much at the most (a hitch says little), and down by a part of what it stood less; as far below the pause between two frames'
-/// lists as this, and never below the last.
-const STANDS: f64 = 0.05;
+/// lists as this, and never below the last. `XIAOHU_NATIVE_LEAD_STANDS`: another time, 0.02 to 1. With more a tick begins later.
+const STANDS: f64 = 0.15;
 const FOLLOWS: f64 = 0.5;
 const STOOD_MOST: f64 = 3.0;
 const BELOW: f64 = -6.0;
@@ -58,6 +58,19 @@ const FARTHEST: f64 = 100.0;
 /// The end of a wait is not slept: Windows wakes a thread somewhat late.
 const AWAKE: Duration = Duration::from_micros(500);
 const NEAR: Duration = Duration::from_micros(100);
+
+/// Whose ticks they are, where [`super::reflex::own_lead`] is wanted ([`Judge`]): ours once the card stood for so long a frame (milliseconds) with the driver's
+/// sleep, over so many frames; the driver's again to be looked at anew once ours were held for so much of a frame's time, over so many. Measured on an RTX 4070,
+/// 1 January 2027: with the driver's the card stood 1.6 to 2.0 ms a frame in the city, where its ticks were held for 0.3 of a frame, and 0.2 in a parked scene,
+/// held for 0.5. There ours had nothing to win, and its frames came less evenly.
+const GAPS: f64 = 0.6;
+const GAPS_OVER: u32 = 120;
+const ROOM: f64 = 0.45;
+const ROOM_OVER: u32 = 300;
+/// The frames under way when the ticks change hands are of neither.
+const CHANGES: u32 = 16;
+/// Each time the card stood again at once it is so much longer until the driver's sleep is looked at again: twice as long, and this many times at the most.
+const PATIENCE: u32 = 16;
 
 /// What the graphics queue was given: a batch of the engine's lists, by its signal, or pictures of ours, by their number.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,6 +129,51 @@ fn nears(is: &mut f64, to: f64, part: f64) {
     *is = if *is == 0.0 { to } else { *is + (to - *is) * part };
 }
 
+/// Who is to hold the ticks: the driver, whose way from the player's hand to the picture is the shorter one, unless the card stands with that.
+struct Judge {
+    /// Whose the frames are that are looked at, how many there were, and what they come to.
+    ours: bool,
+    frames: u32,
+    sum: f64,
+    patience: u32,
+    /// The driver has the ticks back to be looked at.
+    tried: bool,
+}
+
+impl Judge {
+    const fn new() -> Judge {
+        Judge { ours: false, frames: 0, sum: 0.0, patience: 1, tried: false }
+    }
+
+    /// The card is through with a frame whose tick was `ours`, held for `held`, where frames are `period` apart, and `stood` in it. At the end of a look:
+    /// whether the ticks are to be ours from here on, and what it goes by (how long the card stood with the driver's, or for what part of a frame ours were held).
+    fn says(&mut self, ours: bool, held: f64, period: f64, stood: f64) -> Option<(bool, f64)> {
+        if self.ours != ours {
+            (self.ours, self.frames, self.sum) = (ours, 0, 0.0);
+        }
+        self.frames += 1;
+        if self.frames <= CHANGES {
+            return None;
+        }
+        self.sum += if ours { held / period.max(1.0) } else { stood.min(STOOD_MOST) };
+        let over = if ours { ROOM_OVER * self.patience } else { GAPS_OVER };
+        if self.frames < CHANGES + over {
+            return None;
+        }
+        let mean = self.sum / f64::from(over);
+        (self.frames, self.sum) = (CHANGES, 0.0);
+        if ours {
+            self.tried = mean >= ROOM;
+            return Some((!self.tried, mean));
+        }
+        let gaps = mean >= GAPS;
+        if std::mem::take(&mut self.tried) {
+            self.patience = if gaps { (2 * self.patience).min(PATIENCE) } else { 1 };
+        }
+        Some((gaps, mean))
+    }
+}
+
 /// Times in milliseconds.
 struct Depth {
     row: VecDeque<Given>,
@@ -160,6 +218,26 @@ struct Depth {
     limited: bool,
     /// [`lean`], and no pictures of ours: the depth follows what the card was seen to stand.
     lean: bool,
+    /// For so long it may stand in a frame then ([`STANDS`]).
+    stands_for: f64,
+    /// Somebody else holds the ticks just now (our own lead takes turns with the driver's): what the card stands then says nothing of how much is to lie in front
+    /// of it with ours.
+    others: bool,
+    /// See [`settles`]; and what the card works for a frame ([`leaves_time`]).
+    other: u32,
+    work: f64,
+    /// Nothing is judged where a limit of the frame rate or the screen has the card stand. What was said last is told by the next tick ([`begins`]).
+    judge: Judge,
+    aside: bool,
+    said: Option<Said>,
+}
+
+/// What a look at the ticks came to: whether they are to be ours, whose they were, and what it goes by ([`Judge::says`]).
+#[derive(Clone, Copy)]
+struct Said {
+    to_us: bool,
+    were_ours: bool,
+    by: f64,
 }
 
 static DEPTH: Mutex<Depth> = Mutex::new(Depth::new());
@@ -189,7 +267,7 @@ fn chosen() -> (bool, bool) {
     static CHOSEN: OnceLock<(bool, bool)> = OnceLock::new();
     *CHOSEN.get_or_init(|| {
         let by_word = xiaohu_native_core::switch::word("XIAOHU_NATIVE_LEAD", &["depth"]).is_some();
-        let by_own = super::reflex::own_lead() && !super::card::maker().is_some_and(|m| m != super::driver_profile::NVIDIA);
+        let by_own = super::reflex::own_lead_there() && !super::card::maker().is_some_and(|m| m != super::driver_profile::NVIDIA);
         if by_word || by_own {
             tracing::info!(
                 "lead: ticks go by how much lies in front of the card, up to {} times a frame's time{}",
@@ -201,16 +279,27 @@ fn chosen() -> (bool, bool) {
     })
 }
 
-/// `XIAOHU_NATIVE_LEAD_LEAN=1` (off by itself): no more in front of the card than it is seen to need, for less input delay.
+/// No more in front of the card than it is seen to need, for less input delay: with [`super::reflex::own_lead`] by itself (`XIAOHU_NATIVE_LEAD_LEAN=0`: six tenths
+/// of a frame), with the rule's own name only if asked (`=1`).
 fn lean() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_LEAD_LEAN");
+        const SWITCH: &str = "XIAOHU_NATIVE_LEAD_LEAN";
+        let on = if rests_beside_pictures() { xiaohu_native_core::switch::default_on(SWITCH) } else { xiaohu_native_core::switch::on(SWITCH) };
         if on {
-            tracing::info!("lead: lean, the card may stand {STANDS} ms a frame for ticks that begin later (XIAOHU_NATIVE_LEAD_LEAN)");
+            tracing::info!("lead: lean, the card may stand {} ms a frame for ticks that begin later (XIAOHU_NATIVE_LEAD_LEAN)", may_stand());
         }
         on
     })
+}
+
+fn may_stand() -> f64 {
+    static MAY: OnceLock<f64> = OnceLock::new();
+    *MAY.get_or_init(|| stands_of(std::env::var("XIAOHU_NATIVE_LEAD_STANDS").ok().as_deref()))
+}
+
+fn stands_of(said: Option<&str>) -> f64 {
+    said.and_then(|text| text.trim().parse::<f64>().ok()).filter(|n| n.is_finite()).map_or(STANDS, |n| n.clamp(0.02, 1.0))
 }
 
 fn cap() -> f64 {
@@ -231,6 +320,65 @@ fn depth() -> MutexGuard<'static, Depth> {
 /// Whether so many frames a second at the most are what holds frames of `period` milliseconds back; `was`: whether it did. (As [`super::hold`] has it.)
 fn binds(most: Option<u32>, period: f64, was: bool) -> bool {
     most.is_some_and(|most| most > 0 && period > 1.0 && 1000.0 / f64::from(most) * if was { 1.02 } else { 1.05 } >= period)
+}
+
+/// The card stands with the driver's sleep, so the ticks are ours ([`Judge`]).
+static GAPPY: AtomicBool = AtomicBool::new(false);
+
+/// `XIAOHU_NATIVE_LEAD_GAPS=1` (off by itself): with [`super::reflex::own_lead`] the ticks are ours only while the card was seen to stand with the driver's. In play
+/// they changed hands seven times in 270 s with that, and the delay with them.
+fn judges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_LEAD_GAPS"))
+}
+
+/// Whether [`super::reflex::own_lead`] has anything to win just now.
+pub(super) fn wins() -> bool {
+    !judges() || GAPPY.load(Relaxed)
+}
+
+/// What was learned stays when the ticks change hands: each goes on from where it was, and the look at them too.
+pub(super) fn changes_hands() -> bool {
+    judges() && rests_beside_pictures()
+}
+
+/// Tells what was judged, and the log where that is new.
+fn tells(said: Said) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    let told = TOLD.swap(true, Relaxed);
+    if GAPPY.swap(said.to_us, Relaxed) == said.to_us && told {
+        return;
+    }
+    let why = if said.were_ours { format!("our ticks were held for {:.2} of a frame", said.by) } else { format!("the card stood {:.2} ms a frame with the driver's sleep", said.by) };
+    tracing::info!("lead: {why}: {} (XIAOHU_NATIVE_LEAD_GAPS)", if said.to_us { "our own rule holds the ticks" } else { "the driver holds them" });
+}
+
+/// So many ticks in a row have to say otherwise before the driver gets the ticks, or we have them again.
+const SETTLED: u32 = 90;
+/// A limit of the frame rate holds the frames back ([`limited`]).
+static LIMITED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a limit of the frame rate leaves the card far more time than it needs, and has for a while. That limit waits behind the tick, and this rule holds no
+/// tick on top of it: the frames would pile up before it as with Reflex off. So [`super::reflex::own_lead`] leaves the ticks to the driver as long. (Not where
+/// the limit is just above what the card can do: with the driver the card would stand, and the rate would not be reached.)
+pub(super) fn limited() -> bool {
+    LIMITED.load(Relaxed)
+}
+
+/// Whether so many frames a second at the most leave a card that works so long for each (milliseconds) that much time; `was`: whether they did. It goes by the
+/// work and not by what lies between two frames: that is another once the driver holds the ticks, and the two would hand them to each other for ever.
+fn leaves_time(most: Option<u32>, work: f64, was: bool) -> bool {
+    most.is_some_and(|most| most > 0 && work > 1.0 && 1000.0 / f64::from(most) >= work * if was { 1.1 } else { 1.15 })
+}
+
+/// Whether it is limited now, when it `was` and a tick says that it `is`; `other`: how many in a row said otherwise.
+fn settles(was: bool, is: bool, other: &mut u32) -> bool {
+    *other = if is == was { 0 } else { *other + 1 };
+    if *other >= SETTLED {
+        *other = 0;
+        return is;
+    }
+    was
 }
 
 fn ms(d: Duration) -> f64 {
@@ -273,6 +421,13 @@ impl Depth {
             hitches: 0,
             limited: false,
             lean: false,
+            stands_for: STANDS,
+            others: false,
+            other: 0,
+            work: 0.0,
+            judge: Judge::new(),
+            aside: false,
+            said: None,
         }
     }
 
@@ -398,9 +553,18 @@ impl Depth {
         } else if self.period == 0.0 && worked > 1.0 {
             self.period = worked;
         }
-        COUNTS[5].fetch_add(now.saturating_duration_since(this.began).as_micros() as u64, Relaxed);
+        nears(&mut self.work, worked, 0.05);
         self.learns(&this, now, stood, margin);
         self.seen = self.seen.saturating_add(1);
+        if !self.aside {
+            let ours = !self.others;
+            self.said = self.judge.says(ours, this.held, self.period, stood).map(|(to_us, by)| Said { to_us, were_ours: ours, by }).or(self.said);
+        }
+        // (The log's line is of the frames whose ticks were ours.)
+        if self.others {
+            return;
+        }
+        COUNTS[5].fetch_add(now.saturating_duration_since(this.began).as_micros() as u64, Relaxed);
         for (count, ms) in COUNTS.iter().zip([0.001, worked, stood]) {
             count.fetch_add((ms * 1000.0) as u64, Relaxed);
         }
@@ -431,7 +595,9 @@ impl Depth {
             self.floor = self.floor.max(0.0);
         }
         let mut more = None;
-        if f.held < HELD {
+        if self.others {
+            self.unheld = 0;
+        } else if f.held < HELD {
             // (A tick that nobody held began as soon as it could: the processor is what is slow.)
             self.unheld = self.unheld.saturating_add(1);
             if self.unheld >= 60 {
@@ -440,8 +606,8 @@ impl Depth {
         } else if self.seen >= FIRST && !self.limited {
             self.unheld = 0;
             if self.lean {
-                self.floor = (self.floor + FOLLOWS * (stood.min(STOOD_MOST) - STANDS)).clamp(BELOW, FLOOR);
-                COUNTS[6].fetch_add((stood > STANDS).into(), Relaxed);
+                self.floor = (self.floor + FOLLOWS * (stood.min(STOOD_MOST) - self.stands_for)).clamp(BELOW, FLOOR);
+                COUNTS[6].fetch_add((stood > self.stands_for).into(), Relaxed);
             }
             let new = !self.lean && self.changed.is_none_or(|at| f.began >= at);
             if new && stood >= STOOD {
@@ -610,10 +776,23 @@ static HELD_LAST: Mutex<(u64, f64)> = Mutex::new((0, 0.0));
 
 pub(super) fn begins(frame: u64) {
     let (of, long) = *HELD_LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let others = !super::reflex::ours();
+    let (most, refresh) = (super::frames::most(), super::refresh::interval() > 0);
     let mut d = depth();
+    let was = LIMITED.load(Relaxed);
+    let is = leaves_time(most, d.work, was);
+    LIMITED.store(settles(was, is, &mut d.other), Relaxed);
+    // (The frames of before the change that are still to come are learned from as the newer ones: a handful of three hundred.)
+    d.others = others;
+    d.aside = refresh || LIMITED.load(Relaxed) || binds(most, d.period, d.aside);
+    let said = d.said.take();
     d.frames.push_back(Frame { n: frame, began: Instant::now(), built: None, waited: 0.0, held: if of == frame { long } else { 0.0 }, given: None });
     while d.frames.len() > 16 {
         d.frames.pop_front();
+    }
+    drop(d);
+    if let Some(said) = said.filter(|_| changes_hands()) {
+        tells(said);
     }
 }
 
@@ -643,7 +822,7 @@ pub(super) fn waits(frame: u64) {
     let most = {
         let mut d = depth();
         d.limited = refresh || binds(frames, d.period, d.limited);
-        d.lean = lean;
+        (d.lean, d.stands_for) = (lean, may_stand());
         d.most()
     };
     if most.is_zero() {
@@ -710,6 +889,25 @@ mod tests {
         }
         // It is switched off and on again in play, and is as before each time.
         assert_eq!([false, true, false, true].map(|pictures| holds(false, true, pictures)), [true, false, true, false]);
+    }
+
+    #[test]
+    fn while_the_driver_holds_the_ticks_nothing_is_learned_of_what_ours_need() {
+        let start = Instant::now();
+        let at = |ms: f64| start + time(ms);
+        // Lists that came 2 ms late, of ticks nobody of ours held: for a hundred frames and more.
+        let floor_after = |others: bool| {
+            let mut d = Depth::new();
+            (d.lean, d.others, d.floor, d.seen, d.period) = (true, others, 2.5, FIRST, 16.0);
+            for n in 1..=120u64 {
+                let from = 16.0 * n as f64;
+                let f = Frame { n, began: at(from), built: None, waited: 0.0, held: 0.0, given: Some((at(from + 8.0), at(from + 14.0))) };
+                d.learns(&f, at(from + 30.0), 2.0, -2.0);
+            }
+            (d.floor, d.way.round())
+        };
+        assert_eq!(floor_after(true), (2.5, 14.0), "the way is learned, and the floor is as it was");
+        assert!(floor_after(false).0 < 0.5, "a tick that began as soon as it could needs none");
     }
 
     /// Frames of 14.4 ms and pictures of 1.6 behind them, whose lists come 4 ms late in every tenth and 8 in every twenty-fifth: the card hardly ever stands,
@@ -855,6 +1053,30 @@ mod tests {
         assert_eq!((d.floor, d.most(), d.left(41, at(1011.0))), (0.0, Duration::ZERO, Duration::ZERO));
     }
 
+    #[test]
+    fn the_driver_gets_the_ticks_once_a_limit_has_held_for_a_while() {
+        let (mut is, mut other) = (false, 0);
+        // A minute's light places for a second each are no reason; a limit that stays is, and is over as slowly.
+        for n in 0..1000 {
+            is = settles(is, n % 120 < 60, &mut other);
+            assert!(!is, "{n}");
+        }
+        other = 0;
+        let after = (1..200).find(|_| {
+            is = settles(is, true, &mut other);
+            is
+        });
+        assert_eq!((after, other), (Some(SETTLED), 0));
+        let over = (1..200).find(|_| {
+            is = settles(is, false, &mut other);
+            !is
+        });
+        assert_eq!(over, Some(SETTLED));
+        // 60 frames a second are just above what a card with 14.7 ms of work does, and far below one with 10; none, or nothing known, is no limit.
+        assert_eq!([(Some(60), 14.7), (Some(60), 10.0), (Some(30), 14.7), (None, 10.0), (Some(0), 10.0), (Some(60), 0.0)].map(|(most, work)| leaves_time(most, work, false)), [false, true, true, false, false, false]);
+        assert_eq!([false, true].map(|was| leaves_time(Some(60), 14.8, was)), [false, true]);
+    }
+
     /// The card stands because the processor is slow: beginning sooner is not to be had.
     #[test]
     fn where_no_tick_was_held_nothing_is_added() {
@@ -876,6 +1098,7 @@ mod tests {
     fn how_deep_it_may_be_can_be_said_and_has_bounds() {
         assert_eq!([None, Some(""), Some("x"), Some("NaN")].map(cap_of), [CAP; 4]);
         assert_eq!([Some("0.9"), Some(" 9 "), Some("0")].map(cap_of), [0.9, 2.0, 0.6]);
+        assert_eq!([None, Some("x"), Some("0.2"), Some("0"), Some("5")].map(stands_of), [STANDS, STANDS, 0.2, 0.02, 1.0]);
     }
 
     /// Without generated pictures (19 ms GPU frame, 10 ms spread-out lists and uneven spikes): the card stays fed and `pictures` stays 0.
@@ -972,7 +1195,7 @@ mod tests {
     #[test]
     fn a_lean_lead_sees_the_player_sooner_and_costs_hardly_anything() {
         let ((frame, age), (lean_frame, lean_age)) = (uneven_frames(false), uneven_frames(true));
-        assert!(lean_frame < frame + 0.15 && lean_age < age - 0.5, "{frame} ms a frame and {age} from tick to end; lean {lean_frame} and {lean_age}");
+        assert!(lean_frame < frame + STANDS + 0.1 && lean_age < age - 0.5, "{frame} ms a frame and {age} from tick to end; lean {lean_frame} and {lean_age}");
     }
 
     /// What the lean rule took away below the pause is not kept by the other one, and a slow processor does not bring it back.
@@ -986,6 +1209,49 @@ mod tests {
         d.lean = false;
         d.learns(&f, now, 0.0, 5.0);
         assert_eq!(d.floor, 0.0);
+    }
+
+    /// So many frames until something is said, and what.
+    fn looks(j: &mut Judge, ours: bool, held: f64, stood: f64) -> (u32, bool) {
+        (1..20_000).find_map(|n| j.says(ours, held, 16.0, stood).map(|(to_us, _)| (n, to_us))).expect("it says something")
+    }
+
+    #[test]
+    fn the_ticks_are_ours_only_where_the_card_stands_with_the_drivers() {
+        let mut j = Judge::new();
+        // The parked scene: the driver keeps them, look after look.
+        assert_eq!(looks(&mut j, false, 0.0, 0.2), (CHANGES + GAPS_OVER, false));
+        assert_eq!(looks(&mut j, false, 0.0, 0.2), (GAPS_OVER, false));
+        // The city: ours, and they stay so while they are held for a quarter of a frame.
+        assert_eq!(looks(&mut j, false, 0.0, 1.6), (GAPS_OVER, true));
+        assert_eq!(looks(&mut j, true, 4.0, 0.05), (CHANGES + ROOM_OVER, true));
+        // Room again: the driver has them back, and keeps them where the card does not stand.
+        assert_eq!(looks(&mut j, true, 8.8, 0.02), (ROOM_OVER, false));
+        assert_eq!((looks(&mut j, false, 0.0, 0.2), j.patience), ((CHANGES + GAPS_OVER, false), 1));
+    }
+
+    #[test]
+    fn where_the_card_stands_again_at_once_the_ticks_change_hands_ever_less_often() {
+        let mut j = Judge::new();
+        looks(&mut j, false, 0.0, 1.0);
+        let after: Vec<u32> = (0..6)
+            .map(|_| {
+                let (n, to_us) = looks(&mut j, true, 8.8, 0.0);
+                assert!(!to_us && looks(&mut j, false, 0.0, 1.0).1);
+                (n - CHANGES) / ROOM_OVER
+            })
+            .collect();
+        assert_eq!(after, [1, 2, 4, 8, 16, 16]);
+    }
+
+    /// One hitch is no reason, and the frames of before a change say nothing.
+    #[test]
+    fn a_hitch_and_frames_under_way_give_the_ticks_to_nobody() {
+        let mut j = Judge::new();
+        for n in 1..=CHANGES + GAPS_OVER {
+            let said = j.says(false, 0.0, 16.0, if n <= CHANGES || n == 50 { 40.0 } else { 0.2 });
+            assert_eq!(said.map(|(ours, _)| ours), (n == CHANGES + GAPS_OVER).then_some(false), "{n}");
+        }
     }
 
     #[test]

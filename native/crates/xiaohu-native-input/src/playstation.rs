@@ -26,6 +26,8 @@ use super::pad::{
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 
+mod letter;
+
 const SONY: u16 = 0x054C;
 /// The DualShock 4 wireless adapter: a USB device that sends the USB
 /// reports of the pad paired with it, and reports while no pad is.
@@ -545,7 +547,8 @@ struct Told {
 
 impl Told {
     /// The wait before the same is told again, doubled with each failure up to
-    /// 32 times: a write to a pad that does not take it holds up its input.
+    /// 32 times: one that the pad does not take keeps the next from it for a while,
+    /// and, where the reader waits for each (`letter.rs`), holds up its input.
     const AGAIN: std::time::Duration = std::time::Duration::from_millis(200);
 
     fn new(pad: Output) -> Told {
@@ -1585,6 +1588,7 @@ mod host {
 
     use super::super::endpoint::Container;
     use super::super::{Motors, haptics, speaker};
+    use super::letter::{self, Letter, Minute, WRITE_MS};
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
@@ -1600,10 +1604,6 @@ mod host {
     /// there. Over Bluetooth Windows can keep the device after the pad is
     /// switched off or out of range, and a read then waits for ever.
     const QUIET_MS: u32 = 500;
-
-    /// The longest a reader waits for a rumble report to go out before it
-    /// gives up on it and reads on.
-    const WRITE_MS: u32 = 100;
 
     /// How often a DualSense on the cable is told that its haptics are on:
     /// nothing says when another program turned them off.
@@ -2396,7 +2396,12 @@ mod host {
     /// Reads reports until the pad goes away, then forgets it. Between
     /// reports it sends the pad the motor speeds the title asked for, when
     /// they changed: here rather than on the title's thread, which a write
-    /// to a pad that went quiet would hold up.
+    /// to a pad that went quiet would hold up. It reads on while one goes
+    /// out ([`Letter`]).
+    ///
+    /// Every way out of the loop (the pad is pulled out or out of range, the
+    /// game ends, the other connection takes over) ends the one on its way
+    /// before the pad is sent its last report and closed.
     fn read(handle: HANDLE, id: u64, link: Connection, mut reports: Reports) {
         let Connection {
             pad: kind,
@@ -2456,6 +2461,7 @@ mod host {
         // session before the title sets new effects (#1285).
         let nothing = PadAudio::new(speaker::Audio::Untouched, false, None);
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output, nothing);
+        let (mut letter, waits, mut minute) = (Letter::new(handle, wrote), letter::waits(), Minute::new());
         let listed = || lock().iter().any(|pad| pad.id == id);
         let why = 'pad: loop {
             if !listed() {
@@ -2467,6 +2473,8 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
+            // Before anything goes by what the pad was told.
+            let mut failed = letter.look(&mut told, &mut minute);
             let asked = request.speeds();
             // While this pad plays the haptics its motor bytes are not felt:
             // the haptics carry the motors.
@@ -2498,26 +2506,25 @@ mod host {
                 ),
                 player,
             };
-            if told.due(&next, Instant::now()) && reports.output > 0 && !wrote.is_null() {
-                let went = write(handle, wrote, &told.report(kind, bluetooth, reports.output, &next));
-                written = Instant::now();
-                told.sent(next, went, written);
-                if !went && !write_failed && !RELEASING.load(Ordering::Acquire) {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad output report did not go out; it is sent again until one does"
-                    );
+            // One at a time: what is asked for meanwhile goes with the next.
+            if !letter.on_its_way() && reports.output > 0 && !wrote.is_null() {
+                if told.due(&next, Instant::now()) {
+                    let report = told.report(kind, bluetooth, reports.output, &next);
+                    failed |= letter.tell(report, Some(next), waits, &mut told, &mut minute);
+                    written = Instant::now();
+                } else if usb_haptics && written.elapsed() >= REMIND && super::super::Feedback::current().enabled() {
+                    let report = super::audio_haptics_report(reports.output, told.tried.motors);
+                    letter.tell(report, None, waits, &mut told, &mut minute);
+                    written = Instant::now();
                 }
-            } else if usb_haptics
-                && written.elapsed() >= REMIND
-                && super::super::Feedback::current().enabled()
-                && reports.output > 0
-                && !wrote.is_null()
-            {
-                write(handle, wrote, &super::audio_haptics_report(reports.output, told.tried.motors));
-                written = Instant::now();
+            }
+            if failed && !write_failed && !RELEASING.load(Ordering::Acquire) {
+                write_failed = true;
+                tracing::info!(
+                    pad = kind.name(),
+                    bluetooth,
+                    "a PlayStation pad output report did not go out; it is sent again until one does"
+                );
             }
             // Each turn, not only with a report: another pad may have had the
             // speaker in between.
@@ -2578,6 +2585,9 @@ mod host {
                 // pad may be gone without the read failing.
                 touchpad.reset();
                 set(None, Some(None));
+                // (It has had its time by now, and the pad is asked something else.)
+                letter.settle(&mut told, &mut minute);
+                minute.silent();
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -2588,6 +2598,7 @@ mod host {
                     break 'pad "not answering";
                 }
             }
+            minute.input(kind.name(), bluetooth);
             let report = &reports.input[..got as usize];
             let touchpad_mode = super::super::touchpad::mode();
             if let Some(plugged) = super::headphones(kind, report, bluetooth) {
@@ -2664,6 +2675,9 @@ mod host {
                 request = asked;
             }
         };
+        // First of all: what follows goes by what the pad may know, is sent
+        // with the same event, and at last closes the pad.
+        letter.settle(&mut told, &mut minute);
         let parting = PadAudio::new(
             speaker::audio(id, told.pad.audio.speaker, true),
             false,

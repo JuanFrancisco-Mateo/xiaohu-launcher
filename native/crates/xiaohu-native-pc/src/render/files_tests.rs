@@ -1240,7 +1240,7 @@ fn what_nobody_shows_goes_in_portions_and_others_have_the_books_between() {
             let tex = Tex::new(&p.card, &key, &layout, 0);
             store.times += 1;
             store.kept.insert(store.times, name(n));
-            store.named.insert(name(n), Stored { tex, key, users: 0, since: store.times, bytes: 64 << 10 });
+            store.named.insert(name(n), Stored { tex, key, users: 0, since: store.times, bytes: 64 << 10, back: 0 });
             store.kept_bytes += 64 << 10;
         }
     }
@@ -1489,4 +1489,128 @@ fn kept_tight_caps_tight_budgets_cushions_roomy_ram_and_keeps_large_cards_open()
     assert_eq!(mended >> 20, 2_399);
     assert!(spare + (kept - mended) >= heaps / 8);
     assert_eq!(trim_limit(budget, used, heaps, spare + (kept - mended), mended, 0, 0, 0, true), mended);
+}
+
+/// `XIAOHU_NATIVE_COARSER_FROM_CARD`: a whole set that begins at a coarser level than one the card has of the same picture is copied from that one and
+/// not read, whether that is shown or only kept; it has every byte the file has, and the job that copies keeps its source, whatever becomes of that.
+#[test]
+fn a_coarser_whole_set_is_copied_from_a_finer_one_on_the_card() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 12);
+    let other = File::new(described(3, 256, 256, 1, 9, 98), 13);
+    let (p, f) = (&b.port, &b.port);
+    let from = |first: u32| file.range(Kind::Whole, first, Some(2));
+    let fine = p.hand_out(&from(1));
+    b.read(fine, 0, &file.tiled[..file.layout.bytes_from(1) as usize], true);
+    p.issued(fine);
+    f.settle();
+    b.holds(fine, &file, 1);
+    // Without the part it is read as ever.
+    let read = p.hand_out(&from(2));
+    assert!(p.wants_reads(read), "off: the coarser set is read");
+    p.release(read);
+    let reads_before = f.counts.reads.load(Relaxed);
+    COARSER_IN_TEST.set(true);
+    // From one that is shown.
+    let coarse = p.hand_out(&from(2));
+    assert!(!p.wants_reads(coarse), "the finer set on the card answers the read");
+    p.issued(coarse);
+    f.settle();
+    b.holds(coarse, &file, 2);
+    b.holds(fine, &file, 1);
+    // The next time its own name is found: nothing is copied for that.
+    let again = p.hand_out(&from(2));
+    assert!(!p.wants_reads(again));
+    p.issued(again);
+    f.settle();
+    assert_eq!(f.counts.from_finer.load(Relaxed), 1);
+    p.release(again);
+    // From one that is only kept, and of two finer ones the nearer.
+    p.release(fine);
+    f.frame();
+    {
+        let books = f.books();
+        let name = Name { path: 7, index: 2, first: 3 };
+        assert_eq!(books.store.finer(name, &file.key).map(|t| t.held), Some(2), "the nearer of the two");
+        assert_eq!(books.store.finer(Name { first: 1, ..name }, &file.key).map(|t| t.held), None, "nothing finer than the finest there is");
+        assert_eq!(books.store.finer(Name { index: 3, ..name }, &file.key).map(|t| t.held), None, "another picture");
+    }
+    let coarser = p.hand_out(&from(3));
+    assert!(!p.wants_reads(coarser));
+    p.issued(coarser);
+    // What it is copied from goes before the card may have copied: the job holds it.
+    p.release(coarse);
+    f.frame();
+    drop(f.books().store.trim(0));
+    f.settle();
+    b.holds(coarser, &file, 3);
+    assert_eq!(f.counts.from_finer.load(Relaxed), 2);
+    assert_eq!(f.counts.reads.load(Relaxed), reads_before, "no storage reads");
+    // A finer set than any on the card, another picture, and a texture that grows in place are read.
+    assert!(p.wants_reads(p.hand_out(&from(2))), "finer than what is there");
+    assert!(p.wants_reads(p.hand_out(&other.range(Kind::Whole, 4, Some(3)))), "another picture");
+    assert!(p.wants_reads(p.hand_out(&file.range(Kind::InPlace, 4, Some(2)))), "in place");
+    assert!(p.wants_reads(p.hand_out(&file.range(Kind::Whole, 4, None))), "one without a name in the files");
+    assert_eq!(f.counts.from_finer.load(Relaxed), 2);
+    COARSER_IN_TEST.set(false);
+    println!("{}", f.line());
+    b.quiet();
+}
+
+/// `XIAOHU_NATIVE_KEPT_COMES_BACK`: of the kept, one that was asked for again after somebody had let go of it goes after one that never was, and stays
+/// below the floor where nothing else may; what never came back goes there too, and without a floor all of it goes.
+#[test]
+fn what_came_back_is_the_last_of_the_kept_to_go() {
+    let Some(b) = Bench::new() else { return };
+    let (p, f) = (&b.port, &b.port);
+    f.books().store.comes_back = true;
+    let range = |file: &File, seed: u32| file.range(Kind::Whole, 0, Some(seed));
+    let load = |seed: u32| {
+        let file = File::new(described(3, 256, 256, 1, 9, 98), seed);
+        let handle = p.hand_out(&range(&file, seed));
+        b.read(handle, 0, &file.tiled, true);
+        p.issued(handle);
+        f.settle();
+        (file, handle)
+    };
+    let ((first, a), (second, other)) = (load(1), load(2));
+    // The first is let go and asked for again: the kept one answers, and it has come back once.
+    p.release(a);
+    let again = p.hand_out(&range(&first, 1));
+    assert!(!p.wants_reads(again));
+    p.issued(again);
+    f.settle();
+    b.holds(again, &first, 0);
+    // Both are let go, the first before the other: by the time alone it would be the first to go.
+    p.release(again);
+    p.release(other);
+    let kept = f.books().store.kept_bytes;
+    assert!(kept > 0);
+    let gone = f.books().store.trim_some(kept / 2, usize::MAX);
+    assert_eq!(gone.iter().map(|g| g.0.index).collect::<Vec<_>>(), [2], "the one that never came back goes first");
+    drop(gone);
+    // Below the floor it stays though nothing may be kept, and one that never came back does not.
+    assert!(f.books().store.trim_above(0, usize::MAX, kept).is_empty());
+    let (_, other) = load(2);
+    p.release(other);
+    let gone = f.books().store.trim_above(0, usize::MAX, 4 * kept);
+    assert_eq!(gone.iter().map(|g| g.0.index).collect::<Vec<_>>(), [2]);
+    drop(gone);
+    // It is still there for the next who asks, and has come back twice then.
+    let third = p.hand_out(&range(&first, 1));
+    assert!(!p.wants_reads(third));
+    p.issued(third);
+    f.settle();
+    b.holds(third, &first, 0);
+    p.release(third);
+    assert_eq!(f.books().store.named.values().map(|s| s.back).collect::<Vec<_>>(), [2]);
+    // Above the floor, and without one, it goes as any other.
+    assert_eq!(f.books().store.trim_above(0, usize::MAX, kept / 4).len(), 1);
+    {
+        let books = f.books();
+        assert_eq!((books.store.kept_bytes, books.store.kept.len()), (0, 0));
+    }
+    let _ = second;
+    f.settle();
+    b.quiet();
 }

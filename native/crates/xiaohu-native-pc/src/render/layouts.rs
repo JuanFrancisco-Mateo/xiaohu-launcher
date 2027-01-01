@@ -24,7 +24,7 @@ use super::decode::Part;
 use super::fast::Map;
 use super::textures::{DEPTH, TARGET, Tex, UNORDERED};
 use super::waits::{Wait, Waits};
-use crate::engine::parts::{COMPUTE_WAITS, FEWER_CHANGES};
+use crate::engine::parts::{COMPUTE_WAITS, FEWER_CHANGES, TWIN_ANEW, TWIN_PLANES, WRITTEN_LATE, WRITTEN_NAMED};
 
 /// A layout a texture of ours can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,6 +98,40 @@ fn targets_left_out() -> bool {
         on
     });
     env_on || (COMPUTE_WAITS.on() && super::card::is_nvidias())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`written_late`] on this thread.
+    static TEST_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XIAOHU_NATIVE_PC_WRITTEN_LATE=1` (the part `written_late`; off until a run has shown the same pictures and what it saves): in a list for the graphics
+/// queue, what shaders write leaves home only when a command may write it ([`Tracker::writes_late`]). `XIAOHU_NATIVE_PC_WRITTEN_NAMED=1` brings that with it.
+fn written_late() -> bool {
+    #[cfg(test)]
+    if TEST_LATE.get() {
+        return true;
+    }
+    WRITTEN_LATE.on() || WRITTEN_NAMED.on()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`twin_planes`] on this thread.
+    static TEST_PLANES: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
+}
+
+/// Whether a list keeps count of what a depth texture with a stencil and its twins have in common ([`TWIN_PLANES`]), and whether it takes the engine at its word
+/// where that gives both planes up ([`TWIN_ANEW`], which brings the first with it).
+fn twin_planes() -> [bool; 2] {
+    #[cfg(test)]
+    if TEST_PLANES.get() != [false; 2] {
+        return TEST_PLANES.get();
+    }
+    // (Both are asked, so that each is in place for its turns.)
+    let (planes, anew) = (TWIN_PLANES.on(), TWIN_ANEW.on());
+    [planes || anew, anew]
 }
 
 impl Layout {
@@ -281,6 +315,65 @@ struct State {
     want: Layouts,
     /// The list being recorded may write it.
     wrote: bool,
+    twin: Twin,
+}
+
+/// Every plane there can be, one bit for each.
+const PLANES: u8 = 0b11;
+
+/// What is known in a segment of a depth texture and the twins shaders write in place of it, one bit for each plane ([`TWIN_PLANES`]). At a segment's beginning
+/// that is nothing. It goes by what is written into the lists of one recorder, which run one behind the other; a texture that a compute queue hands over as well
+/// is not counted ([`Tex::handed_here_alone`]), and nor is one with several levels or slices.
+///
+/// The engine writes both planes of its material masks with one program, reads them, and then writes the stencil alone with another. The copies there and back
+/// were of both planes each time: before the second program the twins have all of it still, and behind it the depth is as it was. (Our classic engine has the same:
+/// `XIAOHU_TWIN_ONE_PLANE`.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Twin {
+    /// The twin holds what the texture does.
+    alike: u8,
+    /// A program may have written the twin since it took over.
+    wrote: u8,
+    /// A command of ours is at work on the texture itself ([`Tracker::visit`]): nothing stays alike.
+    held: bool,
+}
+
+impl Twin {
+    /// The planes whose texels have to go along with the change, which is being written into the list.
+    fn goes(&mut self, c: &Change) -> u8 {
+        let [first, count] = c.parts().planes;
+        let of = (((1u32 << count) - 1) << first) as u8 & PLANES;
+        let mut go = 0;
+        if c.hands_over() {
+            go = match (c.anew, c.from) {
+                (true, _) => 0,
+                // (What no program wrote is there as it was: either it went to the twin from there, or the engine gave it up and it never went.)
+                (false, Layout::Written) => of & self.wrote,
+                (false, _) => of & !self.alike,
+            };
+            self.wrote &= !of;
+            self.alike |= go;
+        }
+        // (From here on something may be drawn there.)
+        if matches!(c.to, Layout::Target | Layout::Depth) {
+            self.alike &= !of;
+        }
+        if self.held {
+            self.alike = 0;
+        }
+        go
+    }
+
+    /// A program may write these planes of the twins.
+    fn written(&mut self, planes: u8) {
+        self.wrote |= planes;
+        self.alike &= !planes;
+    }
+}
+
+/// Whether the planes of this texture are counted one by one ([`Twin`]).
+fn counted(tex: &Tex) -> bool {
+    shape(tex)[..2] == [1, 1] && tex.alias_slot.is_none() && tex.handed_here_alone()
 }
 
 /// A bound target: the texture, its part and the layout it must have.
@@ -316,6 +409,8 @@ struct Change {
     range: Option<Range>,
     /// What is there is not needed any more, so no texels are copied to the twins or back ([`Tracker::anew`]).
     anew: bool,
+    /// The planes whose texels are copied, one bit for each, where both sides are not the same already ([`Twin::goes`]).
+    go: u8,
 }
 
 /// The texture barriers to come. Those of one batch go into one call, in no order; what changes a part a second time waits for the next.
@@ -461,6 +556,9 @@ fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
     let [mips, slices] = c.of;
     for i in c.parts().each(mips, slices) {
         let (plane, of_plane) = (i as u32 / (mips * slices), i as u32 % (mips * slices));
+        if c.go >> plane & 1 == 0 {
+            continue;
+        }
         let place = |resource: usize, part: u32| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as in [`barrier`].
             pResource: unsafe { std::mem::transmute::<usize, std::mem::ManuallyDrop<Option<ID3D12Resource>>>(resource) },
@@ -501,6 +599,7 @@ impl Change {
             to,
             range,
             anew: false,
+            go: PLANES,
         }
     }
 
@@ -511,7 +610,7 @@ impl Change {
 
     /// It copies texels on the way.
     fn copies(&self) -> bool {
-        self.hands_over() && !self.anew
+        self.hands_over() && !self.anew && self.go != 0
     }
 
     /// The part it is of, of a texture with twins.
@@ -544,6 +643,10 @@ pub(crate) struct Counts {
     /// Parts of depth textures copied to what shaders write, or back; and those that were not, because the engine writes them anew.
     pub(crate) handed: u64,
     pub(crate) anew: u64,
+    /// Planes of depth textures that were not copied to what shaders write, or back, because both sides were the same ([`TWIN_PLANES`]).
+    pub(crate) alike: u64,
+    /// Textures that shaders were to write and that stayed at home for a whole list, because nothing in it could write them ([`WRITTEN_LATE`]).
+    pub(crate) stayed: u64,
 }
 
 /// See the module. One for each context.
@@ -556,6 +659,15 @@ pub(crate) struct Tracker {
     owed: bool,
     /// It was said what the next command writes ([`Self::writes`]).
     told: bool,
+    /// The list is for the graphics queue and began with what shaders write at home ([`WRITTEN_LATE`], [`Self::writes_late`]).
+    late: bool,
+    /// The list keeps count of what depth textures and their twins have in common; and it takes the engine at its word for both planes ([`twin_planes`]).
+    planes: bool,
+    both_anew: bool,
+    /// Programs write the twins of some such texture just now.
+    out: bool,
+    /// What the next command may write of twins: textures by their numbers, and their planes, one bit for each. `None`: nobody says, so it may be any.
+    coming: Option<Vec<(u32, u8)>>,
     bound: Vec<Bound>,
     /// The bound targets are in their layouts.
     settled: bool,
@@ -581,6 +693,11 @@ impl Default for Tracker {
             in_place: barriers_in_place(),
             owed: false,
             told: false,
+            late: false,
+            planes: false,
+            both_anew: false,
+            out: false,
+            coming: None,
             bound: Vec::new(),
             settled: false,
             pending: Pending::default(),
@@ -631,7 +748,7 @@ impl Tracker {
         self.states.entry(tex.id).or_insert_with(|| {
             tex.touch();
             let n = shape(tex).iter().product::<u32>() as usize;
-            State { tex: tex.clone(), now: Layouts::home(n, in_place), want: Layouts::home(n, in_place), wrote: false }
+            State { tex: tex.clone(), now: Layouts::home(n, in_place), want: Layouts::home(n, in_place), wrote: false, twin: Twin::default() }
         })
     }
 
@@ -663,7 +780,13 @@ impl Tracker {
 
     /// Behind [`Self::state`] for the same part, which shaders write from here on: the engine says that what was in it is not needed any more
     /// (`DISCARD`), so nothing of it has to come along to a depth texture's twins. What they hold is as good as what is there: neither means anything.
+    #[cfg(test)]
     pub(crate) fn anew(&mut self, tex: &Tex, range: Range) {
+        self.anew_of(tex, range, true);
+    }
+
+    /// The same. `all`: of every depth texture ([`crate::engine::parts::DISCARDS`]); else of those with a stencil alone ([`TWIN_ANEW`]).
+    pub(crate) fn anew_of(&mut self, tex: &Tex, range: Range, all: bool) {
         if tex.twins()[0].is_none() {
             return;
         }
@@ -672,9 +795,19 @@ impl Tracker {
             let all: Vec<usize> = range.each(of[0], of[1]).collect();
             r.each(of[0], of[1]).all(|i| all.contains(&i))
         };
-        // (With a second plane, a stencil's, the engine may write one of the two alone: then the other's old texels would come back with it. Those are copied.)
+        // (With a second plane, a stencil's, the engine may write one of the two alone: then the other's old texels would come back with it. Those are copied, but
+        // where it is counted which plane programs wrote: no other comes back then.)
         let two = tex.twins()[1].is_some();
-        let is = |c: &Change| c.id == tex.id && c.hands_over() && !(two && c.to == Layout::Written) && matches!((c.from, c.to), (_, Layout::Written) | (Layout::Written, Layout::Home));
+        let both = two && self.both_anew && counted(tex);
+        let is = |c: &Change| {
+            c.id == tex.id
+                && c.hands_over()
+                && match (c.from, c.to) {
+                    (_, Layout::Written) => if two { both } else { all },
+                    (Layout::Written, Layout::Home) => all || both,
+                    _ => false,
+                }
+        };
         for c in self.pending.changes[self.pending.batch..].iter_mut().filter(|c| is(c)) {
             c.anew |= within(c.range.unwrap_or_else(|| Range::whole(tex)));
         }
@@ -749,6 +882,8 @@ impl Tracker {
             self.writes(None);
         }
         if let Some(state) = self.states.get_mut(&tex.id) {
+            // (It may be copied into.)
+            state.twin.held = true;
             Self::turn(&mut self.pending, &mut self.waits, state, range, |_| Layout::Home);
         }
     }
@@ -765,17 +900,86 @@ impl Tracker {
         }
         self.entry(tex);
         let state = self.states.get_mut(&tex.id).expect("just there");
+        state.twin.held = true;
         Self::turn(&mut self.pending, &mut self.waits, state, Range::whole(tex), |_| Layout::Open);
     }
 
     /// What was at home for a command goes back to what the engine said.
     pub(crate) fn after_visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
+            (state.twin.held, state.twin.alike) = (false, 0);
             let want = state.want.clone();
             Self::turn(&mut self.pending, &mut self.waits, state, range, |i| want[i]);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
+        }
+    }
+
+    /// A list begins: whether it counts planes ([`Twin`]). What was known is forgotten where it does not, for then nobody writes down what becomes of it.
+    fn begins_planes(&mut self, [planes, both_anew]: [bool; 2]) {
+        if self.planes && !planes {
+            self.nothing_is_alike();
+        }
+        (self.planes, self.both_anew, self.out, self.coming) = (planes, both_anew, false, None);
+    }
+
+    /// What was written into a list may never run: nothing is known of any depth texture and its twins.
+    pub(crate) fn nothing_is_alike(&mut self) {
+        self.states.values_mut().for_each(|s| s.twin = Twin::default());
+    }
+
+    /// Whether [`Self::writes_planes`] wants to be told of the next command: twins are programs' to write, or will be by the barriers in front of it.
+    #[inline]
+    pub(crate) fn watches_planes(&self) -> bool {
+        self.planes && (self.out || self.pending.changes.iter().any(|c| c.to == Layout::Written && c.twins[0] != 0 && c.of == [1, 1]))
+    }
+
+    /// What the next command may write of depth textures' twins, by the textures' numbers and the bits of their planes, and nothing else; `None`: any. Said right
+    /// in front of its barriers ([`Self::emit_said`]), and for that one command. (A command nobody says this of may write any.)
+    pub(crate) fn writes_planes(&mut self, these: Option<Vec<(u32, u8)>>) {
+        self.coming = these;
+    }
+
+    /// The same for one that writes through no view: a copy, a clear of targets.
+    pub(crate) fn writes_no_plane(&mut self) {
+        if self.watches_planes() {
+            self.coming = Some(Vec::new());
+        }
+    }
+
+    /// The barriers in front of a command are in the list, and it is next: what it may write of twins is not what the textures have any more.
+    fn planes_are_written(&mut self) {
+        let coming = self.coming.take();
+        if !self.out {
+            return;
+        }
+        for state in self.states.values_mut().filter(|s| s.tex.twins()[0].is_some() && shape(&s.tex)[..2] == [1, 1]) {
+            let out = state.now.iter().enumerate().filter(|(_, l)| **l == Layout::Written).fold(0u8, |all, (plane, _)| all | 1 << plane);
+            let may = coming.as_ref().map_or(PLANES, |these| these.iter().filter(|(id, _)| *id == state.tex.id).fold(0u8, |all, (_, planes)| all | *planes));
+            state.twin.written(out & may);
+        }
+    }
+
+    /// A change goes into the list: which planes' texels have to go with it ([`Twin::goes`]).
+    fn plane_by_plane(&mut self, c: &mut Change) {
+        let Some(state) = self.states.get_mut(&c.id) else { return };
+        if self.compute {
+            if c.hands_over() {
+                state.tex.handed_on_another_queue();
+            }
+            return;
+        }
+        if !self.planes || !counted(&state.tex) {
+            return;
+        }
+        let planes = c.parts().planes[1];
+        c.go = state.twin.goes(c);
+        if c.hands_over() {
+            if !c.anew {
+                self.counts.alike += u64::from(planes.saturating_sub(c.go.count_ones()));
+            }
+            self.out = self.states.values().any(|s| s.tex.twins()[0].is_some() && counted(&s.tex) && s.now.contains(&Layout::Written));
         }
     }
 
@@ -795,7 +999,8 @@ impl Tracker {
     /// A list for a compute queue begins. What the engine said of textures in this segment holds for it too, but what shaders write stays at home until a
     /// command of this list may write it: the list before may have ended at a word, and who waited for that on another queue reads the texture there.
     pub(crate) fn enter_of_compute(&mut self) {
-        self.compute = true;
+        (self.compute, self.late) = (true, false);
+        self.begins_planes([false; 2]);
         self.leaving = false;
         self.waits.all();
         self.settled = false;
@@ -808,9 +1013,27 @@ impl Tracker {
         self.owed
     }
 
+    /// The same in a list for the graphics queue ([`WRITTEN_LATE`]): there draws and clears are asked too.
+    pub(crate) fn owes_late(&self) -> bool {
+        self.late && self.owed
+    }
+
+    /// The list is one of our own, which has what it uses at home ([`super::recorder::Recorder::aside`]) and touches nothing else: what shaders are to write
+    /// stays at home through it ([`WRITTEN_LATE`]).
+    pub(crate) fn writes_nothing_of_the_engines(&mut self) {
+        if self.owes_late() {
+            self.counts.stayed += self.states.values().filter(|s| Self::is_owed(s)).count() as u64;
+            self.owed = false;
+        }
+    }
+
     /// The next command may write these textures, by their numbers, and no others; `None`: any. (A command nobody says this of may write any.)
     pub(crate) fn writes(&mut self, these: Option<&[u32]>) {
         if !self.owed {
+            return;
+        }
+        if self.late {
+            self.writes_late(these);
             return;
         }
         (self.owed, self.told) = (false, true);
@@ -829,12 +1052,20 @@ impl Tracker {
     /// with a wait for everything ([`Self::leave`]), so this one needs none.
     pub(crate) fn enter(&mut self, waited: bool) {
         (self.compute, self.owed, self.told) = (false, false, false);
+        // (Asked once for each list, as the next.)
+        self.begins_planes(twin_planes());
         self.leaving = false;
         if !waited {
             self.waits.all();
         }
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
+        // (Asked once for each list: a list is written in one form from its beginning to its end, so the part can take turns.)
+        self.late = written_late();
+        if self.late {
+            self.owed = self.states.values().any(|s| s.want.iter().any(|w| *w != Layout::Home));
+            return;
+        }
         for state in self.states.values_mut() {
             if state.want.iter().any(|w| *w != Layout::Home) {
                 self.counts.entered += 1;
@@ -844,9 +1075,38 @@ impl Tracker {
         }
     }
 
+    /// Whether a part of the texture that shaders are to write is at home still.
+    fn is_owed(state: &State) -> bool {
+        state.now.iter().zip(state.want.iter()).any(|(now, want)| *now == Layout::Home && *want == Layout::Written)
+    }
+
+    /// [`Self::writes`] in a list for the graphics queue that began with what shaders write at home ([`WRITTEN_LATE`]). The first command that may write one
+    /// of those textures takes all of them there, in the one call a list's beginning had for it: so no list has more calls with barriers than it had. (That
+    /// call now stands in front of that command, which waits for what the list did before it; the beginning had nothing to wait for.) A command that can
+    /// write none of them (a draw or a clear without views that shaders write through, a copy of bytes, a dispatch that writes buffers or other textures)
+    /// leaves them at home, and a list of such commands alone never moves them: each was two changes of a layout, there and back, for nothing. What is a
+    /// target or depth just now is not touched: it goes to what the engine said of it when it is bound no more ([`Self::back`]).
+    fn writes_late(&mut self, these: Option<&[u32]>) {
+        self.told = true;
+        if let Some(these) = these
+            && !these.iter().any(|id| self.states.get(id).is_some_and(Self::is_owed))
+        {
+            return;
+        }
+        self.owed = false;
+        for state in self.states.values_mut().filter(|s| Self::is_owed(s)) {
+            self.counts.entered += 1;
+            let (whole, now, want) = (Range::whole(&state.tex), state.now.clone(), state.want.clone());
+            Self::turn(&mut self.pending, &mut self.waits, state, whole, |i| if now[i] == Layout::Home { want[i] } else { now[i] });
+        }
+    }
+
     /// A list ends: everything goes home. Its [`Self::written`].
     pub(crate) fn leave(&mut self) -> Vec<Arc<Tex>> {
         let written = self.written();
+        if self.late && self.owed {
+            self.counts.stayed += self.states.values().filter(|s| Self::is_owed(s)).count() as u64;
+        }
         // (What is at home still stays there.)
         self.owed = false;
         self.leaving = true;
@@ -867,6 +1127,7 @@ impl Tracker {
     pub(crate) fn forget(&mut self) {
         self.pending.clear();
         self.waits.clear();
+        self.nothing_is_alike();
     }
 
     /// The textures that left home in this segment.
@@ -940,6 +1201,11 @@ impl Tracker {
 
     /// The same in front of a command of the engine's: what waits is what it said.
     pub(crate) fn emit_said(&mut self, list: &ID3D12GraphicsCommandList7) {
+        self.emit_changes(list);
+        self.planes_are_written();
+    }
+
+    fn emit_changes(&mut self, list: &ID3D12GraphicsCommandList7) {
         let as_list_ended = std::mem::take(&mut self.leaving);
         if !std::mem::take(&mut self.told) {
             self.writes(None);
@@ -956,13 +1222,17 @@ impl Tracker {
         if FEWER_CHANGES.on() {
             self.settle();
         }
-        let changes = std::mem::take(&mut self.pending.changes);
+        let mut changes = std::mem::take(&mut self.pending.changes);
         let mut starts = std::mem::take(&mut self.pending.before);
         starts.push(self.pending.batch);
         let mut before = std::mem::take(&mut self.before);
         let mut after = std::mem::take(&mut self.after);
         for (n, &from) in starts.iter().enumerate() {
-            let of = &changes[from..starts.get(n + 1).copied().unwrap_or(changes.len())];
+            let end = starts.get(n + 1).copied().unwrap_or(changes.len());
+            if self.planes || self.compute {
+                changes[from..end].iter_mut().for_each(|c| self.plane_by_plane(c));
+            }
+            let of = &changes[from..end];
             // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
             // Aliased placed textures switching heap owners also flush outgoing work before their UNDEFINED -> target + DISCARD barrier.
             before.clear();
@@ -1368,7 +1638,7 @@ mod tests {
     /// On a card with little memory a depth texture gets its twins as shaders are first to write it, which can be behind a change that still waits.
     #[test]
     fn a_change_that_waits_learns_of_twins_made_meanwhile() {
-        let change = |twins, from, to| Change { id: 1, resource: 0x10, near: Near::No, twins, of: [1, 1], from, to, range: None, anew: false };
+        let change = |twins, from, to| Change { id: 1, resource: 0x10, near: Near::No, twins, of: [1, 1], from, to, range: None, anew: false, go: PLANES };
         for (first, then) in [(Layout::Home, Layout::Written), (Layout::Depth, Layout::Written)] {
             let mut waits = Pending::default();
             assert!(!waits.push(change([0; 2], Layout::Target, first)));
@@ -1451,6 +1721,129 @@ mod tests {
         assert!(said.is_empty(), "{}", said.join(" | "));
     }
 
+    /// With `WRITTEN_LATE` a list for the graphics queue begins with what shaders write at home. Commands that can write none of it leave it there, the first that
+    /// may write some of it takes all of it in one call, and a list that never does is spared both ways. The debug layer checks every barrier.
+    #[test]
+    fn on_the_graphics_queue_what_shaders_write_leaves_home_late_and_all_at_once() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let (a, b) = (texture(&textures, 1, 1, 28, UNORDERED), texture(&textures, 1, 1, 28, UNORDERED));
+        let (target, both) = (texture(&textures, 1, 1, 28, TARGET), texture(&textures, 1, 1, 28, TARGET | UNORDERED));
+        let (home, written) = (Layout::Home, Layout::Written);
+        let are = |t: &Tracker| [t.layout(&a, 0), t.layout(&b, 0)];
+        let bound = |tex: &Arc<Tex>| [Bound { tex: tex.clone(), range: Range::whole(tex), layout: Layout::Target }];
+        let mut t = Tracker::default();
+        gpu.run(|l| {
+            // Without the part a list begins with all of it where shaders write it, as ever.
+            t.enter(false);
+            t.state(&a, Range::whole(&a), true, true);
+            t.state(&b, Range::whole(&b), true, true);
+            t.emit_said(l);
+            t.leave();
+            t.emit(l);
+            t.enter(true);
+            assert!(are(&t) == [written; 2] && !t.owes() && !t.owes_late() && t.counts.entered == 2);
+            t.leave();
+            t.emit(l);
+            TEST_LATE.set(true);
+            // A list of draws and clears: nothing moves, neither at its beginning nor at its end.
+            let calls = t.counts.emitted;
+            t.enter(true);
+            assert!(t.owes_late() && t.pending.changes.is_empty() && are(&t) == [home; 2]);
+            t.bind(&bound(&target));
+            t.writes(Some(&[]));
+            t.emit_said(l);
+            assert!(are(&t) == [home; 2] && t.owes_late() && t.layout(&target, 0) == Layout::Target);
+            t.writes(Some(&[]));
+            t.emit_said(l);
+            t.leave();
+            t.emit(l);
+            assert_eq!((are(&t), t.counts.entered, t.counts.stayed, t.layout(&target, 0)), ([home; 2], 2, 2, home));
+            assert_eq!(t.counts.emitted - calls, 2, "the target's way there and back, and no call more");
+            // A dispatch that writes another texture leaves them; the first that writes one of them takes both, in one call; then nothing is owed.
+            t.enter(true);
+            t.writes(Some(&[target.id]));
+            t.emit_said(l);
+            assert!(are(&t) == [home; 2] && t.owes_late());
+            let calls = t.counts.emitted;
+            t.writes(Some(&[b.id]));
+            t.emit_said(l);
+            assert!(are(&t) == [written; 2] && !t.owes() && t.counts.emitted - calls == 1 && t.counts.entered == 4);
+            t.leave();
+            t.emit(l);
+            assert_eq!((are(&t), t.counts.stayed), ([home; 2], 2));
+            // A command nobody says anything of may write any of them.
+            t.enter(true);
+            t.emit_said(l);
+            assert!(are(&t) == [written; 2] && !t.owes());
+            t.leave();
+            t.emit(l);
+            // A pass of our own has what it uses at home and touches nothing else.
+            t.enter(true);
+            t.writes_nothing_of_the_engines();
+            t.open(&a);
+            t.emit(l);
+            assert!(are(&t) == [home; 2] && !t.owes() && t.counts.stayed == 4);
+            t.after_visit(&a, Range::whole(&a));
+            t.leave();
+            t.emit(l);
+            // A copy has its texture at home, whatever was owed, and gives it back to who writes it.
+            t.enter(true);
+            t.visit(&a, Range::whole(&a));
+            t.emit(l);
+            assert_eq!(are(&t), [home, written]);
+            t.after_visit(&a, Range::whole(&a));
+            t.emit_said(l);
+            assert_eq!(are(&t), [written; 2]);
+            t.leave();
+            t.emit(l);
+            // What the engine says in the list itself is done at once, and what was owed before stays owed.
+            t.enter(true);
+            t.state(&both, Range::whole(&both), true, true);
+            t.writes(Some(&[]));
+            t.emit_said(l);
+            assert!(t.layout(&both, 0) == written && are(&t) == [home; 2] && t.owes_late());
+            // A target that shaders are to write as well stays a target while what is owed leaves home, and goes to them when it is bound no more.
+            t.bind(&bound(&both));
+            t.writes(Some(&[]));
+            t.emit_said(l);
+            assert_eq!(t.layout(&both, 0), Layout::Target);
+            t.writes(None);
+            t.emit_said(l);
+            assert!(t.layout(&both, 0) == Layout::Target && are(&t) == [written; 2] && t.targets_settled());
+            t.bind(&[]);
+            t.emit_said(l);
+            assert_eq!(t.layout(&both, 0), written);
+            t.leave();
+            t.emit(l);
+            assert_eq!((are(&t), t.layout(&both, 0)), ([home; 2], home));
+            // Where it leaves home only as a target, the others are those that stayed.
+            let stayed = t.counts.stayed;
+            t.enter(true);
+            t.bind(&bound(&both));
+            t.writes(Some(&[]));
+            t.emit_said(l);
+            assert!(t.layout(&both, 0) == Layout::Target && t.owes_late());
+            t.leave();
+            t.emit(l);
+            assert_eq!((t.counts.stayed - stayed, t.layout(&both, 0)), (2, home), "the two that nobody wrote; the target went as targets do");
+            // The engine takes back what it said while it is owed: nothing to do, and nothing owed any more.
+            t.enter(true);
+            for tex in [&a, &b, &both] {
+                t.state(tex, Range::whole(tex), false, true);
+            }
+            assert!(t.pending.changes.is_empty());
+            t.writes(None);
+            assert!(t.pending.changes.is_empty() && !t.owes());
+            t.leave();
+            t.emit(l);
+            TEST_LATE.set(false);
+        });
+        TEST_LATE.set(false);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
     /// "Not needed any more" holds for the part it is said of, and only until something else is said.
     #[test]
     fn what_is_written_anew_is_the_part_that_is_said_and_no_more() {
@@ -1501,6 +1894,229 @@ mod tests {
         t.state(&other, Range::whole(&other), true, true);
         t.anew(&other, Range::whole(&other));
         assert!(t.pending.changes.iter().all(|c| !c.anew), "a texture without twins has nothing to copy");
+    }
+
+    /// What the engine does with its material masks: one program writes both planes, they are read, another writes the stencil alone, and then there is drawing.
+    #[test]
+    fn of_depth_and_its_twins_only_what_differs_is_copied() {
+        const DEPTH_PLANE: u8 = 1;
+        const STENCIL: u8 = 2;
+        let change = |from, to, range, anew| Change { id: 1, resource: 0x10, near: Near::No, twins: [0x20, 0x30], of: [1, 1], from, to, range, anew, go: PLANES };
+        let (out, home) = (change(Layout::Home, Layout::Written, None, false), change(Layout::Written, Layout::Home, None, false));
+        let mut t = Twin::default();
+        // At first nothing is known.
+        assert_eq!(t.goes(&out), PLANES);
+        t.written(PLANES);
+        assert_eq!(t.goes(&home), PLANES);
+        // Read, and written again: the twins have it all. Of two planes one is written: one comes back.
+        assert_eq!(t.goes(&out), 0);
+        t.written(STENCIL);
+        assert_eq!(t.goes(&home), STENCIL);
+        assert_eq!((t.goes(&out), t.goes(&home)), (0, 0), "nobody wrote any");
+        // Straight to be drawn into: then neither is the same any more.
+        assert_eq!(t.goes(&out), 0);
+        t.written(STENCIL);
+        assert_eq!(t.goes(&change(Layout::Written, Layout::Depth, None, false)), STENCIL);
+        assert_eq!(t.goes(&change(Layout::Depth, Layout::Home, None, false)), 0);
+        assert_eq!(t.goes(&out), PLANES);
+        assert_eq!(t.goes(&home), 0, "what went there and was not written is there as it was");
+        // Only tested against: as it was. One plane drawn into: that one goes.
+        assert_eq!(t.goes(&change(Layout::Home, Layout::DepthRead, None, false)), 0);
+        assert_eq!(t.goes(&change(Layout::DepthRead, Layout::Written, None, false)), 0);
+        assert_eq!(t.goes(&home), 0);
+        let stencil = Some(Range { mips: [0, 1], slices: [0, 1], planes: [1, 1] });
+        assert_eq!(t.goes(&change(Layout::Home, Layout::Depth, stencil, false)), 0);
+        assert_eq!(t.goes(&change(Layout::Depth, Layout::Home, stencil, false)), 0);
+        assert_eq!(t.goes(&out), STENCIL);
+        assert_eq!(t.goes(&home), 0);
+        // Given up: nothing goes there, only what was written comes back, and only that is the same then.
+        t = Twin::default();
+        assert_eq!(t.goes(&change(Layout::Home, Layout::Written, None, true)), 0);
+        t.written(STENCIL);
+        assert_eq!(t.goes(&home), STENCIL);
+        assert_eq!(t.goes(&out), DEPTH_PLANE);
+        // And what comes back to be nothing does not: the two differ then.
+        t.written(DEPTH_PLANE);
+        assert_eq!(t.goes(&change(Layout::Written, Layout::Home, None, true)), 0);
+        assert_eq!(t.goes(&out), DEPTH_PLANE);
+        // While a copy of ours has the texture nothing stays the same.
+        t.held = true;
+        t.written(PLANES);
+        assert_eq!((t.goes(&home), t.alike), (PLANES, 0));
+    }
+
+    /// The same on the card: both planes hold at each step what they hold with all copies made.
+    #[test]
+    fn with_fewer_copies_depth_and_stencil_are_the_same() {
+        const ROW: u64 = 256;
+        const PART: u64 = 64 * ROW;
+        let Some(gpu) = Gpu::get() else { return };
+        let device = &gpu.device;
+        let textures = Textures::new(device).expect("textures");
+        let lent = |r: &ID3D12Resource| std::mem::ManuallyDrop::new(Some(r.clone()));
+        let kind = |k: u32| k as f32 * 1.525_902_2e-5;
+        let mut handed = Vec::new();
+        for form in [[false; 2], [true, false], [true; 2]] {
+            TEST_PLANES.set(form);
+            let tex = texture(&textures, 1, 1, 118, DEPTH | UNORDERED);
+            let bytes = crate::render::testgpu::committed(device, D3D12_HEAP_TYPE_DEFAULT, 4 * PART, D3D12_RESOURCE_FLAG_NONE);
+            // Depth of kind 9 and stencil 9 everywhere.
+            let mut first = kind(9).to_le_bytes().repeat(PART as usize / 4);
+            first.extend(std::iter::repeat_n(9u8, PART as usize));
+            gpu.write_buffer(&bytes, 0, &first);
+            let texels = |part: u32| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: lent(&tex.resource),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: part },
+            };
+            let place = |at: u64, part: u32| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: lent(&bytes),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: at + u64::from(part) * PART,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(if part == 0 { 39 } else { 60 }),
+                            Width: 64,
+                            Height: 64,
+                            Depth: 1,
+                            RowPitch: ROW as u32,
+                        },
+                    },
+                },
+            };
+            // SAFETY: heaps of our own, views of a live texture.
+            let (seen, plain, step) = unsafe {
+                let heap = |flags| -> ID3D12DescriptorHeap {
+                    let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, Flags: flags, NodeMask: 0 };
+                    device.CreateDescriptorHeap(&desc).expect("a heap")
+                };
+                let (seen, plain) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE));
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                for plane in 0..2 {
+                    let (w, of) = tex.view(Some(&[[56, 62][plane as usize], 4, 0, plane, 0, 0, 0, 0, 0, 0]), true).expect("a view");
+                    assert_eq!(of.plane, plane);
+                    let w = crate::render::textures::as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w);
+                    for h in [&seen, &plain] {
+                        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.GetCPUDescriptorHandleForHeapStart().ptr + (plane * step) as usize };
+                        device.CreateUnorderedAccessView(tex.viewed(true, plane), None, Some(&w), at);
+                    }
+                }
+                (seen, plain, step)
+            };
+            let write = |l: &ID3D12GraphicsCommandList7, plane: u32, value: u32| {
+                // SAFETY: the views just made; the heap stays until the work is done.
+                unsafe {
+                    l.SetDescriptorHeaps(&[Some(seen.clone())]);
+                    let card = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: seen.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(plane * step) };
+                    let here = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: plain.GetCPUDescriptorHandleForHeapStart().ptr + (plane * step) as usize };
+                    if plane == 0 {
+                        l.ClearUnorderedAccessViewFloat(card, here, tex.viewed(true, 0), &[kind(value); 4], &[]);
+                    } else {
+                        l.ClearUnorderedAccessViewUint(card, here, tex.viewed(true, 1), &[value; 4], &[]);
+                    }
+                }
+            };
+            let holds = |depth: u32, stencil: u8, when: &str| {
+                gpu.run(|l| {
+                    // SAFETY: whole parts, both sides at home.
+                    (0..2).for_each(|p| unsafe { l.CopyTextureRegion(&place(2 * PART, p), 0, 0, 0, &texels(p), None) });
+                });
+                let all = gpu.read_buffer(&bytes, 2 * PART, 2 * PART);
+                for y in [0, 31, 63] {
+                    let (d, s) = (y * ROW as usize, PART as usize + y * ROW as usize);
+                    assert_eq!((&all[d..][..256], &all[s..][..64]), (&kind(depth).to_le_bytes().repeat(64)[..], &[stencil; 64][..]), "{form:?}, {when}, row {y}");
+                }
+            };
+            let mut t = Tracker::default();
+            let fill = |t: &mut Tracker, l: &ID3D12GraphicsCommandList7| {
+                t.visit(&tex, Range::whole(&tex));
+                t.emit(l);
+                // SAFETY: whole parts, both sides at home.
+                (0..2).for_each(|p| unsafe { l.CopyTextureRegion(&texels(p), 0, 0, 0, &place(0, p), None) });
+                t.after_visit(&tex, Range::whole(&tex));
+                t.memory();
+            };
+            let tell = |t: &mut Tracker, planes: u8| {
+                if form[0] {
+                    assert!(t.watches_planes());
+                    t.writes_planes(Some(vec![(tex.id, planes)]));
+                }
+            };
+            // Both planes by one program; home with the list's end; then in another list the stencil alone.
+            t.enter(false);
+            gpu.run(|l| {
+                fill(&mut t, l);
+                t.state(&tex, Range::whole(&tex), true, true);
+                tell(&mut t, PLANES);
+                t.emit(l);
+                write(l, 0, 3);
+                write(l, 1, 7);
+                t.state(&tex, Range::whole(&tex), false, true);
+                t.leave();
+                t.emit(l);
+            });
+            holds(3, 7, "both written");
+            t.enter(false);
+            gpu.run(|l| {
+                t.state(&tex, Range::whole(&tex), true, true);
+                tell(&mut t, 2);
+                t.emit(l);
+                write(l, 1, 8);
+                t.state(&tex, Range::whole(&tex), false, true);
+                t.leave();
+                t.emit(l);
+            });
+            holds(3, 8, "the stencil alone");
+            handed.push((t.counts.handed, t.counts.alike));
+            // Something is copied into the texture itself: the twins are behind, and nobody says what is written.
+            t.enter(false);
+            gpu.run(|l| {
+                fill(&mut t, l);
+                t.state(&tex, Range::whole(&tex), true, true);
+                t.emit(l);
+                write(l, 1, 5);
+                t.state(&tex, Range::whole(&tex), false, true);
+                t.leave();
+                t.emit(l);
+            });
+            holds(9, 5, "behind a copy");
+            // The engine gives both up and one is written: what it did not write is not overwritten with what the twin has of before.
+            t.enter(false);
+            gpu.run(|l| {
+                t.state(&tex, Range::whole(&tex), true, true);
+                tell(&mut t, PLANES);
+                t.emit(l);
+                write(l, 0, 2);
+                write(l, 1, 6);
+                t.state(&tex, Range::whole(&tex), false, true);
+                t.emit(l);
+                fill(&mut t, l);
+                t.state(&tex, Range::whole(&tex), true, true);
+                t.anew_of(&tex, Range::whole(&tex), false);
+                assert_eq!(t.pending.changes.iter().filter(|c| c.hands_over()).all(|c| c.anew), form[1]);
+                tell(&mut t, 2);
+                t.emit(l);
+                write(l, 1, 4);
+                t.state(&tex, Range::whole(&tex), false, true);
+                t.leave();
+                t.emit(l);
+            });
+            holds(9, 4, "given up");
+            // What a list wrote that never runs is not relied on.
+            assert!(!form[0] || t.states.values().any(|s| s.twin.alike != 0));
+            t.nothing_is_alike();
+            assert!(t.states.values().all(|s| s.twin == Twin::default()));
+            // Once a compute queue has handed it over, its planes are not counted any more.
+            assert!(counted(&tex));
+            tex.handed_on_another_queue();
+            assert!(!counted(&tex));
+        }
+        TEST_PLANES.set([false; 2]);
+        // (Four changes that copy, without; with it the second way there is none, and both its planes and the depth on the way back stay.)
+        assert_eq!(handed, [(4, 0), (3, 3), (3, 3)]);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 
     #[test]

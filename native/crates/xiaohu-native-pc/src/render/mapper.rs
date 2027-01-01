@@ -113,6 +113,7 @@ impl Mapper {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the mapping queue"))?;
             (queue, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the mapping fence"))?)
         };
+        super::cadence::made(&queue, super::cadence::Of::Mappings);
         let made = Arc::new(Mapper {
             queue,
             fence,
@@ -274,12 +275,13 @@ impl Mapper {
         Ok(n)
     }
 
-    /// Lists sent to `queue` from now on find all memory that was asked for before, and in it what the processor wrote.
-    pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
+    /// Lists sent to `queue` from now on find all memory that was asked for before, and in it what the processor wrote. Whether the queue has to wait for
+    /// mappings.
+    pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<bool, String> {
         if let Some(c) = &self.carrier {
             c.before(queue, |own| self.mapped(own))?;
         }
-        self.mapped(queue)
+        self.waits_for_mappings(queue)
     }
 
     /// The bytes at `from` are copied to byte `at` of `to`, which is title address `address`: lists that are submitted from now on find them there.
@@ -310,14 +312,20 @@ impl Mapper {
 
     /// Lets `queue` wait for the memory alone.
     fn mapped(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
+        self.waits_for_mappings(queue).map(|_| ())
+    }
+
+    /// The same, and whether it has to.
+    fn waits_for_mappings(&self, queue: &ID3D12CommandQueue) -> Result<bool, String> {
         let n = self.hurried()?;
         if self.done() >= n {
-            return Ok(());
+            return Ok(false);
         }
         self.waits.fetch_add(1, Relaxed);
         // SAFETY: a queue of the same device; the signal for the value is on ours already, or the thread that puts it there is on its way. (A device that
         // is gone lets nobody wait.)
-        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))
+        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))?;
+        Ok(true)
     }
 
     pub(crate) fn line(&self) -> String {

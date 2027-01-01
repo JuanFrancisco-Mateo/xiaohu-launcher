@@ -8,12 +8,31 @@ Without Expert, tabs are joined: Picture (with Screen effects, Lighting, Shadows
 
 Rows in this list by state (QUICK counts twice): nat-ext 2, nat-f3 16, nat-hud 5, nat-keys 15, nat-menu 45, nat-nr 9, nothing to do 4, nobody 95, works 146.
 
+**The first page** (`panels/f1/front.rs`, tab `look.tab.front`, first in the order): F1 opens on it. Some nine rows over the same settings, each asking for a result, with the
+technical word small beside it and one sentence of what one gains and gives up: Tune my PC, 60 fps (Extra fps set in under it while that is on, else a row of its own), Sharper or
+faster (`upscaler_mode` at 67, 58 or 50 %; any other percent shows as the player's own choice), what upscales with "Change" (`upscaler`: only what works on this card, the best one
+marked), Real light and reflections (`ray_tracing`, off or hardware), Extra-smooth motion (`frame_generation`), Faster reaction to your controls (`reflex`), Screen (a page with
+`resolution`, `hdr`, `frame_rate`) and All settings, which leads to the pages below. It keeps nothing of its own. A card that could have DLSS and has not got it is told why, and nothing is called the best one then; Reflex is there on NVIDIA's cards alone; a card that
+traces no rays is told so. At a percent of the player's own a press opens the list, and nothing changes before something is picked there. A mark says what a row costs in fps only where that was measured
+(`SOME` in `front.rs` has the runs). The names are the launcher's. The search goes over the other pages and knows the names here too; the row "F1 opens on" (`menu_opens`) has F1 open on the last page instead.
+
+**The mouse** (`panels/f1/look.rs`, `row_press`): a left click on a row does what Enter does there. A row of more than two values goes to the next one, or back on its `<`
+(Enter opens their list, and a click takes one from it); the presets' row is stepped too. On the render scale a click beside the bar only picks the row. The second press
+of a double click does nothing where the first has opened a page or asked for a second press, and is never the key of a row that the first made listen.
+
 **Does it fit the card?** (`panels/f1/fits.rs`) Beside console, presets, resolution, aspect ratio, supersampling, HDR, upscaler and its mode, render scale,
 frame generation, ray tracing, Ray Reconstruction, texture detail, sharper textures and the texture distances an orange line says when a choice needs more of
 the card's memory than the game can have, or nearly so: also for a preset that still waits for Enter and for a value the open list is at. On a 6 GB card where
 even the lightest setup reckons above the budget, it warns only where a choice makes memory use worse than now. It warns and changes nothing. The need is
 reckoned, by a sum fitted to the logs of three set-ups on an RTX 4070 and an RTX 5080 (within 6 % of the highest each of them needed); it leaves out the
 textures that only stay while there is room, which fill every card in time. What Ray Reconstruction, HDR, sharper textures and the texture distances take by themselves is a guess: no run had them alone.
+
+**How full the card is, and what a choice takes** (`panels/f1/card_line.rs`; `XIAOHU_NATIVE_MENU_CARD_LINE=1`, off by itself). At the top of Graphics and of Frame generation
+a line says what the game needs of the card's memory and what it may have: room left, nearly full (from nine tenths on, or with less than 512 MiB left) or too full (more
+than it may have, or nearly full with 256 MiB or more moved out by Windows). Textures that are only kept do not count. Ray tracing, Crisp shadows and, with DLSS as the
+generator, Frame generation have beside them what they take while they are on ("about +0.5 GB"). Under an open list stands what the value the cursor is on changes: for these,
+console, resolution, aspect ratio, supersampling, the upscaler's mode, render scale and the DLSS model (NVIDIA's numbers). Rows nobody has measured alone say nothing: Ray
+Reconstruction, HDR, the texture rows, the other generators, the upscaler itself, the presets and model J.
 
 **On where nobody chose** (`panels/f1/base/begin.rs`, `BY_THEMSELVES`, `is_by_itself`): "Load more shaders at the start", "Faster ray tracing on NVIDIA", "Shorter shader
 waits" and "Lighting on two threads", each on the PCs its row is for. Off and On are both written into the menu's file. Until 4.2.2 an Off of the first three left no line
@@ -44,9 +63,10 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Presets | menu `picture_preset` | nat-menu; "Like a PS5 Pro" also raises `global_illumination_quality` and `reflection_quality` to high where it turns rays on, and `bvh_quality` to ultra on the cards that draw the most (`picture.rs`); another preset takes these back |
-| 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture, on every RTX and as a beta on a Radeon RX 6000, 7000 and 9000: `base/sixty.rs`; `XIAOHU_NATIVE_FPS60_CLEVER=0`: not) |
+| 60 fps | menu `fps60` | next start (`base/begin.rs`; by the card and the picture, on every RTX and as a beta on a Radeon RX 6000, 7000 and 9000: `base/sixty.rs`; `XIAOHU_NATIVE_FPS60_CLEVER=0`: not). Who goes first stands in `base/who.rs`, for this row and for "Extra fps"; the rows the player changed himself while it is on are kept in one line (`fps60_mine`: `rays`, `reconstruction`, `scale`, `model`, `far`, `lead`, between commas; the launcher writes it too). Each such row says in one line that "60 fps" sets it, or that it is the player's own; a click on "60 fps" itself takes the line out. Ray tracing on a Radeon alone does not give way |
+| Extra fps | menu `extra_fps` | next start (`base/extra_fps.rs`: one table of the parts; "Fastest" by itself since 4.3.1, by `BY_ITSELF`, and told once at the start, `extra_fps_told`; who goes first stands in `base/who.rs`: a variable, the player's hand, "60 fps", the player's files, then this). While "60 fps" is on the same row stands under it as well, set in: one line in the menu's file, one value in both places. Where the two ask for the same thing, the DLSS model and the far things, the one that gives more frames counts (`beside_sixty`) |
 | Simpler far things | menu `optimised` | next start; "Small things sooner" where nobody chose |
-| Our own lead (Reflex) | menu `reflex_own_lead` | next start |
+| Reflex timing | menu `reflex_own_lead` | next start; "More fps" by itself with NVIDIA's cards, "NVIDIA's own" is the driver's sleep (`render/reflex.rs`, `TIMING`). It counts with Reflex "On" alone. Until 4.3.0 it was "Our own lead (Reflex)", whose Off left no line in the file and is "More fps" now |
 | Light beside drawing (second queue) | menu `second_queue` | next start; a beta, on by itself with an RTX 40 of 10 GB or more, more than twelve fast processors, rays, no generated pictures and no mods, else off: `XIAOHU_NATIVE_SECOND_QUEUE`, and beside it `XIAOHU_NATIVE_SECOND_QUEUE_LISTS_GO_ON`; after a run with it that was cut short it goes off until it is turned on again |
 
 ### Output
@@ -77,7 +97,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| DLSS model | menu `dlss_preset` | works |
+| DLSS model | menu `dlss_preset` | works; "Faster" and "Sharper" are one model lighter or heavier than the card's own (`render/dlss.rs`) |
 | Sharpen amount | `upscaler_sharpening` | works |
 | Sharpener | menu `sharpener` | works (native key `upscaler_sharpener`) |
 
@@ -526,12 +546,15 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | BUTTON PROMPTS | menu `prompts` | works (bindings.ini, next start) |
 | PlayStation pads | menu `dualsense` | works from the next start: handed over as `XIAOHU_NATIVE_DUALSENSE` (`panels/f1/base/begin.rs`); a value set outside is read first (`panels/f1/extra.rs`) |
+| (no row) | | while a report (motors, triggers, lights) goes out to a PlayStation pad its reader waits, up to 100 ms where the pad does not take it, and input comes that much later; `XIAOHU_NATIVE_PAD_WRITES_WAIT=0`: the pad is read on meanwhile, which nobody has tried on a real pad yet (`xiaohu-native-input`, `playstation/letter.rs`). The log has a line for each minute in which a pad was sent something: `PlayStation pad: DualSense, last 60 s: … ms the longest between two; … ms the slowest` |
 | Controller connection | menu `ds_link` | works at once (`xiaohu-native-input/src/dualsense.rs`) |
 | Other controllers | menu `generic_pads` | nobody |
 | Map controller buttons | controls.ini | nobody |
 | Stadia controller | menu `hid_pads` | nobody |
 | Steam Controller haptics | menu `sc_haptics` | works at once (`xiaohu-native-input/src/dualsense.rs`, `xiaohu-native-grips`) |
 | Gyro aiming (Steam Controller) | menu `sc_gyro` | works at once (`xiaohu-native-input/src/dualsense.rs`, `sdl/gyro.rs`) |
+| Left and right stick: dead zone, sensitivity, response curve | controls.ini `pad_left_dead` `pad_left_sens` `pad_left_curve`, `pad_right_*` | works at once with `XIAOHU_NATIVE_STICKS=1`, left out without it (`xiaohu-native-input/src/sticks.rs`) |
+| Triggers: dead zone | controls.ini `pad_trigger_dead` | the same |
 
 ### DualSense
 
@@ -596,6 +619,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Menu background transparency | menu `see` | nat-menu |
 | Interface text size | menu `text` | nat-menu |
 | Extra menu key | menu `menu_key` | works, at once: Insert, Home, End or F11 opens the menu beside F1 and F10, and the game no longer hears it |
+| F1 opens on | menu `menu_opens` | works, at once: the first page, or the page that was open when the menu was closed |
 | Menu layout | menu `menu_layout` | nat-menu |
 | Graphs | menu `menu_graphs` | nat-menu |
 

@@ -12,9 +12,13 @@
 //! overlaps on the card counts for the later one, and a queue's time holds whatever the other queue's work took from it.
 //!
 //! Behind each such line comes a second one that adds up all of it, the short ones too, by what it is for ([`super::purpose`]).
+//!
+//! `XIAOHU_NATIVE_PC_PARTS_CARD=1` (off), beside `XIAOHU_NATIVE_PC_PARTS` and the clock for all frames: the time is added up apart for every turn of the
+//! parts ([`turn`]), and the log has a line of each turn, so that whoever reads them can hold the turns with a part against those without it, kind by kind.
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::ffi::CString;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -86,6 +90,10 @@ pub(crate) struct Clock {
     rate: f64,
     sums: Mutex<Sums>,
     names: Mutex<HashMap<u64, String>>,
+    /// With [`by_turn`]: the turn of the parts each list was begun in, plus one, by the list's number (0: in none that counts). Else there are none.
+    turn_of: Box<[AtomicU32]>,
+    /// And the sums of the turn that is under way, or over and not said yet.
+    turn: Mutex<Turn>,
 }
 
 /// Since the last report.
@@ -111,6 +119,91 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl Sums {
+    /// A list ran on `queue` behind those that were told of before; `at`: the card's answers for it, one more than it has marks.
+    fn lands(&mut self, queue: usize, at: &[u64], marks: &[u64], calls: &[u32]) {
+        for (i, &kind) in marks.iter().enumerate() {
+            let k = self.kinds.entry((queue, kind)).or_default();
+            k.0 += at[i + 1].saturating_sub(at[i]);
+            k.1 += 1;
+            k.2 += u64::from(calls.get(i).copied().unwrap_or(1));
+        }
+        let q = &mut self.queues[queue];
+        let (from, to) = (at[0], at[marks.len()]);
+        if q.lists == 0 {
+            (q.first, q.last) = (from, from);
+        }
+        q.lists += 1;
+        q.busy += to.saturating_sub(from.max(q.last));
+        q.last = q.last.max(to);
+    }
+}
+
+/// Longer is no frame but a menu, a film or a loading screen (as in `engine/parts.rs`).
+const NO_FRAME: Duration = Duration::from_millis(250);
+
+/// The card's time of one turn of the parts (`engine/parts.rs`), apart from all others.
+#[derive(Default)]
+struct Turn {
+    /// Its number plus one; 0: there was none yet.
+    stamp: u32,
+    /// The parts that are on in it, as whoever has them take turns names them.
+    on: String,
+    /// The frames that were shown while its lists were begun, how long they took together, and how many of them were longer than a frame is.
+    frames: u32,
+    took: Duration,
+    long: u32,
+    sums: Sums,
+    /// Lists of a turn before it that the card was through with only now: they are in no turn's sums.
+    late: u64,
+}
+
+impl Turn {
+    /// A frame was shown, `took` after the one before it. What was recorded until now was of the turn `before`, what is recorded from here on is of the turn
+    /// `stamp` (both plus one; 0: of none, the parts settle). The turn that is over for good, when another begins here: the card is through with it by
+    /// then, for the frames in which the new one settled lie between them.
+    fn then(&mut self, before: u32, stamp: u32, took: Duration, on: impl FnOnce() -> String) -> Option<Turn> {
+        if before != 0 && before == self.stamp {
+            self.frames += 1;
+            self.took += took;
+            self.long += u32::from(took >= NO_FRAME);
+        }
+        if stamp == 0 || stamp == self.stamp {
+            return None;
+        }
+        let over = std::mem::replace(self, Turn { stamp, on: on(), ..Turn::default() });
+        (over.stamp != 0).then_some(over)
+    }
+
+    /// All of it in one line: sums of the whole turn, not per frame (who reads it divides by the frames). Behind each ` ## ` a kind of work: its queue,
+    /// milliseconds, stretches, commands, and its name to the end. `rate`: ticks of a millisecond; `memory`: as [`super::card::memory`].
+    fn said(&self, names: &HashMap<u64, String>, rate: f64, memory: Option<[u64; 3]>) -> String {
+        let ms = |ticks: u64| ticks as f64 / rate;
+        let mut text = format!(
+            "the card's time in turn {} (on: {}): {} frames in {:.1} ms, {} long, {} lists too late;",
+            self.stamp.saturating_sub(1),
+            self.on,
+            self.frames,
+            self.took.as_secs_f64() * 1000.0,
+            self.long,
+            self.late,
+        );
+        if let Some([used, room, beside]) = memory {
+            text.push_str(&format!(" {} of {} MiB on the card, {} beside it;", used >> 20, room >> 20, beside >> 20));
+        }
+        for (n, q) in self.sums.queues.iter().enumerate() {
+            text.push_str(&format!(" {} {:.3} ms of {:.3} in {} lists;", ["graphics", "compute"][n], ms(q.busy), ms(q.last - q.first), q.lists));
+        }
+        let mut kinds: Vec<(usize, u64, u64, u64, u64)> = self.sums.kinds.iter().map(|((queue, kind), (ticks, stretches, calls))| (*queue, *ticks, *kind, *stretches, *calls)).collect();
+        kinds.sort_by_key(|k| (k.0, std::cmp::Reverse(k.1), k.2));
+        for (queue, ticks, kind, stretches, calls) in kinds {
+            let name = names.get(&kind).map_or("?", |n| n.as_str());
+            text.push_str(&format!(" ## {} {:.4} {stretches} {calls} {name}", ["g", "c"][queue], ms(ticks)));
+        }
+        text
+    }
+}
+
 impl Clock {
     fn new(device: &ID3D12Device, (marks_of, lists, named): (usize, usize, [usize; 2]), by_pass: bool) -> Result<Clock, String> {
         let count = (marks_of * lists) as u32;
@@ -130,7 +223,8 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, marks: marks_of, lists, named, by_pass, rate, sums: Mutex::default(), names: Mutex::default() })
+            let turn_of: Box<[AtomicU32]> = if by_turn() { (0..lists).map(|_| AtomicU32::new(0)).collect() } else { Box::default() };
+            Ok(Clock { heap, answers, seen: seen as usize, marks: marks_of, lists, named, by_pass, rate, sums: Mutex::default(), names: Mutex::default(), turn_of, turn: Mutex::default() })
         }
     }
 
@@ -147,9 +241,27 @@ impl Clock {
         }
         // SAFETY: a list that is open; a place of its own in the heap.
         unsafe { open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (open.number * self.marks + open.marks.len()) as u32) };
+        // (All of a list counts for the turn its first work was recorded in.)
+        if open.marks.is_empty()
+            && let Some(of) = self.turn_of.get(open.number)
+        {
+            of.store(TURN.load(Relaxed), Relaxed);
+        }
         open.marks.push(kind);
         open.calls.push(1);
-        lock(&self.names).entry(kind).or_insert_with(name);
+        let mut names = lock(&self.names);
+        let name = names.entry(kind).or_insert_with(name);
+        if named() {
+            // SAFETY: a list that is open; the text is copied. Every kind but a list's first ends the one before it.
+            unsafe {
+                if open.marks.len() > 1 {
+                    open.list.EndEvent();
+                }
+                let text = CString::new(name.as_str()).unwrap_or_default();
+                let bytes = text.as_bytes_with_nul();
+                open.list.BeginEvent(PLAIN_TEXT, Some(bytes.as_ptr().cast()), bytes.len() as u32);
+            }
+        }
     }
 
     /// The list is closed next.
@@ -161,6 +273,9 @@ impl Clock {
         let count = open.marks.len() as u32;
         // SAFETY: as above; the answers have a place for each.
         unsafe {
+            if named() {
+                open.list.EndEvent();
+            }
             open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first + count);
             open.list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, count + 1, &self.answers, u64::from(first) * 8);
         }
@@ -175,20 +290,17 @@ impl Clock {
         }
         // SAFETY: the answers of this list, which the card has written: its list is through, and is not used again before this call is.
         let at = unsafe { std::slice::from_raw_parts((self.seen as *const u64).add(number * self.marks), marks.len() + 1) };
-        for (i, &kind) in marks.iter().enumerate() {
-            let k = s.kinds.entry((queue, kind)).or_default();
-            k.0 += at[i + 1].saturating_sub(at[i]);
-            k.1 += 1;
-            k.2 += u64::from(calls.get(i).copied().unwrap_or(1));
+        s.lands(queue, at, marks, calls);
+        drop(s);
+        let stamp = self.turn_of.get(number).map_or(0, |of| of.load(Relaxed));
+        if stamp != 0 {
+            let mut turn = lock(&self.turn);
+            if turn.stamp == stamp {
+                turn.sums.lands(queue, at, marks, calls);
+            } else {
+                turn.late += 1;
+            }
         }
-        let q = &mut s.queues[queue];
-        let (from, to) = (at[0], at[marks.len()]);
-        if q.lists == 0 {
-            (q.first, q.last) = (from, from);
-        }
-        q.lists += 1;
-        q.busy += to.saturating_sub(from.max(q.last));
-        q.last = q.last.max(to);
     }
 
     fn frame(&self) {
@@ -347,6 +459,45 @@ pub(crate) fn by_pass() -> bool {
 pub(crate) fn in_parts() -> bool {
     static PARTS: OnceLock<bool> = OnceLock::new();
     wanted() > 0 && *PARTS.get_or_init(|| std::env::var("XIAOHU_NATIVE_PC_RENDER_TIMES_PARTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What a name of [`named`] is, in the words of Microsoft's PIX: text of one byte a letter.
+const PLAIN_TEXT: u32 = 1;
+
+/// `XIAOHU_NATIVE_PC_RENDER_NAMED=1` (off), beside `XIAOHU_NATIVE_PC_RENDER_TIMES` (1 to 3): every kind of work lies in a range with its name in the list, for a
+/// trace by NVIDIA's Nsight Graphics or Microsoft's PIX. For looking alone.
+#[inline]
+fn named() -> bool {
+    static NAMED: OnceLock<bool> = OnceLock::new();
+    wanted() > 0 && *NAMED.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_NAMED"))
+}
+
+/// `XIAOHU_NATIVE_PC_PARTS_CARD=1` (off), beside `XIAOHU_NATIVE_PC_RENDER_TIMES` (1 to 3) and `XIAOHU_NATIVE_PC_PARTS`: the card's time is added up apart
+/// for every turn of the parts, and each turn has a line ([`turn`]). For measuring alone: it sets no timestamp more and changes nothing the card does.
+pub(crate) fn by_turn() -> bool {
+    static APART: OnceLock<bool> = OnceLock::new();
+    wanted() > 0 && *APART.get_or_init(|| std::env::var("XIAOHU_NATIVE_PC_PARTS_CARD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The turn of the parts that a list begun now counts for, plus one; 0: for none.
+static TURN: AtomicU32 = AtomicU32::new(0);
+
+/// With [`by_turn`]: a frame of the world's was shown, `took` after the one before it, and what is recorded from here on is of turn `now` of the parts
+/// (none: of no turn, for the parts settle or change soon); `on` names the parts that are on in it. The line of the turn before, when a new one begins.
+/// (One thread shows the frames. A list counts for the turn in which its first work was recorded, so whoever calls leaves out the frames before a change
+/// as well: one that is open across it would be half of each.)
+pub(crate) fn turn(now: Option<u32>, took: Duration, on: impl FnOnce() -> String) -> Option<String> {
+    if !by_turn() {
+        return None;
+    }
+    let clock = there()?;
+    let stamp = now.map_or(0, |turn| turn.saturating_add(1));
+    let over = {
+        let mut turn = lock(&clock.turn);
+        let before = TURN.swap(stamp, Relaxed);
+        turn.then(before, stamp, took, on)?
+    };
+    Some(over.said(&lock(&clock.names), clock.rate, super::card::memory()))
 }
 
 /// Starts the clock, for all frames or for a few of them.
@@ -734,6 +885,49 @@ mod tests {
         assert_eq!(names.len(), 3);
         drop(names);
         assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    }
+
+    /// The turns of the parts: a frame counts for the turn it lay in, none while the parts settle, a list that lands in those frames is its turn's still, and
+    /// a turn is said when the next one begins.
+    #[test]
+    fn a_turn_of_the_parts_has_sums_of_its_own() {
+        let ms = Duration::from_millis;
+        let mut t = Turn::default();
+        assert!(t.then(0, 0, ms(16), String::new).is_none());
+        assert!(t.then(0, 5, ms(16), || "a, b".into()).is_none(), "there was none before it");
+        assert_eq!((t.stamp, t.frames, t.on.as_str()), (5, 0, "a, b"));
+        // Three frames of it, one of them a menu. The last is told of when the next turn settles already, and the frames after that are nobody's.
+        assert!(t.then(5, 5, ms(16), || unreachable!()).is_none());
+        assert!(t.then(5, 5, ms(300), || unreachable!()).is_none());
+        assert!(t.then(5, 0, ms(16), || unreachable!()).is_none());
+        assert!(t.then(0, 0, ms(16), || unreachable!()).is_none());
+        assert_eq!((t.frames, t.took, t.long), (3, ms(332), 1));
+        t.sums.lands(0, &[100, 300, 350], &[7, 8], &[2, 1]);
+        t.sums.lands(1, &[0, 40], &[7], &[1]);
+        let over = t.then(0, 6, ms(16), || "c".into()).expect("turn 4 is over");
+        assert_eq!((t.stamp, t.frames, t.on.as_str(), t.sums.kinds.len()), (6, 0, "c", 0));
+        let names = HashMap::from([(7, "pass [lighting | cs | gi/probes]".to_owned()), (8, "our own: DLSS".to_owned())]);
+        assert_eq!(over.said(&names, 100.0, Some([3 << 30, 8 << 30, 5 << 20])), concat!(
+            "the card's time in turn 4 (on: a, b): 3 frames in 332.0 ms, 1 long, 0 lists too late; 3072 of 8192 MiB on the card, 5 beside it;",
+            " graphics 2.500 ms of 2.500 in 1 lists; compute 0.400 ms of 0.400 in 1 lists;",
+            " ## g 2.0000 1 2 pass [lighting | cs | gi/probes] ## g 0.5000 1 1 our own: DLSS ## c 0.4000 1 1 pass [lighting | cs | gi/probes]"
+        ));
+        // Without the card's memory, and with a kind nobody named.
+        t.sums.lands(0, &[0, 10], &[9], &[1]);
+        let next = t.then(6, 7, ms(20), String::new).expect("turn 5 is over");
+        assert_eq!(
+            next.said(&names, 100.0, None),
+            "the card's time in turn 5 (on: c): 1 frames in 20.0 ms, 0 long, 0 lists too late; graphics 0.100 ms of 0.100 in 1 lists; compute 0.000 ms of 0.000 in 0 lists; ## g 0.1000 1 1 ?"
+        );
+    }
+
+    /// Off without its word, and without the clock for all frames.
+    #[test]
+    fn the_turns_have_no_sums_of_their_own_by_themselves() {
+        if ["XIAOHU_NATIVE_PC_PARTS_CARD", "XIAOHU_NATIVE_PC_RENDER_TIMES"].iter().all(|name| std::env::var_os(name).is_none()) {
+            assert!(!by_turn());
+            assert_eq!(turn(Some(3), Duration::from_millis(16), || unreachable!()), None);
+        }
     }
 
     #[test]

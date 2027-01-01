@@ -442,6 +442,9 @@ impl Submission {
                         self.stands_between(&mut g, "a wait for another queue", &self.counts.between);
                     }
                     self.flush(which, &mut g);
+                    if which == 0 {
+                        super::gaps::waits_for_a_queue();
+                    }
                     labels::went("waits", which, address, value);
                     self.signals.wait(&card.queue, address, value);
                     self.signals.comes_behind(which, address, value);
@@ -622,8 +625,14 @@ impl Submission {
         // (What these lists read is there.)
         porter::everything();
         // (If that fails the device is gone, and the next call says it.)
-        let _ = self.mapper.before(queue);
+        if self.mapper.before(queue).unwrap_or(false) && which == 0 {
+            super::gaps::waits_for_memory();
+        }
         if which == 0 {
+            // (Its lists are the last of those that ran since the last signal.)
+            if let Some((first, _, _)) = g.ran.len().checked_sub(g.group.len()).and_then(|n| g.ran.get(n)) {
+                super::gaps::called(queue, *first);
+            }
             super::lead::sent(g.signalled + 1);
             super::stages::sent(g.signalled + 1);
             super::hold::lists_sent(g.signalled + 1, g.group.len());

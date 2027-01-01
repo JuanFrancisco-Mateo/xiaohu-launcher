@@ -87,6 +87,17 @@ pub enum RowKind {
     Slider(Knob),
 }
 
+/// What a row of the first page has beside its name and under it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Front {
+    /// The technical word, small beside the name.
+    pub tech: String,
+    /// What one gains and what one gives up, in one sentence.
+    pub says: String,
+    /// It belongs to the row above it: lower, and set in.
+    pub under: bool,
+}
+
 /// How many marks a bar has.
 pub const MARKS: usize = 6;
 
@@ -188,6 +199,8 @@ pub struct Question {
 
 /// Before a note that warns: it stands in orange, before the help.
 pub const WARNS: &str = "!\t";
+/// Before a heading that is no section's name but a line of its own, as wide as the list ([`WARNS`]: the same in orange).
+pub const SAYS: &str = "i\t";
 
 /// What the box shows.
 #[allow(dead_code, reason = "some of it was for another look")]
@@ -246,6 +259,11 @@ pub struct MenuView {
     pub see: u8,
     /// The text's own scale (1 the reference).
     pub text: f32,
+    /// On the first page, one for each of `rows`; else empty.
+    pub front: Vec<Front>,
+    /// A line on each of `values` while one is chosen (or none), and the one marked as the best, with the mark's word.
+    pub explain: Vec<String>,
+    pub best: Option<(usize, String)>,
     /// The QUICK tab: its first `quick` settings drawn as cards, three a line, over the list.
     pub quick: usize,
     /// The search box right of the title: the words typed (none: closed, `search_hint` shown).
@@ -328,6 +346,8 @@ pub enum Hit {
     /// The bar of a row, and where on it (0 to `u16::MAX`).
     Slide { row: usize, at: u16 },
     Answer(bool),
+    /// A value of the list that is open over the rows (Enter opened it).
+    Value(usize),
     Bar(BarSpot),
     Entry(usize),
     OffMenu,
@@ -348,6 +368,9 @@ pub(super) struct Hits {
     /// The rows with a bar: where a press takes it, and the bar itself from its left end to its right one (x, from the box's left).
     pub(super) slides: Vec<(usize, [u32; 4], [u32; 2])>,
     pub(super) answers: Vec<(bool, [u32; 4])>,
+    /// The values of the list that is open over the rows, and the box they are in.
+    pub(super) values: Vec<(usize, [u32; 4])>,
+    pub(super) values_box: Option<[u32; 4]>,
     /// The list: its tab, first row, rows in all and rows shown ([`painted_list`]).
     pub(super) list: (usize, usize, usize, usize),
     /// The action bar's places, the open menu's entries (by line) and the menu's panel.
@@ -409,6 +432,10 @@ impl Hits {
         if !h.answers.is_empty() {
             // The question takes every click while it stands.
             return None;
+        }
+        // The values lie over the rows: a click on them is not one on the row behind.
+        if h.values_box.is_some_and(|all| inside(all, at)) {
+            return h.values.iter().find(|(_, r)| inside(*r, at)).map(|(n, _)| Hit::Value(*n));
         }
         // An open menu sits over the list and takes its clicks first; its trigger still
         // answers (a second click closes it, another trigger's opens that one instead), and
@@ -493,6 +520,23 @@ fn laid(v: &MenuView, width: u32, height: u32) -> Option<(f32, Geo)> {
 #[cfg(test)]
 mod slide_tests {
     use super::*;
+
+    #[test]
+    fn a_click_on_an_open_list_of_values_is_not_one_on_the_row_behind_it() {
+        let mut hits = Hits {
+            rows: vec![(4, [0, 0, 500, 30], None, None), (5, [0, 30, 500, 60], None, None)],
+            values: vec![(0, [300, 35, 490, 59])],
+            values_box: Some([300, 30, 490, 64]),
+            ..Hits::default()
+        };
+        assert_eq!(hits.hit((400, 40)), Some(Hit::Value(0)));
+        assert_eq!(hits.hit((400, 31)), None, "its edge is no value, and no row");
+        let behind = Some(Hit::Row { row: 5, back: false, tag: false });
+        assert_eq!(hits.hit((100, 40)), behind, "beside it the rows are there");
+        hits.values.clear();
+        hits.values_box = None;
+        assert_eq!(hits.hit((400, 40)), behind);
+    }
 
     #[test]
     fn a_press_on_a_bar_says_where_and_beside_it_the_row() {

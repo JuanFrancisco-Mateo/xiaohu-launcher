@@ -14,9 +14,25 @@
 //! 2. A texture barrier with `LayoutBefore = D3D12_BARRIER_LAYOUT_UNDEFINED`, `AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS`,
 //!    `Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD` into the incoming target's layout so hardware compression/fast-clear
 //!    metadata is validly initialized.
-use std::collections::HashSet;
+//!
+//! **Not for players yet** (1 Jan 2027). Its one run in the game (an RTX 4070, 3440x1440) shared nothing: such a card has the title's
+//! compute on a queue of its own, and then it is not ready ([`AliasPool::is_ready`], which says so now). What is still open:
+//!
+//! * Who owns a heap is decided while a list is recorded (`layouts.rs`), and the engine records its lists side by side and runs them in
+//!   an order of its own. A list that only reads a target may find another as the owner, because a later list was recorded first, and
+//!   then discards what it is about to read. The engine's own barriers say where a target begins with nothing (`LayoutBefore` undefined);
+//!   going by those would need no order. Whether it says so of every target of its pool is what `=watch` counts.
+//! * Nobody calls [`AliasPool::note_conflict`] but a test.
+//!
+//! What was closed on that day: a heap took every target that shared a page with any of its members, so two that share none, and which
+//! the console does have at the same time, could come to lie in one; now a target must share a page with each member
+//! ([`shares_with_all`]). And a heap stayed for good after its last target had gone; now it goes with it.
+//!
+//! `XIAOHU_NATIVE_TARGET_ALIASING=watch` shares nothing and changes no picture. The textures' line says what the targets of the engine's
+//! pool would take if they shared by that rule ([`could_share`]), and of how many the engine itself says where they begin and end.
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -45,12 +61,160 @@ pub(crate) fn enabled() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on(SWITCH);
+        // (`watch` is no word for "on": nothing shares then.)
+        let on = !watches() && xiaohu_native_core::switch::on(SWITCH);
         if on {
             tracing::info!("PC renderer: placed-heap aliasing for non-overlapping render targets is on ({SWITCH}=1)");
         }
         on
     })
+}
+
+fn is_watch(said: Option<&str>) -> bool {
+    said.is_some_and(|said| said.trim().eq_ignore_ascii_case("watch"))
+}
+
+/// `XIAOHU_NATIVE_TARGET_ALIASING=watch`: nothing shares memory and no picture changes. The engine's barriers are counted ([`said`]), and the textures' line
+/// says what sharing would come to ([`watch_line`]).
+pub(crate) fn watches() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = is_watch(std::env::var(SWITCH).ok().as_deref());
+        if on {
+            tracing::info!("PC renderer: what the targets of the engine's pool could share is watched, and nothing shares any memory ({SWITCH}=watch)");
+        }
+        on
+    })
+}
+
+/// What the engine's own barriers said of each of its textures while watched: how many there were, in how many what was in it before is nothing
+/// (`LayoutBefore` undefined: it begins there), in how many what is in it from there on is nothing (`LayoutAfter` undefined: it ends there), whether the last
+/// of them was such an end, and the frame of the last.
+static SAID: OnceLock<Mutex<HashMap<usize, [u32; 5]>>> = OnceLock::new();
+
+/// So many frames after the engine ended a target, with nothing done to it since, it is counted as holding nothing by the engine's own word.
+const ENDED_FOR: u32 = 300;
+
+/// A barrier of the engine's for the texture of `object` in frame `now`, while [`watches`].
+pub(crate) fn said(object: usize, begins: bool, ends: bool, now: u32) {
+    let mut all = SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let of = all.entry(object).or_default();
+    *of = [of[0].saturating_add(1), of[1].saturating_add(u32::from(begins)), of[2].saturating_add(u32::from(ends)), u32::from(ends), now];
+}
+
+/// One of the engine's targets for [`watch_line`].
+pub(crate) struct Watched {
+    pub(crate) object: usize,
+    /// Its bytes on the card.
+    pub(crate) bytes: u64,
+    /// The frame in which something was last done with it.
+    pub(crate) last: u32,
+    /// It may share where sharing is on: one level, one slice, one plane, nothing beside it.
+    pub(crate) may: bool,
+    /// The pages of the engine's pool behind it, rising.
+    pub(crate) pages: Box<[u64]>,
+}
+
+/// Whether two rising lists of pages have one in common.
+fn share_a_page(a: &[u64], b: &[u64]) -> bool {
+    let (Some(&a_last), Some(&b_last)) = (a.last(), b.last()) else { return false };
+    if a[0] > b_last || b[0] > a_last {
+        return false;
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    false
+}
+
+/// Whether a target with these pages of the engine's pool (rising) shares one with each of `members`: the console has none of them at the same time as it.
+/// Sharing one with some of them is not enough: two that share none may both hold a picture there.
+pub(super) fn shares_with_all(members: &[Box<[u64]>], pages: &[u64]) -> bool {
+    !members.is_empty() && members.iter().all(|member| share_a_page(member, pages))
+}
+
+/// Whether a target of `candidate_bytes` may lie in a heap of `heap_bytes`: large enough to be worth it, no larger than the heap, and the heap no more than
+/// [`MAX_WASTE_RATIO`] times its size.
+pub(super) fn fits(heap_bytes: u64, candidate_bytes: u64) -> bool {
+    candidate_bytes >= MIN_ALIAS_BYTES && candidate_bytes <= heap_bytes && heap_bytes <= candidate_bytes.saturating_mul(MAX_WASTE_RATIO)
+}
+
+/// What sharing would come to. `all`: targets, each with its bytes on the card and the pages of the engine's pool behind it, rising. The largest first, each
+/// goes into the first heap it [`fits`] and with all of whose members it shares a page ([`shares_with_all`]), else it has a heap of its own. How many found a
+/// heap that was there, the bytes of all that were looked at, and the bytes of the heaps.
+pub(super) fn could_share(all: &[(u64, &[u64])]) -> [u64; 3] {
+    let mut order: Vec<usize> = (0..all.len()).filter(|&n| all[n].0 >= MIN_ALIAS_BYTES && !all[n].1.is_empty()).collect();
+    order.sort_by_key(|&n| std::cmp::Reverse(all[n].0));
+    let mut heaps: Vec<(u64, Vec<usize>)> = Vec::new();
+    let mut joined = 0u64;
+    for &n in &order {
+        let (bytes, pages) = all[n];
+        match heaps.iter().position(|(heap, members)| fits(*heap, bytes) && members.iter().all(|&m| share_a_page(all[m].1, pages))) {
+            Some(at) => {
+                heaps[at].1.push(n);
+                joined += 1;
+            }
+            None => heaps.push((bytes, vec![n])),
+        }
+    }
+    [joined, order.iter().map(|&n| all[n].0).sum(), heaps.iter().map(|(heap, _)| *heap).sum()]
+}
+
+/// For the textures' line while [`watches`]: `all` are the targets in the engine's pool that are drawn into, `now` is the frame.
+///
+/// * What those that may share would take by [`could_share`].
+/// * Of how many of all of them the engine's barriers say where they begin with nothing and where they end: where it says so of every one, a target can be
+///   given its heap exactly where the engine begins it, in whatever order lists are recorded.
+/// * How many the engine ended at last, [`ENDED_FOR`] frames ago or more, with nothing done to them since: by its own word they hold nothing, which is more
+///   than an address written over or a page taken says.
+pub(crate) fn watch_line(all: &[Watched], now: u32) -> String {
+    let worth: Vec<&Watched> = all.iter().filter(|w| w.bytes >= MIN_ALIAS_BYTES && !w.pages.is_empty()).collect();
+    let may: Vec<(u64, &[u64])> = worth.iter().filter(|w| w.may).map(|w| (w.bytes, &w.pages[..])).collect();
+    let [joined, card, heaps] = could_share(&may);
+    let heard = SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let (mut begun, mut ended, mut over, mut counts) = ([0u64; 2], [0u64; 2], [0u64; 2], [0u64; 3]);
+    for w in &worth {
+        let Some(of) = heard.get(&w.object) else { continue };
+        counts.iter_mut().zip(of).for_each(|(sum, n)| *sum += u64::from(*n));
+        if of[1] != 0 {
+            begun = [begun[0] + 1, begun[1] + w.bytes];
+        }
+        if of[2] != 0 {
+            ended = [ended[0] + 1, ended[1] + w.bytes];
+        }
+        if is_over(of[3] != 0, of[4], w.last, now) {
+            over = [over[0] + 1, over[1] + w.bytes];
+        }
+    }
+    format!(
+        "; sharing watched: {} targets of the engine's pool with {} MiB on the card could lie in {} MiB, {joined} of them in the heap of others that share pages of the pool with it one and all ({} MiB less); of {} targets there with {} MiB the engine's barriers say of {} ({} MiB) where they begin with nothing and of {} ({} MiB) where they end, {} and {} times in {} barriers; {} with {} MiB it ended {ENDED_FOR} frames ago or more and nothing was done with them since ({SWITCH}=watch)",
+        may.len(),
+        card >> 20,
+        heaps >> 20,
+        card.saturating_sub(heaps) >> 20,
+        worth.len(),
+        worth.iter().map(|w| w.bytes).sum::<u64>() >> 20,
+        begun[0],
+        begun[1] >> 20,
+        ended[0],
+        ended[1] >> 20,
+        counts[1],
+        counts[2],
+        counts[0],
+        over[0],
+        over[1] >> 20,
+    )
+}
+
+/// Whether a target holds nothing by the engine's own word: the last it said of it, in frame `said`, was that it ends (`ended`); nothing was done with it
+/// since (`last`: when something was at last); and that is [`ENDED_FOR`] frames ago.
+fn is_over(ended: bool, said: u32, last: u32, now: u32) -> bool {
+    ended && last <= said && now.saturating_sub(said) >= ENDED_FOR
 }
 
 /// Whether `device` supports `D3D12_RESOURCE_HEAP_TIER_2` (required to freely alias RT/DS and UAV textures in one heap).
@@ -125,23 +289,11 @@ pub(crate) fn activation_barriers(resource: usize, near: Near, to: Layout) -> (D
 }
 
 struct Entry {
-    slot: Arc<Slot>,
-    /// Union of console pool page numbers of textures placed in this heap.
-    pages: HashSet<u64>,
-    /// Live texture count placed in this heap (for accounting).
-    members: u32,
-}
-
-/// Pure matching check: returns true if `candidate_pages` shares at least one console physical page with `existing_pages`
-/// and `candidate_bytes` fits inside `heap_bytes` without excessive slack.
-pub(super) fn pages_overlap_and_fit(existing_pages: &HashSet<u64>, candidate_pages: &[u64], heap_bytes: u64, candidate_bytes: u64) -> bool {
-    if candidate_pages.is_empty() || candidate_bytes < MIN_ALIAS_BYTES || candidate_bytes > heap_bytes {
-        return false;
-    }
-    if heap_bytes > candidate_bytes.saturating_mul(MAX_WASTE_RATIO) {
-        return false;
-    }
-    candidate_pages.iter().any(|p| existing_pages.contains(p))
+    /// The heap, for as long as a texture placed in it is there: it goes with the last of them.
+    slot: Weak<Slot>,
+    heap_bytes: u64,
+    /// The console pool page numbers of each texture that was ever placed in this heap, rising. (One that went stays in the list: it only keeps others out.)
+    members: Vec<Box<[u64]>>,
 }
 
 /// Pool of placed aliasing heaps for non-overlapping render targets.
@@ -171,7 +323,21 @@ impl AliasPool {
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        self.tier2 && enabled() && crate::engine::threads::one_queue()
+        if !enabled() {
+            return false;
+        }
+        let one = crate::engine::threads::one_queue();
+        if !(self.tier2 && one) {
+            // (Asked when a texture is made, so behind the start, where the queues are chosen. Without this word a run shows "0 aliased" and no reason.)
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| {
+                tracing::warn!(
+                    "PC renderer: {SWITCH}=1 shares nothing here: heaps of tier 2: {}, the title's compute beside its draws on one queue: {one} (XIAOHU_NATIVE_SECOND_QUEUE=0 has it so)",
+                    self.tier2
+                );
+            });
+        }
+        self.tier2 && one
     }
 
     /// Marks `object` as non-aliasable after a runtime overlap conflict.
@@ -209,16 +375,19 @@ impl AliasPool {
         }
         let align = info.Alignment.max(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
 
-        // Try to find an existing heap whose console pages overlap this target and whose size fits.
+        // Try to find an existing heap whose size fits and each of whose members shares console pages with this target.
         let existing = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let found = entries
-                .iter_mut()
-                .find(|e| pages_overlap_and_fit(&e.pages, pages, e.slot.heap_bytes, req_bytes) && e.slot.heap_bytes.is_multiple_of(align));
-            found.map(|e| {
-                e.pages.extend(pages.iter().copied());
-                e.members += 1;
-                e.slot.clone()
+            // (A heap whose last texture went is gone with it.)
+            entries.retain(|e| e.slot.strong_count() != 0);
+            entries.iter_mut().find_map(|e| {
+                if !(fits(e.heap_bytes, req_bytes) && e.heap_bytes.is_multiple_of(align) && shares_with_all(&e.members, pages)) {
+                    return None;
+                }
+                // (None: its last texture goes just now.)
+                let slot = e.slot.upgrade()?;
+                e.members.push(pages.into());
+                Some(slot)
             })
         };
 
@@ -244,7 +413,7 @@ impl AliasPool {
                 card::stays(device, &heap, false);
                 let slot = Arc::new(Slot { _heap: heap, heap_bytes, active_id: AtomicU32::new(0), switches: AtomicU64::new(0) });
                 let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                entries.push(Entry { slot: slot.clone(), pages: pages.iter().copied().collect(), members: 1 });
+                entries.push(Entry { slot: Arc::downgrade(&slot), heap_bytes, members: vec![pages.into()] });
                 self.heaps_created.fetch_add(1, Relaxed);
                 (slot, false)
             }
@@ -292,7 +461,7 @@ impl AliasPool {
         let aliased = self.aliased_targets.load(Relaxed);
         let saved = self.saved_bytes.load(Relaxed);
         let conflicts = self.conflicts.load(Relaxed);
-        let switches: u64 = self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.slot.switches.load(Relaxed)).sum();
+        let switches: u64 = self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|e| e.slot.upgrade()).map(|slot| slot.switches.load(Relaxed)).sum();
         format!(
             "; target aliasing: {aliased} aliased into {heaps} heaps ({} MiB saved, {switches} switches, {conflicts} conflicts; {SWITCH}=1)",
             saved >> 20
@@ -314,16 +483,66 @@ mod tests {
         if std::env::var_os(SWITCH).is_none() {
             assert!(!enabled());
         }
-        let existing: HashSet<u64> = [10, 11, 12, 13].into_iter().collect();
+        let existing: Vec<Box<[u64]>> = vec![[10, 11, 12, 13].into()];
         // Overlapping pages within 2x heap size match.
-        assert!(pages_overlap_and_fit(&existing, &[12, 13, 14], 8 << 20, 6 << 20));
-        // Disjoint pages do not match.
-        assert!(!pages_overlap_and_fit(&existing, &[20, 21], 8 << 20, 6 << 20));
+        assert!(shares_with_all(&existing, &[12, 13, 14]) && fits(8 << 20, 6 << 20));
+        // Disjoint pages do not match, nor do none, nor does a heap without a member.
+        assert!(!shares_with_all(&existing, &[20, 21]) && !shares_with_all(&existing, &[]) && !shares_with_all(&[], &[10]));
         // Candidate larger than heap does not fit.
-        assert!(!pages_overlap_and_fit(&existing, &[10, 11], 8 << 20, 10 << 20));
+        assert!(!fits(8 << 20, 10 << 20));
         // Candidate smaller than MIN_ALIAS_BYTES or > 2x smaller than heap does not alias.
-        assert!(!pages_overlap_and_fit(&existing, &[10], 8 << 20, 1 << 20));
-        assert!(!pages_overlap_and_fit(&existing, &[10], 16 << 20, 4 << 20));
+        assert!(!fits(8 << 20, 1 << 20) && !fits(16 << 20, 4 << 20));
+    }
+
+    /// A target goes into a heap only if the console has it at the same time as none of those in it: it shares a page with each of them, and not with
+    /// some of them alone.
+    #[test]
+    fn a_heap_takes_only_what_shares_a_page_with_each_member() {
+        // The first has pages 1 to 100, the second 50 to 150: they share. A third with 120 to 200 shares with the second alone.
+        let (first, second, third): (Box<[u64]>, Box<[u64]>, Box<[u64]>) = ((1..=100).collect(), (50..=150).collect(), (120..=200).collect());
+        assert!(share_a_page(&first, &second) && share_a_page(&second, &third) && !share_a_page(&first, &third));
+        assert!(shares_with_all(&[first.clone()], &second));
+        assert!(!shares_with_all(&[first.clone(), second.clone()], &third), "the first and the third may both hold a picture");
+        assert!(shares_with_all(&[second.clone()], &third));
+        // Pages that only touch at their ends, and lists that lie in one another's range without a page in common.
+        assert!(share_a_page(&[1, 5, 9], &[9, 12]) && !share_a_page(&[1, 5, 9], &[2, 6, 8]) && !share_a_page(&[], &[1]));
+    }
+
+    /// What `=watch` reckons: the largest first, each into the first heap it fits and shares a page with every member of.
+    #[test]
+    fn what_could_share_is_reckoned_two_by_two() {
+        const MIB: u64 = 1 << 20;
+        let (first, second, third): (Vec<u64>, Vec<u64>, Vec<u64>) = ((1..=100).collect(), (50..=150).collect(), (120..=200).collect());
+        // 8, 6 and 5 MiB: the second lies in the first's heap, the third cannot (it shares no page with the first) and has its own: 13 of 19 MiB.
+        let (first, second, third) = (first.as_slice(), second.as_slice(), third.as_slice());
+        assert_eq!(could_share(&[(8 * MIB, first), (6 * MIB, second), (5 * MIB, third)]), [1, 19 * MIB, 13 * MIB]);
+        // In another order the same: the largest is looked at first.
+        assert_eq!(could_share(&[(5 * MIB, third), (6 * MIB, second), (8 * MIB, first)]), [1, 19 * MIB, 13 * MIB]);
+        // All on the same pages: one heap, as large as the largest. One of less than half the heap's size has its own, a small one and one without pages are not looked at.
+        let same: Vec<u64> = (10..40).collect();
+        let (pages, none): (&[u64], &[u64]) = (same.as_slice(), &[]);
+        assert_eq!(could_share(&[(8 * MIB, pages), (8 * MIB, pages), (4 * MIB, pages)]), [2, 20 * MIB, 8 * MIB]);
+        assert_eq!(could_share(&[(8 * MIB, pages), (3 * MIB, pages), (MIB, pages), (8 * MIB, none)]), [0, 11 * MIB, 11 * MIB]);
+        assert_eq!(could_share(&[]), [0, 0, 0]);
+        // The word that watches is no word for "on".
+        assert!(is_watch(Some(" Watch ")) && !is_watch(Some("1")) && !is_watch(None));
+        // The line for the log: two of 8 MiB on the same pages that may share and one with levels that may not. Of the first the engine said twice where
+        // it begins and, in frame 40, where it ends.
+        let pages: Box<[u64]> = same.clone().into();
+        // (Objects no other test names: the count is one for the whole process.)
+        let (one, other, third) = (usize::MAX - 7, usize::MAX - 8, usize::MAX - 9);
+        said(one, true, false, 10);
+        said(one, true, false, 30);
+        said(one, false, true, 40);
+        let watched = |object, last, may| Watched { object, bytes: 8 * MIB, last, may, pages: pages.clone() };
+        let all = [watched(one, 40, true), watched(other, 0, true), watched(third, 0, false)];
+        let line = watch_line(&all, 40 + ENDED_FOR);
+        assert!(line.contains("2 targets of the engine's pool with 16 MiB on the card could lie in 8 MiB, 1 of them") && line.contains("(8 MiB less)"), "{line}");
+        assert!(line.contains("of 3 targets there with 24 MiB the engine's barriers say of 1 (8 MiB) where they begin with nothing and of 1 (8 MiB) where they end, 2 and 1 times in 3 barriers"), "{line}");
+        assert!(line.contains("; 1 with 8 MiB it ended 300 frames ago or more and nothing was done with them since"), "{line}");
+        // Not yet that long ago, or something was done with it behind the engine's word, or the last word was another: it is not over.
+        assert!(is_over(true, 40, 40, 40 + ENDED_FOR) && !is_over(true, 40, 40, 39 + ENDED_FOR) && !is_over(true, 40, 41, 999) && !is_over(false, 40, 40, 999));
+        assert!(watch_line(&all, 39 + ENDED_FOR).contains("; 0 with 0 MiB it ended"));
     }
 
     /// Real GPU D3D12 Debug Layer test: aliases two color render targets (RGBA8 and RGBA16F) and a D32_FLOAT depth target

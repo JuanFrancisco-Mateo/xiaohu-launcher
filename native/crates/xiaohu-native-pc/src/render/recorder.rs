@@ -40,6 +40,7 @@ use super::crash;
 use super::defer;
 use super::layouts::{Bound, Layout, Range, Tracker};
 use super::listing;
+use super::history_rest::{self, Step};
 use super::many;
 use super::mirror_rest::{self, Mirror};
 use super::pipelines::{Made, Rectangles};
@@ -51,7 +52,10 @@ use super::records::{Says, Words};
 use super::resources::{self, Name, What};
 use super::scribe::{self, Desk};
 use super::slow;
+use super::smoke_light;
+use super::sun_chequered;
 use super::space::{Space, Wants};
+use super::tables_rest;
 use super::targets::Targets;
 use super::unbound::Unbound;
 use super::room_left::{Limit, Short};
@@ -63,7 +67,7 @@ use super::views::{asked_for, BLOCK, Blocks, Mapped, NULL, RawView, SYSTEM, TITL
 use crate::d3d::err;
 use crate::engine::gap::{self, Did};
 use crate::engine::parts::{
-    COMPUTE_WAITS, CUTOUT_SHADOWS_NEAR, DISCARDS, EMPTY_DISPATCH, EMPTY_MESH, EXACT_WAITS, FEWER_LOCKS, ONE_WAIT, POST_REST, SAME_VIEWS, SKY_REST, TEXTURE_WAITS, fast_stage_on, fast_tables_on,
+    BACKDROP_NEAR, COMPUTE_WAITS, CUTOUT_SHADOWS_NEAR, DISCARDS, EMPTY_DISPATCH, EMPTY_MESH, EXACT_WAITS, FEWER_LOCKS, ONE_WAIT, POST_REST, SAME_VIEWS, TEXTURE_WAITS, TWIN_ANEW, WRITTEN_NAMED, fast_stage_on, fast_tables_on,
 };
 use crate::title::get;
 
@@ -329,6 +333,10 @@ counts! {
     handed,
     /// Copies of depth to where shaders write it that were left out, because the engine writes it anew.
     anew,
+    /// Planes of depth with a stencil that were not copied there or back, because both sides were the same (`TWIN_PLANES`).
+    alike,
+    /// Textures shaders were to write that stayed at home for a whole list, as nothing in it could write them (`WRITTEN_LATE`).
+    stayed,
     draws,
     dispatches,
     indirect,
@@ -594,15 +602,11 @@ impl Renderer {
         gap::booked("the textures");
         self.views.hangs.store(hangs, Relaxed);
         self.views.frame();
-        if self.views.samplers_need_sync() {
-            let mut synced = None;
-            let _ = self.lists.still(&mut || {
-                synced = self.views.sync_sampler_parts();
-            });
-            if let Some([written, of]) = synced
-                && written != 0
-            {
-                tracing::debug!("PC renderer: samplers updated for live parts: {written} of {of}");
+        if let Some([written, of]) = self.views.turn_samplers() {
+            // (In the log a few times: whoever reads what a part is worth sees there that its turns did something.)
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            if TOLD.fetch_add(1, Relaxed) < 8 {
+                tracing::info!("PC renderer: a part that changes samplers turned: {written} of {of} are others now");
             }
         }
         gap::booked("the views");
@@ -683,12 +687,14 @@ impl Renderer {
             n(&self.pieces.most),
             n(&self.pieces.over),
         ) + &format!(
-            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy, {} without one)",
+            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy, {} without one, {} planes of depth not, as both sides were the same, {} stayed at home for a list)",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
             n(&c.handed),
-            n(&c.anew)
+            n(&c.anew),
+            n(&c.alike),
+            n(&c.stayed)
         ) + &super::ngx_memory::line().map_or(String::new(), |line| format!("; {line}"))
     }
 }
@@ -768,6 +774,31 @@ pub(super) fn written_to_home_reads(layouts: [u32; 2]) -> bool {
     const DIRECT_SRV: u32 = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32;
     const UNDEFINED: u32 = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
     layouts[0] == WRITTEN && matches!(layouts[1], SRV | COPY_SRC | DIRECT_READ | DIRECT_SRV | UNDEFINED)
+}
+
+/// What a program may write of textures through one view it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MayWrite {
+    Nothing,
+    /// The texture of this object of the engine's, if it is one.
+    Of(usize),
+    /// Nobody can say: any.
+    Any,
+}
+
+/// What a program may write through a view that says this. `by_word`: it takes the view by its place in the heap; else it has a register for writing for it.
+///
+/// `named` ([`WRITTEN_NAMED`]): of memory without an object, a view of a buffer writes no texture, and nor does one for reading alone that is taken by its place:
+/// what the card finds there is a view for reading, for our slot is made by the same word (`Views::describe`), and through such a one nothing can be written.
+/// Without `named` each of those may be any, as before. A view for reading of an object of the engine's counts as written either way.
+fn may_write(says: Option<&Says>, by_word: bool, named: bool) -> MayWrite {
+    match says {
+        Some(Says::Unordered { resource, .. } | Says::Shader { resource, .. }) => MayWrite::Of(resource.object),
+        Some(Says::Constant { .. }) => MayWrite::Nothing,
+        Some(Says::Placed { unordered, resource, .. }) if named && (resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 || by_word && !*unordered) => MayWrite::Nothing,
+        // (Memory without an object, or nothing that can be read.)
+        Some(Says::Placed { .. }) | None => MayWrite::Any,
+    }
 }
 
 /// Whether a draw waits for what dispatches wrote although the engine does not say so. One dispatch writes which windows far away are to be seen,
@@ -1128,6 +1159,8 @@ pub(crate) struct Recorder {
     sets: [Set; 2],
     tables: [[Table; 4]; 2],
     stamps: u64,
+    /// Which heap of samplers the open list has set ([`Views::heaps_now`]).
+    samplers: usize,
     fixed: Fixed,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     targets: Targets,
@@ -1188,6 +1221,8 @@ pub(crate) struct Recorder {
     depth_override: Option<(usize, u64, u32)>,
     /// See [`turn_of_hits`].
     hits: u32,
+    /// The last dispatch was the beginning of a sort that rests ([`Recorder::sorts_nothing`]).
+    no_sort: bool,
 }
 
 /// Where the program of an object is kept in [`Recorder::program_cache`]. (`XIAOHU_NATIVE_PC_MORE_PROGRAMS=0`: in 16 places, as before.)
@@ -1223,6 +1258,12 @@ use transfer::{Asking, Queries, Uploads};
 mod structures;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
+/// By what lies over each place, in the same picture.
+#[path = "cover.rs"]
+mod cover;
+/// How far the lamps' shadow masks have work.
+#[path = "lamp_squares.rs"]
+pub(in crate::render) mod lamp_squares;
 use estimate::{Estimate, Role};
 
 /// Recorders made so far.
@@ -1252,6 +1293,7 @@ impl Recorder {
             sets: Default::default(),
             tables: Default::default(),
             stamps: 0,
+            samplers: 0,
             fixed: Fixed::default(),
             vertices: Vec::new(),
             state: 0,
@@ -1286,6 +1328,7 @@ impl Recorder {
             depth_state: None,
             depth_override: None,
             hits: 0,
+            no_sort: false,
         })
     }
 
@@ -1338,6 +1381,8 @@ impl Recorder {
         self.tally.entered += c.entered;
         self.tally.handed += c.handed;
         self.tally.anew += c.anew;
+        self.tally.alike += c.alike;
+        self.tally.stayed += c.stayed;
         self.r.counts.take(&mut self.tally);
     }
 
@@ -1428,8 +1473,10 @@ impl Recorder {
                 self.began = r.lists.since(&open);
                 self.number = listing::number();
                 open.name = self.number;
+                let (heaps, samplers) = r.views.heaps_now();
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
-                unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
+                unsafe { open.list.SetDescriptorHeaps(&heaps) };
+                self.samplers = samplers;
                 if !self.compute_queue {
                     work::begins(&open);
                 }
@@ -1539,6 +1586,7 @@ impl Recorder {
             super::slow::hang_close(close_began.elapsed());
             if let Err(e) = closed {
                 r.why(&format!("a list that does not close: {e}"));
+                self.tracker.nothing_is_alike();
                 if self.compute_queue {
                     crate::engine::threads_async::stops("a list for a compute queue did not close");
                 }
@@ -1569,6 +1617,7 @@ impl Recorder {
         if !unsafe { self.begin() } {
             return false;
         }
+        self.tracker.writes_nothing_of_the_engines();
         textures.iter().for_each(|t| self.tracker.open(t));
         // (Libraries of others want the driver's list.)
         self.without_scribe();
@@ -1692,8 +1741,15 @@ impl Recorder {
                     let (known, left_written) = self.texture_barrier_step(layouts, object, sub);
                     // (`UNDEFINED`: what was in it before, or what is in it from here on, is nothing. Without that word it may still be wanted.)
                     let nothing = |layout: u32| layout == u32::MAX;
-                    if (anew && nothing(layouts[0]) && layouts[1] == WRITTEN || layouts[0] == WRITTEN && nothing(layouts[1])) && DISCARDS.on() {
-                        self.written_anew(object, sub);
+                    // (`XIAOHU_NATIVE_TARGET_ALIASING=watch`: where the engine itself says that a texture begins or ends.)
+                    if super::alias::watches() {
+                        super::alias::said(object, nothing(layouts[0]), nothing(layouts[1]), super::frame_now());
+                    }
+                    if anew && nothing(layouts[0]) && layouts[1] == WRITTEN || layouts[0] == WRITTEN && nothing(layouts[1]) {
+                        let all = DISCARDS.on();
+                        if all || TWIN_ANEW.on() {
+                            self.written_anew(object, sub, all);
+                        }
                     }
                     // What a copy or shaders wrote, without a change of our layout to wait for it.
                     // (Of the rest the usual form waits for nothing: [`TEXTURE_WAITS`].)
@@ -1753,6 +1809,15 @@ impl Recorder {
         self.state = 0;
     }
 
+    /// The next command writes bytes of buffers alone (a copy of bytes, an answer of a query or a clock): with `WRITTEN_LATE`, what shaders write of
+    /// textures stays at home for it (`Tracker::writes_late` in `layouts.rs`).
+    pub(super) fn writes_bytes_alone(&mut self) {
+        if self.tracker.owes_late() {
+            self.tracker.writes(Some(&[]));
+        }
+        self.tracker.writes_no_plane();
+    }
+
     /// What comes waits for a copy just recorded.
     fn waits_for_copies(&mut self) {
         if self.exact() { self.tracker.wait(Wait::COPIED) } else { self.tracker.memory() }
@@ -1784,11 +1849,11 @@ impl Recorder {
         (true, left_written)
     }
 
-    /// What was in a part that shaders write from here on is not needed any more, as the engine says.
-    fn written_anew(&mut self, object: usize, sub: [u32; 6]) {
+    /// What was in a part that shaders write from here on is not needed any more, as the engine says. (`all`: see [`Tracker::anew_of`].)
+    fn written_anew(&mut self, object: usize, sub: [u32; 6], all: bool) {
         // (Behind [`Self::texture_barrier`], which made it if it was not there.)
         if let Some(tex) = self.r.textures.get(object) {
-            self.tracker.anew(&tex, Range::of_barrier(sub, &tex));
+            self.tracker.anew_of(&tex, Range::of_barrier(sub, &tex), all);
         }
     }
 
@@ -1898,6 +1963,20 @@ impl Recorder {
                     super::hudless::capture_before_draw(&r.device, &list, &first.tex.resource, first.tex.id, hashes, colours, views[8] != 0);
                 }
             }
+            // (With `WRITTEN_LATE` what shaders write is at home still: a draw without views that shaders write through leaves it there. With `WRITTEN_NAMED` one
+            // with such views is asked which textures they are of, behind [`Self::arguments`] as a dispatch is.)
+            if self.tracker.owes_late() {
+                if made.plan.writes_no_texture() {
+                    self.tracker.writes(Some(&[]));
+                } else if WRITTEN_NAMED.on() {
+                    let these = self.written_by(Pipe::Graphics, &made.plan, true);
+                    self.tracker.writes(these.as_deref());
+                }
+            }
+            if self.tracker.watches_planes() {
+                let these = if made.plan.writes_no_texture() { Some(Vec::new()) } else { self.planes_written_by(Pipe::Graphics, &made.plan) };
+                self.tracker.writes_planes(these);
+            }
             self.tracker.emit_said(&list);
             if exact_rt {
                 super::rays::before_trace_barrier(&list);
@@ -1928,6 +2007,10 @@ impl Recorder {
             }
             if !drawn {
                 return;
+            }
+            // (Also while it is held off: else each turn of the part would begin with the half second it wants the radar to be alone.)
+            if BACKDROP_NEAR.on() || BACKDROP_NEAR.is_in_place() {
+                self.backdrop_drew();
             }
             if super::hudless::wanted()
                 && self.hashes() == super::hudless::ACES_HDR
@@ -2014,22 +2097,51 @@ impl Recorder {
         }
     }
 
-    /// The textures the dispatch that was just put together may write, by their numbers. What it takes by a place in the view heap counts too: whether it reads
-    /// or writes there only it knows. `None`: that cannot be said, so it may be any.
+    /// The textures the draw or dispatch that was just put together may write, by their numbers. What it takes by a place in the view heap counts too: whether it
+    /// reads or writes there only it knows. `None`: that cannot be said, so it may be any. `named`: as in [`may_write`].
     ///
     /// # Safety
     /// As [`Self::says`].
-    unsafe fn written_by(&mut self, pipe: Pipe, plan: &Plan) -> Option<Vec<u32>> {
+    unsafe fn written_by(&mut self, pipe: Pipe, plan: &Plan, named: bool) -> Option<Vec<u32>> {
         // (The table over the whole heap some of NVIDIA's forms have is for reading alone, `rootsig.rs`: nothing is written by way of it.)
-        let views = plan.stages.iter().flat_map(|s| &s.uavs).flat_map(|run| &run.views).map(|(_, v)| (v.slot, v.entry));
+        let views = plan.stages.iter().flat_map(|s| &s.uavs).flat_map(|run| &run.views).map(|(_, v)| (v.slot, v.entry, false));
         let mut these = Vec::new();
-        for (slot, entry) in views.chain(plan.slot_entries.iter().copied()) {
+        for (slot, entry, by_word) in views.chain(plan.slot_entries.iter().map(|&(slot, entry)| (slot, entry, true))) {
             // SAFETY: the caller's.
-            match unsafe { self.says(pipe, slot, entry) } {
-                Some(Says::Unordered { resource, .. } | Says::Shader { resource, .. }) => these.extend(self.r.textures.get(resource.object).map(|t| t.id)),
-                Some(Says::Constant { .. }) => {}
-                // (Memory without an object, or nothing that can be read.)
-                Some(Says::Placed { .. }) | None => return None,
+            let says = unsafe { self.says(pipe, slot, entry) };
+            match may_write(says.as_ref(), by_word, named) {
+                MayWrite::Of(object) => these.extend(self.r.textures.get(object).map(|t| t.id)),
+                MayWrite::Nothing => {}
+                MayWrite::Any => return None,
+            }
+        }
+        Some(these)
+    }
+
+    /// Of the depth textures whose twins programs write, those the draw or dispatch that was just put together may write, and which of their planes (one bit for
+    /// each). As [`Self::written_by`] goes it: what is taken by a place in the heap counts too, and `None` is any. A view for writing names its plane, and our slot
+    /// shows the twin of that one plane (`Tex::viewed`); what cannot be told apart counts as both.
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    unsafe fn planes_written_by(&mut self, pipe: Pipe, plan: &Plan) -> Option<Vec<(u32, u8)>> {
+        const BOTH: u8 = 0b11;
+        let views = plan.stages.iter().flat_map(|s| &s.uavs).flat_map(|run| &run.views).map(|(_, v)| (v.slot, v.entry, false));
+        let mut these = Vec::new();
+        for (slot, entry, by_word) in views.chain(plan.slot_entries.iter().map(|&(slot, entry)| (slot, entry, true))) {
+            // SAFETY: the caller's.
+            let says = unsafe { self.says(pipe, slot, entry) };
+            match may_write(says.as_ref(), by_word, true) {
+                MayWrite::Of(object) => {
+                    let Some(tex) = self.r.textures.get(object).filter(|t| t.twins()[0].is_some()) else { continue };
+                    let plane = match &says {
+                        Some(Says::Unordered { desc, .. }) => tex.view(desc.as_ref(), true).map(|(_, part)| part.plane),
+                        _ => None,
+                    };
+                    these.push((tex.id, plane.filter(|p| *p < 2).map_or(BOTH, |p| 1 << p)));
+                }
+                MayWrite::Nothing => {}
+                MayWrite::Any => return None,
             }
         }
         Some(these)
@@ -2100,6 +2212,29 @@ impl Recorder {
         self.ctx
     }
 
+    /// Whether this dispatch goes before a sort of a light cache's hits, of which there are none ([`super::light::before_sorts`]): by how long a list it writes, and what empties
+    /// the counts by having come right behind that.
+    ///
+    /// # Safety
+    /// Behind [`Self::arguments`] for it; the context's thread.
+    #[inline]
+    unsafe fn sorts_nothing(&mut self, pipe: Pipe) -> bool {
+        use super::light::{Before, DISPATCHES, ONLY_HITS, before_sorts};
+        let begun = std::mem::take(&mut self.no_sort);
+        let Some(it) = self.program.as_ref().and_then(|(_, p)| before_sorts(p.title)) else { return false };
+        if it == Before::Empties {
+            return begun;
+        }
+        // SAFETY: the caller's: the records are bound now.
+        unsafe {
+            let Some(roots) = pipe.roots(self.ctx) else { return false };
+            let Some(table) = roots.table_at(DISPATCHES.0) else { return false };
+            let record = self.cell(1, table, DISPATCHES.1).record;
+            self.no_sort = record != 0 && self.r.views.bytes_shown(record).is_some_and(|(_, bytes)| bytes == ONLY_HITS);
+        }
+        self.no_sort
+    }
+
     /// Records a dispatch with the state in the context; `indirect`: the card reads the numbers of groups at a title address.
     ///
     /// # Safety
@@ -2150,6 +2285,12 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (the light rests)", None, None, None);
                 return;
             }
+            let history = self.hashes()[0].and_then(history_rest::of).filter(|_| history_rest::rests());
+            if history == Some(Step::Depths) {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (nobody asks what was hidden)", None, None, None);
+                return;
+            }
             let fog = self.hashes()[0].and_then(fog_rest::of);
             let fog_does = if fog.is_some() { fog_rest::chosen() } else { Chosen::Runs };
             if fog == Some(Fog::Marches) && fog_does == Chosen::Rests {
@@ -2157,22 +2298,23 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (the fog rests)", None, None, None);
                 return;
             }
-            if (POST_REST.on() || SKY_REST.on())
+            if POST_REST.on()
                 && !crate::script_watch::cutscene_plays()
                 && super::purpose::rest_window(r.space.frames())
+                && super::purpose::post_compute_rests(self.program.as_ref().map_or("", |(_, p)| p.title), crate::engine::order::phase())
             {
-                let phase = crate::engine::order::phase();
-                let title = self.program.as_ref().map_or("", |(_, p)| p.title);
-                if POST_REST.on() && super::purpose::post_compute_rests(title, phase) {
-                    r.counts.left_out.fetch_add(1, Relaxed);
-                    self.write_down(pipe, "LEFT OUT (post rests)", None, None, None);
-                    return;
-                }
-                if SKY_REST.on() && super::purpose::sky_compute_rests(title, phase) {
-                    r.counts.left_out.fetch_add(1, Relaxed);
-                    self.write_down(pipe, "LEFT OUT (sky prepass rests)", None, None, None);
-                    return;
-                }
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (post rests)", None, None, None);
+                return;
+            }
+            // (Every program of the sky's is told, also one that will run: what a frame asks for says whether the next one may rest.)
+            if crate::engine::sky_rest::watches()
+                && super::purpose::is_of_the_sky(self.program.as_ref().map_or("", |(_, p)| p.title), crate::engine::order::phase())
+                && crate::engine::sky_rest::leaves_out(r.space.frames(), self.hashes()[0].unwrap_or(0), indirect.is_none().then_some(groups))
+            {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (the sky rests)", None, None, None);
+                return;
             }
             let mirror = self.hashes()[0].and_then(mirror_rest::of);
             let mirrors_rest = mirror.is_some() && mirror_rest::rests();
@@ -2254,12 +2396,24 @@ impl Recorder {
                     self.tracker.memory();
                 }
             }
-            // (Only lists for a compute queue ever owe something.)
+            // (Lists for a compute queue owe something, and with `WRITTEN_LATE` those for the graphics queue.)
             if self.tracker.owes() {
-                let these = self.written_by(pipe, &made.plan);
+                // (On a compute queue as ever.)
+                let named = self.tracker.owes_late() && WRITTEN_NAMED.on();
+                let these = self.written_by(pipe, &made.plan, named);
                 self.tracker.writes(these.as_deref());
             }
+            if self.tracker.watches_planes() {
+                let these = self.planes_written_by(pipe, &made.plan);
+                self.tracker.writes_planes(these);
+            }
             self.tracker.emit_said(&list);
+            if self.sorts_nothing(pipe) {
+                self.worked = true;
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (no hits to sort)", None, None, None);
+                return;
+            }
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 self.reflect_nothing(&list, pipe);
@@ -2268,9 +2422,40 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (no rays)", None, None, None);
                 return;
             }
+            // (If its picture is not found, the engine's program runs: nothing was touched yet.)
+            if history == Some(Step::Mask) && self.was_hidden_nowhere(&list, pipe) {
+                self.worked = true;
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (nothing was hidden)", None, None, None);
+                return;
+            }
+            // (Behind the barriers, which stay: whoever reads the table waits as ever, and by them it is known whether somebody else wrote it.)
+            if indirect.is_none() && pipe == Pipe::Compute && self.hashes()[0] == Some(tables_rest::SAME) && tables_rest::rests() && self.table_is_there(pipe, &made.plan) {
+                self.worked = true;
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (the table is there)", None, None, None);
+                return;
+            }
             let held = role == Some(Role::Air) && self.hold_air(&list, pipe);
             if held {
                 // (Ours went between: what comes is the engine's again, for the clock too.)
+                if clock::running().is_some() {
+                    let names = self.program.as_ref().map(|(_, p)| format!("{} {}", p.names(), p.title)).unwrap_or_default();
+                    self.timed(object as u64, || names.trim_end().to_owned());
+                }
+                if !self.arguments(&list, pipe, made, 0) {
+                    self.worked = true;
+                    r.counts.left_out.fetch_add(1, Relaxed);
+                    self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
+                    return;
+                }
+            }
+            let reach = match self.hashes()[0].and_then(lamp_squares::of) {
+                Some(which) if indirect.is_none() => self.reach_of_squares(&list, pipe, &made.plan, which, groups),
+                _ => None,
+            };
+            if reach.is_some() {
+                // (As above: ours went between.)
                 if clock::running().is_some() {
                     let names = self.program.as_ref().map(|(_, p)| format!("{} {}", p.names(), p.title)).unwrap_or_default();
                     self.timed(object as u64, || names.trim_end().to_owned());
@@ -2290,6 +2475,14 @@ impl Recorder {
             if rest == Some(Rest::Again) {
                 self.lights_again(&list, made, rests);
             }
+            if self.hashes()[0].is_some_and(|hash| super::grass_depth::of(hash, r.space.frames())) {
+                use super::grass_depth::{JOBS, RECORDS};
+                let [jobs, records] = [JOBS, RECORDS].map(|(slot, entry)| self.bytes_said(pipe, slot, entry).map(|(at, _)| at));
+                super::grass_depth::look(jobs, records, |place| r.views.tex_id(place));
+            }
+            if let Some(ours) = self.hashes()[0].and_then(sun_chequered::of) {
+                self.suns_tiles_by_hand(&list, made, ours);
+            }
             if let Some((_, ours)) = &shown {
                 self.mirrors_again(&list, ours);
             }
@@ -2299,7 +2492,10 @@ impl Recorder {
             }
             let cost = if indirect.is_none() { super::call_cost::begins() } else { 0 };
             match indirect {
-                None => list.Dispatch(groups[0], groups[1], groups[2]),
+                None => match reach {
+                    Some((numbers, at)) => list.ExecuteIndirect(&r.signatures[2], 1, numbers, at, None, 0),
+                    None => list.Dispatch(groups[0], groups[1], groups[2]),
+                },
                 Some(address) => {
                     if !self.indirect(&list, 2, address) {
                         return;
@@ -2427,6 +2623,10 @@ impl Recorder {
 
     /// Sees to it that memory stands behind bytes named by an address alone, and that it is known they are needed.
     fn reach(&self, who: &'static str, address: u64, len: u64) {
+        // (Vertices that rest come back before anything names them: `rests`.)
+        if self.r.space.rests.reached(address, len) {
+            super::buffers::wakes(&self.r.space, address, len);
+        }
         if address != 0 && !self.r.space.known(address, len) {
             if let Err(why) = self.r.space.show(address, len, Wants::Always(who)) {
                 self.r.why_of(&format!("an address without memory: {}", why.split(" at ").next().unwrap_or(&why)), || why.clone());
@@ -2815,7 +3015,12 @@ impl Recorder {
                 list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: from, MaxDepth: to }]);
             }
             let [x, y, w, h, ..] = viewport.map(f32::from_bits);
-            let scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
+            let mut scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
+            if BACKDROP_NEAR.on()
+                && let Some(near) = self.backdrop_near()
+            {
+                scissor = super::backdrop::within(scissor, near);
+            }
             if self.fixed.scissor != Some(scissor) {
                 self.fixed.scissor = Some(scissor);
                 let [left, top, right, bottom] = scissor;
@@ -3016,6 +3221,10 @@ impl Recorder {
         if n == 1 {
             // SAFETY: the caller's; tables for this compute dispatch are up to date.
             unsafe { self.check_reflection_depth(&roots) };
+            if self.hashes()[0].is_some_and(smoke_light::of) {
+                // SAFETY: the same.
+                unsafe { self.lights_smoke(&roots) };
+            }
         }
         // SAFETY: the caller's; the tables are up to date.
         if unsafe { self.asks_too_early(n, &roots, &made.plan) } {
@@ -3304,6 +3513,29 @@ impl Recorder {
         }
     }
 
+    /// The rays of the bounced light on glass and smoke get the light caches' constants where nobody bound them ([`smoke_light`]).
+    ///
+    /// # Safety
+    /// The caller's; the tables for this dispatch were just brought up to date.
+    unsafe fn lights_smoke(&mut self, roots: &Roots) {
+        let (slot, entry) = smoke_light::CONSTANTS;
+        let Some(i) = roots.table_at(slot) else { return };
+        // (A ready table of the engine's has them, and is not ours to change.)
+        if self.tables[1][i].run != NONE {
+            return;
+        }
+        let Some(record) = self.tables[1][i].cells.get(entry as usize).map(|c| c.record) else { return };
+        // SAFETY: a record the engine wrote for this dispatch, or one that stands for nothing.
+        let words = (record != 0).then(|| unsafe { get::<Words>(record as usize) });
+        if let Some(record) = smoke_light::stands_in(words.as_ref(), self.r.space.frames()) {
+            let table = &mut self.tables[1][i];
+            table.cells[entry as usize] = Cell { record, known: false, ..EMPTY };
+            table.words.clear();
+            // (For this dispatch alone: the next one's table is put together anew.)
+            table.dirty = true;
+        }
+    }
+
     /// The entry of a table, looked up.
     unsafe fn cell(&mut self, n: usize, i: usize, entry: u32) -> Cell {
         if n == 1
@@ -3366,6 +3598,10 @@ impl Recorder {
         match bytes {
             Some((address, len)) => {
                 let address = r.space.title_address(address);
+                // (Vertices that rest may still be known here for some frames: they come back first, `rests`.)
+                if r.space.rests.reached(address, len) {
+                    super::buffers::wakes(&r.space, address, len);
+                }
                 let (short, va) = match r.space.known_bytes(address, len) {
                     Some((va, short)) => (if short != 0 { short_word(short) } else { 0 }, va),
                     None => {
@@ -3980,7 +4216,7 @@ impl Recorder {
                 if s.slot != 0xff {
                     r.why("samplers out of a table");
                 }
-                self.set(list, n, s.param, Kind::Views, r.views.sampler_card(s.first).ptr);
+                self.set(list, n, s.param, Kind::Views, r.views.sampler_card(self.samplers, s.first).ptr);
             }
             let Some(w) = &stage.words else { return };
             let mut words = [0u32; 64];
@@ -4003,9 +4239,9 @@ impl Recorder {
                     Source::QuadMask => quad,
                     Source::RawShifts => shifts,
                     Source::Frames => r.space.frames() as u32,
-                    Source::Closer => super::nvidia::closer(),
+                    Source::Closer => super::nvidia::closer_for(self.hashes()[0]),
                     Source::PlantsNear => super::nvidia::plants_near(),
-                    Source::Vote => super::nvidia::votes(),
+                    Source::Vote => super::nvidia::votes_for_a_draw(),
                     Source::Strands => super::hair::strands(),
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));

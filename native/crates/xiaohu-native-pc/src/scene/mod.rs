@@ -715,6 +715,9 @@ impl Scene {
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
                         Step::Measure(name, ms) => {
+                            if let Some(bench) = &self.bench {
+                                bench.begins(ms);
+                            }
                             let glide = self.camera.zip(self.glide.take());
                             self.doing = Doing::Measure {
                                 name,

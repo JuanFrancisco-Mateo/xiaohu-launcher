@@ -74,6 +74,19 @@ fn without_dlss(lacks: Option<(crate::render::Lack, String)>) -> Option<String> 
 
 /// Once, when everything is in place.
 pub(crate) fn begins() {
+    // (Told whatever the notices of the start are set to: the player's own choice is another one now.)
+    if let Some((head, text)) = crate::settings::tries::notice() {
+        crate::panels::notice(head, text);
+    }
+    // (And that it has something on that nobody chose.)
+    if let Some((head, text)) = crate::panels::extra_fps_notice() {
+        crate::panels::notice(head, text);
+    }
+    // (And that Reflex was turned off: it is said this once.)
+    if crate::settings::reflex_went_off() {
+        use xiaohu_native_core::i18n::text;
+        crate::panels::notice(text("setting.reflex.label"), text("notice.reflex_off"));
+    }
     if !crate::rows::advice() {
         return;
     }

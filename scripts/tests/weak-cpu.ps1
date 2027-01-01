@@ -179,7 +179,7 @@ function Get-LaunchReadings { throw 'not read here' }
     # ---- 4. The words ----
     & $clear
     $holes = { param([string]$Text) (@([regex]::Matches($Text, '\{\d\}') | ForEach-Object { $_.Value } | Sort-Object) -join ' ') }
-    foreach ($tag in 'en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru', 'it') {
+    foreach ($tag in 'en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru', 'it', 'cs') {
         $words = ([IO.File]::ReadAllText((Join-Path $tree "locales\$tag.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
         $bad = @(foreach ($k in $CpuEnglish.Keys) {
                 $w = [string]$words."launcher.cpu.$k"

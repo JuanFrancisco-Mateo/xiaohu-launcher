@@ -13,7 +13,7 @@
 # xiaohu-native is told the place by XIAOHU_NATIVE_TEXTURES_AHEAD_DIR, and always makes the folder textures-ahead of its own in it.
 
 # One-line release switch: $false = no choice is shown, and a place chosen before is not looked at.
-$script:PreparedPlaceOffered = $false
+$script:PreparedPlaceOffered = $true
 
 $script:PreparedRoot = 'xiaohu-prepared'
 $script:PreparedAtKey = 'prepared_at'
@@ -56,7 +56,7 @@ function Get-PreparedPc {
 # Whose folder that is: Pc and Mark, or $null for one that is none of ours.
 function Read-PreparedMark([string]$Place) {
     try {
-        $file = Join-Path $Place 'pc.txt'
+        $file = [IO.Path]::Combine($Place, 'pc.txt')   # (Join-Path complains where the drive is gone)
         if (-not [IO.File]::Exists($file) -or (New-Object IO.FileInfo($file)).Length -gt 200) { return $null }
         $lines = [IO.File]::ReadAllLines($file)
         if ($lines.Count -lt 2 -or $lines[0] -notmatch '^[0-9a-f]{16}$' -or $lines[1] -notmatch '^[0-9a-f]{8}$') { return $null }

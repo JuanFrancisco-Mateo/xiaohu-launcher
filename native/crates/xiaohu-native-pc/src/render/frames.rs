@@ -107,6 +107,11 @@ pub(crate) fn screen_shows(hertz: u32) {
     SCREEN.store(if hertz > 1 { hertz } else { 0 }, Relaxed);
 }
 
+/// The screen's rate, once somebody has said it.
+pub(crate) fn screen() -> Option<u32> {
+    Some(SCREEN.load(Relaxed)).filter(|&hertz| hertz > 0)
+}
+
 /// Fewer frames where the finished ones, generated ones too, would be more than the screen shows (`stay_under_screen`).
 pub(crate) fn keep_under_screen(on: bool) {
     UNDER_SCREEN.store(on, Relaxed);
@@ -217,6 +222,7 @@ pub(super) fn ends(draws: u64) {
         super::defer::frame(world);
     }
     super::awake::frame(of_it);
+    crate::settings::tries::frame(world);
     crate::engine::car_detail::frame(of_it);
 }
 

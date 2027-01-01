@@ -148,6 +148,8 @@ const OWN_ON_RADEON: [u64; 6] = [
 static RADV: AtomicBool = AtomicBool::new(false);
 /// The renderer's card, driver and switch (`XIAOHU_NATIVE_FAST_SUN_ALPHA=1`) allow [`SUN_ON_NVIDIA`].
 static SUN: AtomicBool = AtomicBool::new(false);
+/// The card and its driver allow programs of ours for the sun's tiles at all ([`sun_holds`]), whatever the switches say.
+static SUN_HOLDS: AtomicBool = AtomicBool::new(false);
 
 fn sun_asked() -> bool {
     xiaohu_native_core::switch::on(super::faster_rays::SUN) || super::faster_rays::asks(super::faster_rays::SUN)
@@ -158,11 +160,18 @@ pub(super) fn sun_is_fast() -> bool {
     SUN.load(Relaxed)
 }
 
+/// Whether the card is NVIDIA's on Windows, with a driver that makes the sun's programs right, once the card is known. ([`super::sun_chequered`] goes by it.)
+pub(super) fn sun_driver_is_right() -> bool {
+    SUN_HOLDS.load(Relaxed)
+}
+
 /// Says what the renderer draws with: the maker of its card, its name, its driver's version as Windows counts it, and whether this is Wine. Before the
 /// first program is asked for.
 pub(super) fn drawn_with(vendor: u32, name: &str, driver: u64, wine: bool) {
     RADV.store(is_radv(vendor, wine), Relaxed);
-    let sun = sun_asked() && sun_holds(vendor, name, driver, wine);
+    let holds = sun_holds(vendor, name, driver, wine);
+    SUN_HOLDS.store(holds, Relaxed);
+    let sun = sun_asked() && holds;
     SUN.store(sun, Relaxed);
     if is_radv(vendor, wine) {
         tracing::info!("PC renderer: an AMD card under Wine: the animation graphs' program is our own");
@@ -263,6 +272,8 @@ fn among(all: impl IntoIterator<Item = &'static (u64, &'static [&'static [u8]])>
     forms.iter().copied().find(|new| declared(new).as_ref() == Some(&there) && (traces(code) || !traces(new)))
 }
 
+#[cfg(test)]
+mod chequered;
 #[cfg(test)]
 mod leaves;
 #[cfg(test)]

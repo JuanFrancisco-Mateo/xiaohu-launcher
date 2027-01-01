@@ -4,6 +4,8 @@ Read this page first when something goes wrong. Every tip below matches how Xiao
 
 Press **F1** (or **F10**, or **View + Menu** on a controller) in-game to open the settings menu. Press **F9** to see frame rate, frame generation, and memory use. If you are not sure what is wrong, run **`REPORT.cmd`** first and read its top **What we found** lines.
 
+**Since 4.3.1 the launcher looks different.** Where this page names one of its old pages (**Play** with the modes, **This PC**, **Settings**), you find that page under **Settings > Advanced**; the search there knows the old names too. Your saves and the game folder are under **Settings** as well. The launcher as it was opens under **Settings > Advanced > The old launcher**.
+
 ---
 
 ## It stutters
@@ -12,6 +14,14 @@ Press **F1** (or **F10**, or **View + Menu** on a controller) in-game to open th
 - **Other programs using the graphics card:** Browsers, recording tools, overlays, and other 3D apps take part of your card's memory budget. Going past Windows' card budget causes heavy hitches and drops frame rate (in one logged session, from about 29 fps down to about 21 fps). Close those apps first. On 8 GB cards, use **Mode 7 (LOW SPEC)** or lower **Texture Detail** in **F1**.
 - **Shaders still being built:** Compiling new shaders during play causes hitches on a first start, after a driver update, or after a Xiaohu update that changes shaders. Run **`PREPARE-SHADERS.cmd`** (or click **Prepare shaders** in `Xiaohu-Launcher.cmd`) once to build common shaders ahead of time, or play for a few minutes until new areas stop compiling. Keep both the game and `%LOCALAPPDATA%\victory\cache` on an SSD, not a hard drive.
 - **Game window not in front:** With frame generation on, another window on top stops generated frames. Click back into the game window.
+
+---
+
+## First steps
+
+With a new download the launcher opens the page **Before you play** with three steps: **Prepare shaders**, **Tune my PC** and **Play**. You can skip a step, or press **Not now**; they do not come again by themselves then.
+
+Tune my PC measures in a saved game. If you have none yet, play until the game has saved once: the launcher then offers it one more time. In the game it is always under **F1 > Tune my PC**. (The row "Tune for this PC" in the launcher's settings belongs to the old Classic engine.)
 
 ---
 
@@ -193,6 +203,11 @@ The game uses Windows spatial audio on your default playback device. Virtual aud
 For mouse capture, keybinds, PlayStation icons, and DualSense triggers, see [Controls, Mouse & Keyboard, DualSense & Mods](controls-and-input.md).
 
 ---
+
+## ReShade and the DLSS5 NR add-on (experimental, not tried by us)
+
+By reading our program ReShade should load with the Native engine, in the folder of `nxiaohu.exe`. Nobody here has tried it. What to switch off first, the steps and how to take
+it out again: [ReShade and the DLSS5 NR add-on](reshade.md). If the game stopped starting after you put it in, rename `dxgi.dll` in `target\native\native`.
 
 ## Camera suite (experimental, Classic engine)
 

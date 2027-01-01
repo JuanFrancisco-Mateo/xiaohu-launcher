@@ -52,6 +52,7 @@ mod signs;
 mod sdl;
 mod seat;
 mod stadia;
+pub mod sticks;
 pub mod strength;
 mod touchpad;
 pub mod truekeys;
@@ -211,6 +212,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     strength::sync(|key| xiaohu_natives.get(key).cloned());
     strength::bind(|key| xiaohu_natives.get(key).cloned());
     ways::sync(|key| xiaohu_natives.get(key).cloned());
+    sticks::sync(|key| xiaohu_natives.get(key).cloned());
     dualsense::begin();
     actions::bind(|key| xiaohu_natives.get(key).cloned());
     pads::start(xiaohu_natives.get("pad_buttons").map(String::as_str));

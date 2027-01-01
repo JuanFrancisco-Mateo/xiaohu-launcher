@@ -3,7 +3,7 @@
 //! menu has beyond Classic's is drawn in the same way: the search, the switch for all settings, the buttons over the foot with their menus.
 //!
 //! Sizes are Classic's units: 1120 x 826 for the box, one a texel at 1080 lines.
-use super::dmenu::{ActionBar, BarLine, BarMenu, BarSpot, EntryLook, Hit, Hits, Knob, Mark, MenuRow, MenuView, RowKind, Tone, WARNS};
+use super::dmenu::{ActionBar, BarLine, BarMenu, BarSpot, EntryLook, Hit, Hits, Knob, Mark, MenuRow, MenuView, RowKind, SAYS, Tone, WARNS};
 use crate::panels::brand::canvas::*;
 use crate::panels::brand::font::{Weight, measure_proportional};
 use crate::panels::brand::pen::{Ink, NONE, Pen, Rgb, solid};
@@ -16,6 +16,10 @@ const STRIP_H: f32 = 26.0;
 /// A row's height, and how many there are in the box.
 const ROW_H: f32 = 29.5;
 pub(super) const ROWS: usize = 16;
+/// A row of the first page, which has its sentence on a second line, and one that belongs to the row above it. (Nine of the one and one of the other are as high
+/// as the list.)
+const FRONT_H: f32 = 49.0;
+const UNDER_H: f32 = 28.0;
 /// A button's height, and what is between two; an entry of its menu.
 const BUTTON_H: f32 = 30.0;
 const GAP: f32 = 8.0;
@@ -169,6 +173,10 @@ fn tab_bar(p: &mut Pen, v: &MenuView, g: &Geo, hits: &mut Hits) {
     let small = (12.0 * k).round().max(8.0) as u32;
     let mut ends = [p.at(16.0), p.at(g.w - 16.0)];
     for (right, key, to) in [(false, &v.prev_key, (open + n - 1) % n), (true, &v.next_key, (open + 1) % n)] {
+        // (The first page stands alone.)
+        if n == 1 {
+            break;
+        }
         let wide = measure_hint_pill(key, small, true, k, p.cjk);
         let x = if right { ends[1] - wide } else { ends[0] };
         let middle = p.at(y);
@@ -319,24 +327,41 @@ fn mark(of: Mark) -> Rgb {
     }
 }
 
+/// The lines that are shown from `first` on: each with its upper edge and its height. (A column has no room for the first page's second lines: there all are
+/// alike.)
+fn places(v: &MenuView, g: &Geo, first: usize) -> Vec<(usize, f32, f32)> {
+    let mut top = g.list_top();
+    let mut all = Vec::new();
+    for (i, row) in v.rows.iter().enumerate().skip(first).take(g.rows) {
+        let high = match v.front.get(i) {
+            Some(front) if !g.dock && !matches!(row, MenuRow::Heading(_)) => if front.under { UNDER_H } else { FRONT_H },
+            _ => ROW_H,
+        };
+        all.push((i, top, high));
+        top += high;
+    }
+    all
+}
+
 fn list(p: &mut Pen, v: &MenuView, g: &Geo, hits: &mut Hits) {
     let total = v.rows.len();
     let picked_at = Some(v.picked).filter(|&i| i < total);
     let first = super::dmenu::list_top(v.top, picked_at, total, g.rows);
     hits.list = (v.tab, first, total, g.rows);
     let ([left, right], top) = (g.rows_at, g.list_top());
-    for (slot, (i, row)) in v.rows.iter().enumerate().skip(first).take(g.rows).enumerate() {
-        let y0 = top + slot as f32 * ROW_H;
-        let y = y0 + ROW_H / 2.0;
-        match row {
+    let places = places(v, g, first);
+    for (slot, &(i, y0, high)) in places.iter().enumerate() {
+        let y = y0 + high / 2.0;
+        match &v.rows[i] {
             MenuRow::Heading(name) => heading(p, v, g, name, i, [y0, y], hits),
             _ if i == 1 && v.presets.as_ref().is_some_and(|(_, names)| !names.is_empty()) => presets(p, v, g, i, [y0, y], hits),
             _ => {
                 let clean = |next: &MenuRow| matches!(next, MenuRow::Heading(_)) || i + 1 == v.picked;
-                if i != v.picked && slot + 1 < g.rows && v.rows.get(i + 1).is_some_and(|next| !clean(next)) {
-                    p.rule([left + 4.0, right - 4.0], y0 + ROW_H, ink::RULE_ROW);
+                let belongs = v.front.get(i + 1).is_some_and(|next| next.under);
+                if i != v.picked && slot + 1 < g.rows && !belongs && v.rows.get(i + 1).is_some_and(|next| !clean(next)) {
+                    p.rule([left + 4.0, right - 4.0], y0 + high, ink::RULE_ROW);
                 }
-                setting(p, v, g, i, [y0, y], hits);
+                setting(p, v, g, i, [y0, y, y0 + high], hits);
             }
         }
     }
@@ -348,13 +373,20 @@ fn list(p: &mut Pen, v: &MenuView, g: &Geo, hits: &mut Hits) {
     let from = y0 + (y1 - y0 - part) * first as f32 / total.saturating_sub(g.rows).max(1) as f32;
     p.round([x, from, x + 3.5, from + part], 1.75, ink::THUMB, 0.0, NONE);
     if let Some(chosen) = v.choosing {
-        values(p, v, g, chosen, first);
+        if let Some(&(_, y0, high)) = places.iter().find(|(i, ..)| *i == v.picked) {
+            values(p, v, g, chosen, [y0, y0 + high], hits);
+        }
     }
 }
 
 /// A section's name; over the presets with the button that finds settings by itself.
 fn heading(p: &mut Pen, v: &MenuView, g: &Geo, name: &str, i: usize, [y0, y]: [f32; 2], hits: &mut Hits) {
-    let [left, _] = g.rows_at;
+    let [left, right] = g.rows_at;
+    let line = name.strip_prefix(SAYS).map(|says| (says, ink::STRIP)).or_else(|| name.strip_prefix(WARNS).map(|says| (says, ink::WARN)));
+    if let Some((says, colour)) = line {
+        p.words(left + 6.0, y, says, 12.2, Weight::SemiBold, colour, right - 4.0);
+        return;
+    }
     p.round([left + 6.0, y - 6.5, left + 9.0, y + 6.5], 1.5, ink::AMBER, 0.0, NONE);
     p.words(left + 18.0, y, name, 12.2, Weight::Bold, ink::SECTION, g.value_at[0] - 8.0);
     if i == 0 && v.presets.is_some() {
@@ -393,12 +425,12 @@ fn presets(p: &mut Pen, v: &MenuView, g: &Geo, i: usize, [y0, y]: [f32; 2], hits
     }
 }
 
-fn setting(p: &mut Pen, v: &MenuView, g: &Geo, i: usize, [y0, y]: [f32; 2], hits: &mut Hits) {
+fn setting(p: &mut Pen, v: &MenuView, g: &Geo, i: usize, [y0, y, y1]: [f32; 3], hits: &mut Hits) {
     let MenuRow::Setting { label, value, tone, toggle, place, pending, dim, tags, kind, icon } = &v.rows[i] else { return };
     let (picked, dim) = (i == v.picked, *dim);
     let ([left, right], [from, to]) = (g.rows_at, g.value_at);
     if picked {
-        p.across([left, y0 + 1.0, right, y0 + ROW_H - 1.0], 6.0, ink::PICKED_LEFT, ink::PICKED_RIGHT, 1.15, ink::PICKED_EDGE);
+        p.across([left, y0 + 1.0, right, y1 - 1.0], 6.0, ink::PICKED_LEFT, ink::PICKED_RIGHT, 1.15, ink::PICKED_EDGE);
     }
     let weight = if picked { Weight::SemiBold } else { Weight::Regular };
     // The tags beside the value, from right to left, as long as the name keeps some room.
@@ -416,12 +448,33 @@ fn setting(p: &mut Pen, v: &MenuView, g: &Geo, i: usize, [y0, y]: [f32; 2], hits
         tagged = Some([start, tagged.map_or(end, |t| t[1])]);
         end = start - 6.0;
     }
-    p.sign(*icon, left + 18.0, y, 6.3, if picked { ink::ICON_PICKED } else { ink::ICON });
     let colour = if dim { ink::DIM } else if picked { ink::LABEL_PICKED } else { ink::LABEL };
     let star = if *pending { p.wide(" *", 14.2, Weight::Bold) } else { 0.0 };
-    let name = p.words(left + 36.0, y, label, 14.2, weight, colour, end - star - 4.0);
+    let front = v.front.get(i).filter(|_| !g.dock);
+    // Where the name begins, its middle and its size: alone in its line, over its sentence, or set in below the row it belongs to.
+    let (x, middle, size) = match front {
+        None => (left + 36.0, y, 14.2),
+        Some(front) if front.under => (left + 70.0, y, 13.4),
+        Some(_) => (left + 36.0, y0 + 16.5, 15.0),
+    };
+    if front.is_some_and(|front| front.under) {
+        p.round([left + 52.0, y - 9.0, left + 53.3, y + 1.3], 0.4, ink::EDGE, 0.0, NONE);
+        p.round([left + 52.0, y, left + 64.0, y + 1.3], 0.4, ink::EDGE, 0.0, NONE);
+    } else {
+        p.sign(*icon, left + 18.0, y, 6.3, if picked { ink::ICON_PICKED } else { ink::ICON });
+    }
+    let mut behind = x + p.words(x, middle, label, size, weight, colour, end - star - 4.0);
     if *pending {
-        p.words(left + 36.0 + name, y, " *", 14.2, Weight::Bold, ink::VALUE, end);
+        behind += p.words(behind, middle, " *", 14.2, Weight::Bold, ink::VALUE, end);
+    }
+    if let Some(front) = front {
+        let beside = if front.under { &front.says } else { &front.tech };
+        if !beside.is_empty() && behind + 40.0 < end {
+            p.words(behind + 9.0, middle, beside, 11.8, Weight::Regular, ink::KEY_DOES, end - 4.0);
+        }
+        if !front.under {
+            p.words(x, y0 + 34.5, &front.says, 12.2, Weight::Regular, ink::STRIP, end - 4.0);
+        }
     }
 
     let well = [from, y - 10.5, to, y + 10.5];
@@ -430,7 +483,7 @@ fn setting(p: &mut Pen, v: &MenuView, g: &Geo, i: usize, [y0, y]: [f32; 2], hits
     if let RowKind::Slider(knob) = kind {
         slider(p, i, [from, to], [y0, y], value, knob, picked, dim, hits);
         let tag = tagged.map(|[a, b]| (p.at(a) as u32, p.at(b) as u32));
-        hits.rows.push((i, p.place([left, y0, right, y0 + ROW_H]), None, tag));
+        hits.rows.push((i, p.place([left, y0, right, y1]), None, tag));
         return;
     }
     match toggle {
@@ -464,7 +517,7 @@ fn setting(p: &mut Pen, v: &MenuView, g: &Geo, i: usize, [y0, y]: [f32; 2], hits
         }
     }
     let tag = tagged.map(|[a, b]| (p.at(a) as u32, p.at(b) as u32));
-    hits.rows.push((i, p.place([left, y0, right, y0 + ROW_H]), back.map(|[a, b]| (a, b)), tag));
+    hits.rows.push((i, p.place([left, y0, right, y1]), back.map(|[a, b]| (a, b)), tag));
 }
 
 /// A value over the bar it is a place on: filled up to the knob, with a line at each mark.
@@ -492,33 +545,48 @@ fn slider(p: &mut Pen, i: usize, [from, to]: [f32; 2], [y0, y]: [f32; 2], value:
     hits.slides.push((i, p.place([from, y0, to, y0 + ROW_H]), bar));
 }
 
-/// The values one of which is being chosen, below the row's box or above it.
-fn values(p: &mut Pen, v: &MenuView, g: &Geo, chosen: usize, first: usize) {
-    const LINE: f32 = 24.0;
+/// The values one of which is being chosen, below the row's box or above it (`row`: the row's edges). Where each has a line that explains it, the list is as
+/// wide as that needs; a column has no room for them.
+fn values(p: &mut Pen, v: &MenuView, g: &Geo, chosen: usize, row: [f32; 2], hits: &mut Hits) {
     const MOST: usize = 9;
     let n = v.values.len().min(MOST);
-    if n == 0 || v.picked < first {
+    if n == 0 {
         return;
     }
+    let explained = !g.dock && v.explain.len() == v.values.len();
+    let line = if explained { 30.0 } else { 24.0 };
     let from = chosen.saturating_sub(n / 2).min(v.values.len() - n);
-    let row = g.list_top() + (v.picked - first) as f32 * ROW_H;
-    let high = n as f32 * LINE + 10.0;
-    let below = row + ROW_H + 2.0;
-    let y0 = if below + high <= g.about[1] { below } else { (row - high - 2.0).max(HEAD_H) };
-    let [x0, x1] = g.value_at;
+    let high = n as f32 * line + 10.0;
+    let below = row[1] + 2.0;
+    let y0 = if below + high <= g.about[1] { below } else { (row[0] - high - 2.0).max(HEAD_H) };
+    let [x0, x1] = if explained { [330.0, g.value_at[1]] } else { g.value_at };
+    let best = v.best.as_ref().filter(|_| explained);
+    let wide_best = best.map_or(0.0, |(_, word)| p.wide(word, 10.5, Weight::SemiBold) + 22.0);
+    // (The lines begin where the longest name ends.)
+    let named = |(k, (name, _)): (usize, &(String, bool))| p.wide(name, 13.5, Weight::SemiBold) + if best.is_some_and(|(at, _)| *at == k) { wide_best } else { 0.0 };
+    let lines_at = x0 + 28.0 + v.values.iter().enumerate().map(named).fold(60.0, f32::max) + 20.0;
     p.round([x0, y0, x1, y0 + high], 7.0, with(ink::GROUND, 250), 1.1, ink::PICKED_WELL);
+    hits.values_box = Some(p.place([x0, y0, x1, y0 + high]));
     for (slot, (name, now)) in v.values[from..from + n].iter().enumerate() {
-        let y = y0 + 5.0 + (slot as f32 + 0.5) * LINE;
+        let y = y0 + 5.0 + (slot as f32 + 0.5) * line;
+        hits.values.push((from + slot, p.place([x0, y - line / 2.0, x1, y + line / 2.0])));
         let picked = from + slot == chosen;
         if picked {
-            p.across([x0 + 5.0, y - LINE / 2.0 + 1.0, x1 - 5.0, y + LINE / 2.0 - 1.0], 4.5, ink::PICKED_LEFT, ink::PICKED_RIGHT, 1.0, ink::PICKED_EDGE);
+            p.across([x0 + 5.0, y - line / 2.0 + 1.0, x1 - 5.0, y + line / 2.0 - 1.0], 4.5, ink::PICKED_LEFT, ink::PICKED_RIGHT, 1.0, ink::PICKED_EDGE);
         }
         if *now {
             let (x, middle, k) = (p.at(x0 + 17.0), p.at(y), p.k);
             p.c.fill_circle(x, middle, 3.0 * k, ink::AMBER);
         }
         let (weight, colour) = if picked { (Weight::SemiBold, ink::CHOICE_PICKED) } else { (Weight::Regular, ink::CHOICE) };
-        p.words(x0 + 28.0, y, name, 13.5, weight, colour, x1 - 10.0);
+        let end = x0 + 28.0 + p.words(x0 + 28.0, y, name, 13.5, weight, colour, x1 - 10.0);
+        if let Some((_, word)) = best.filter(|(at, _)| *at == from + slot) {
+            p.round([end + 8.0, y - 8.0, end + wide_best - 2.0, y + 8.0], 3.5, ink::KEYCAP, 0.95, with(solid(ink::ON), 120));
+            p.words(end + 14.0, y, word, 10.5, Weight::SemiBold, ink::ON, end + wide_best);
+        }
+        if explained {
+            p.words(lines_at, y, &v.explain[from + slot], 12.4, Weight::Regular, ink::ABOUT, x1 - 12.0);
+        }
     }
 }
 

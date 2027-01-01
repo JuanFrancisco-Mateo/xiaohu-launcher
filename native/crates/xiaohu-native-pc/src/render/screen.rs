@@ -772,7 +772,12 @@ impl State {
             streamline::retire(why.clone());
         }
         super::lead::whole(marked);
+        super::gaps::whole();
         done?;
+        if super::delay::on() {
+            let air = self.front.as_ref().map_or(&self.air, |front| &front.air);
+            super::delay::shown(&air.fence, air.n);
+        }
         let between = if through { streamline::after_present() } else { by_intel };
         (0..between).for_each(|_| frames::given(true));
         frames::given(false);

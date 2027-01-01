@@ -14,6 +14,16 @@
 //!
 //! What it is told by its environment: `XIAOHU_NATIVE_GAME_DIR`, `XIAOHU_NATIVE_DATA_DIR`, `XIAOHU_NATIVE_CACHE_DIR`, `XIAOHU_NATIVE_HOME` (the
 //! logs), `XIAOHU_NATIVE_TEXTURES_AHEAD_DIR` (another place for what is prepared), and `XIAOHU_NATIVE_LISTS`, folders with lists of pipelines somebody else made, between `;`: they are only read.
+/// Rust's own `println!` ends the program where nobody hears it any more, so a launcher that is closed while the game gets ready would end that too, or
+/// what comes behind the game's start. These take its place in all of this program.
+macro_rules! println {
+    ($($text:tt)*) => { xiaohu_native_core::aloud::out(format_args!($($text)*)) };
+}
+/// The same for `eprintln!`.
+macro_rules! eprintln {
+    ($($text:tt)*) => { xiaohu_native_core::aloud::err(format_args!($($text)*)) };
+}
+
 mod agility;
 mod host;
 mod native;

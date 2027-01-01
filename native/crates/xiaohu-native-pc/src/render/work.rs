@@ -6,8 +6,9 @@
 //! neither. While nobody asks, no list has a clock. ([`super::clock`] tells the kinds of work apart, and is for looking into it.)
 //!
 //! The log asks too, with each of its regular lines, for the three seconds behind it ([`line`]): with a limit of the frame rate, a card that needs longer
-//! and longer for a frame shows in nothing else until it is over the limit.
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+//! and longer for a frame shows in nothing else until it is over the limit. Three seconds are most of the 300 frames to the next line, so in a player's game
+//! the lists had their clock nearly always. With [`FEWER_CLOCKS`] the log looks at [`LOOKS`] frames, the same ones every list of which has a clock.
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::recorder::Open;
 use crate::d3d::err;
+use crate::engine::parts::FEWER_CLOCKS;
 
 /// Lists that have a clock, by their number.
 const LISTS: usize = 2048;
@@ -23,6 +25,8 @@ const ROOM: usize = 32;
 const EACH: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
 /// So long after the last question there still is one (it comes about twice a second).
 const ASKED: Duration = Duration::from_secs(3);
+/// So many frames the log looks at for each of its lines, with [`FEWER_CLOCKS`].
+const LOOKS: u32 = 60;
 /// An answer is about so many frames at least: the lists of the last ones are not through yet when they are counted.
 const FRAMES: u32 = 30;
 
@@ -103,6 +107,8 @@ struct Sums {
     answer: Option<f32>,
     /// For the log: frames, and the ticks of work in them, since its last line.
     told: (u32, u64),
+    /// For a round of "Tune my PC" (`scene/bench/tune/knows.rs`): the same two since the round began.
+    round: (u32, u64),
 }
 
 impl Sums {
@@ -111,6 +117,7 @@ impl Sums {
         let more = to.saturating_sub(from.max(self.last));
         self.busy += more;
         self.told.1 += more;
+        self.round.1 += more;
         self.last = self.last.max(to);
     }
 
@@ -118,11 +125,26 @@ impl Sums {
     fn frame(&mut self) {
         self.frames += u32::from(self.last > 0);
         self.told.0 += u32::from(self.last > 0);
+        self.round.0 += u32::from(self.last > 0);
+    }
+
+    /// The same where a look of the log's has so many frames and no more: the first ones count too, whose lists the card is not through with yet. Their work comes
+    /// in behind the last one, and is all there by the next line.
+    fn frame_of_a_look(&mut self) {
+        self.told.0 += u32::from(self.last == 0);
+        self.frame();
     }
 
     /// The milliseconds the card worked for a frame since the last time this was asked, and of how many frames that is.
     fn told(&mut self) -> Option<(f64, u32)> {
         let (frames, busy) = std::mem::take(&mut self.told);
+        (frames >= FRAMES && self.rate > 0.0).then(|| (busy as f64 / self.rate / f64::from(frames), frames))
+    }
+
+    /// The same for a round that is over: what the card worked for each of its frames, and how many those were. Nobody else's question takes it away
+    /// (F9 and the log have their own sums).
+    fn round(&mut self) -> Option<(f64, u32)> {
+        let (frames, busy) = std::mem::take(&mut self.round);
         (frames >= FRAMES && self.rate > 0.0).then(|| (busy as f64 / self.rate / f64::from(frames), frames))
     }
 
@@ -137,7 +159,7 @@ impl Sums {
     }
 
     fn forget(&mut self) {
-        *self = Sums { rate: self.rate, told: self.told, ..Sums::default() };
+        *self = Sums { rate: self.rate, told: self.told, round: self.round, ..Sums::default() };
     }
 }
 
@@ -228,14 +250,23 @@ impl Work {
             let Some((_, _, seen)) = self.answers(number) else { return };
             // SAFETY: the answers of this list, which the card has written: the list is through, and is not used again before this call is.
             let [from, to] = unsafe { (seen as *const [u64; 2]).read_volatile() };
-            self.sums().worked(from, to);
+            let before = {
+                let mut sums = self.sums();
+                let before = sums.last;
+                sums.worked(from, to);
+                before
+            };
+            super::gaps::landed(number, before, from);
         }
     }
 }
 
 static WORK: OnceLock<Option<Work>> = OnceLock::new();
-/// Milliseconds of [`time`] until which there is a question.
+/// Milliseconds of [`time`] until which there is a question, and until which there is one of the log's alone.
 static UNTIL: AtomicU64 = AtomicU64::new(0);
+static UNTIL_LOG: AtomicU64 = AtomicU64::new(0);
+/// The frames the log still looks at, with [`FEWER_CLOCKS`].
+static LEFT: AtomicU32 = AtomicU32::new(0);
 /// Highest list number seen + 1, so [`ask`] knows how many rooms to prepare.
 static MADE: AtomicUsize = AtomicUsize::new(ROOM);
 
@@ -244,9 +275,20 @@ fn time() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// Whether the log looks at few frames now. (What a tool of its own says of the same lists wants all of them: [`super::gaps`].)
+fn looks_at_few() -> bool {
+    FEWER_CLOCKS.on() && !super::gaps::on()
+}
+
 fn asked() -> bool {
-    let until = UNTIL.load(Relaxed);
-    until > 0 && time() < until
+    let now = time();
+    wants([UNTIL.load(Relaxed), UNTIL_LOG.load(Relaxed)], now, LEFT.load(Relaxed), looks_at_few())
+}
+
+/// Whether a list that begins `now` has a clock: `until` which moments somebody shows the card's load, and the log asks; the frames `left` of a look; whether the
+/// log goes by those (`few`).
+fn wants([shown, log]: [u64; 2], now: u64, left: u32, few: bool) -> bool {
+    now < shown || if few { left > 0 } else { now < log }
 }
 
 fn there() -> Option<&'static Work> {
@@ -289,13 +331,24 @@ pub(super) fn landed(queue: usize, number: usize) {
 pub(super) fn frame() {
     if let Some(work) = there() {
         let mut sums = work.sums();
-        if asked() { sums.frame() } else { sums.forget() }
+        match (asked(), looks_at_few()) {
+            (false, _) => sums.forget(),
+            (true, false) => sums.frame(),
+            (true, true) => sums.frame_of_a_look(),
+        }
     }
+    let _ = LEFT.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
 }
 
 fn ask() -> Option<&'static Work> {
+    // (The later of the two: a round that asked for all of its seconds is not cut short by a question for three.)
+    UNTIL.fetch_max(time() + ASKED.as_millis() as u64, Relaxed);
+    clock()
+}
+
+/// The clock, made if it is not there.
+fn clock() -> Option<&'static Work> {
     let device = &super::card::get()?.device;
-    UNTIL.store(time() + ASKED.as_millis() as u64, Relaxed);
     let work = WORK.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok()).as_ref()?;
     work.makes_room(device, MADE.load(Relaxed));
     Some(work)
@@ -306,10 +359,29 @@ pub(super) fn share() -> Option<f32> {
     ask()?.sums().share(super::frames::usual())
 }
 
+/// A round of "Tune my PC" begins that lasts so long: the lists have their clock until it is over, and what was counted before is not the round's.
+pub(super) fn round_begins(lasts: Duration) {
+    let Some(work) = ask() else { return };
+    UNTIL.fetch_max(time() + (lasts + ASKED).as_millis() as u64, Relaxed);
+    work.sums().round = (0, 0);
+}
+
+/// The round is over: the milliseconds the card worked for a frame of it on the graphics queue. Nothing where fewer than [`FRAMES`] frames had a clock.
+pub(super) fn round() -> Option<f32> {
+    there()?.sums().round().map(|(each, _)| each as f32)
+}
+
 /// For the log's regular lines.
 pub(super) fn line() -> Option<String> {
-    let (each, frames) = ask()?.sums().told()?;
-    Some(format!("the card worked {each:.1} ms for a frame on the graphics queue ({frames} frames looked at)"))
+    let ((each, frames), rate) = {
+        // (In this order: the look begins with the next frame, and whatever form is on then finds its question.)
+        UNTIL_LOG.store(time() + ASKED.as_millis() as u64, Relaxed);
+        LEFT.store(LOOKS, Relaxed);
+        let mut sums = clock()?.sums();
+        (sums.told()?, sums.rate)
+    };
+    let gaps = super::gaps::line(rate, frames).map_or(String::new(), |line| format!("; {line}"));
+    Some(format!("the card worked {each:.1} ms for a frame on the graphics queue ({frames} frames looked at){gaps}"))
 }
 
 /// How busy the card is, by the driver's word and by our own: a pause makes the driver's too little, and what is not in our lists (generated pictures,
@@ -356,6 +428,42 @@ mod tests {
         let told = sums.told().unwrap();
         assert_eq!((told.0.round(), told.1), (15.0, 2 * FRAMES));
         assert_eq!(sums.told(), None);
+        // A round of the tuning has sums of its own too: neither F9's question, nor the log's, nor a forgetting took them.
+        let round = sums.round().unwrap();
+        assert_eq!((round.0.round(), round.1), (15.0, 2 * FRAMES));
+        assert_eq!(sums.round(), None);
+        // Frames of 16.4 ms with 16.3 ms of work in each: what the bench's card does at 2560x1440 with rays.
+        for _ in 0..FRAMES {
+            sums.worked(now, now + 16_300);
+            sums.frame();
+            now += 16_400;
+        }
+        assert!(sums.round().is_some_and(|(each, frames)| (each - 16.3).abs() < 0.01 && frames == FRAMES));
+    }
+
+    /// A look of the log's is so many frames, each with all of its work, though the card is two frames behind; who shows the load has every frame.
+    #[test]
+    fn the_log_looks_at_few_frames_and_says_the_same() {
+        let mut sums = Sums { rate: 1000.0, ..Sums::default() };
+        let (mut left, mut landed, mut now) = (LOOKS, Vec::new(), 1_000_000);
+        for _ in 0..300 {
+            let clock = wants([0, 0], 1, left, true);
+            if clock {
+                landed.push((now, now + 12_000));
+            }
+            now += 16_000;
+            if landed.len() > 2 || !clock && !landed.is_empty() {
+                let (from, to) = landed.remove(0);
+                sums.worked(from, to);
+            }
+            if clock { sums.frame_of_a_look() } else { sums.forget() }
+            left = left.saturating_sub(1);
+        }
+        assert_eq!(sums.told(), Some((12.0, LOOKS)));
+        const { assert!(LOOKS >= FRAMES) };
+        // By time as ever; who shows the load has a clock in either form, and the log's own question goes by the form.
+        assert!(wants([0, 3000], 2999, 0, false) && !wants([0, 3000], 3000, 60, false) && !wants([0, 3000], 1, 0, true));
+        assert!(wants([3000, 0], 1, 0, true) && wants([3000, 0], 1, 0, false) && !wants([0, 0], 1, 0, false));
     }
 
     #[test]

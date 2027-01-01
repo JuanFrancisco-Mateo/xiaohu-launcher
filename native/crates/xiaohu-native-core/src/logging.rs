@@ -44,6 +44,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -77,10 +78,43 @@ pub fn init() {
     let wanted = std::env::var_os("XIAOHU_NATIVE_LOG_FILE").filter(|path| !path.is_empty()).map(PathBuf::from);
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(BESIDE)));
     let (path, why) = place(wanted, beside);
-    let _ = subscriber(filter, path.as_deref()).try_init();
+    if subscriber(filter, path.as_deref()).try_init().is_ok() {
+        panics_are_written_down();
+    }
     if let Some(why) = why {
         tracing::warn!("the log: it could not be made where it was wanted: {why}");
     }
+}
+
+/// So many panics go into the log. (One that is caught can come again with every frame.)
+const MOST_PANICS: u32 = 50;
+
+/// The text of every panic goes into the log, before whatever else is done about it. Rust's own way is to print it, and who starts the game gives that to
+/// nobody: of a start that failed the log said "something of ours failed", and not what.
+fn panics_are_written_down() {
+    static SO_FAR: AtomicU32 = AtomicU32::new(0);
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if SO_FAR.fetch_add(1, Relaxed) < MOST_PANICS {
+            tracing::error!("{}", panicked(std::thread::current().name(), info));
+            written();
+        }
+        // (That one prints without a care for who hears it, and for whether anybody does.)
+        before(info);
+    }));
+}
+
+/// In one line: whoever looks through the log goes by lines.
+fn panicked(thread: Option<&str>, what: &dyn std::fmt::Display) -> String {
+    let what = what.to_string();
+    let what: Vec<&str> = what.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    format!("a panic on the thread {}: {}", thread.unwrap_or("?"), what.join(" "))
+}
+
+/// What a panic that was caught said, if it said anything: in one line.
+pub fn said_by(panic: &(dyn std::any::Any + Send)) -> Option<String> {
+    let text = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied())?;
+    Some(text.lines().map(str::trim).collect::<Vec<_>>().join(" ")).filter(|text| !text.trim().is_empty())
 }
 
 /// The log's place beside the program, for when the one asked for cannot be had. (Without a log nobody learns why the game did not start: Xiaohu Native, which
@@ -113,7 +147,7 @@ fn subscriber(filter: EnvFilter, path: Option<&Path>) -> impl tracing::Subscribe
                         .with_writer(Behind::new(crate::masked::Masked::new(file), AT_THE_END)),
                 ),
                 Err(error) => {
-                    eprintln!("logging: cannot open {path:?}: {error}, continuing with stderr");
+                    crate::aloud::err(format_args!("logging: cannot open {path:?}: {error}, continuing with stderr"));
                     None
                 }
             });
@@ -149,6 +183,42 @@ mod tests {
         assert!(!log.contains("previous run"));
         assert!(!log.contains("filtered out"));
         assert!(!log.contains('\x1b'));
+    }
+
+    #[test]
+    fn what_a_panic_says_is_one_line() {
+        assert_eq!(panicked(Some("main"), &"panicked at src\\a.rs:1:2:\nno  way\n"), "a panic on the thread main: panicked at src\\a.rs:1:2: no  way");
+        assert!(panicked(None, &"x").ends_with("thread ?: x"));
+        let caught = |work: fn()| said_by(&*std::panic::catch_unwind(work).unwrap_err());
+        assert_eq!(caught(|| panic!("plain")).as_deref(), Some("plain"));
+        assert_eq!(caught(|| panic!("with {}\nand more", 1)).as_deref(), Some("with 1 and more"));
+        assert_eq!(caught(|| std::panic::panic_any(7)), None);
+    }
+
+    /// Set in the process [`a_panics_text_is_in_the_logs_file`] starts.
+    const ALONE: &str = "XIAOHU_NATIVE_TEST_PANIC_ALONE";
+
+    /// In a process of its own (there is one log and one hook in each), with nobody at the other end of its error output, as it was when the text was lost.
+    #[test]
+    fn a_panics_text_is_in_the_logs_file() {
+        use std::process::{Command, Stdio};
+        if std::env::var_os(ALONE).is_some() {
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+            init();
+            assert!(std::panic::catch_unwind(|| panic!("the reason, {}", 42)).is_err());
+            return;
+        }
+        let dir = Scratch::new("log-panic");
+        let log = dir.0.join("play.log");
+        let mut other = Command::new(std::env::current_exe().unwrap());
+        other.args(["--exact", "logging::tests::a_panics_text_is_in_the_logs_file", "--nocapture", "--test-threads=1"]);
+        other.env(ALONE, "1").env("XIAOHU_NATIVE_LOG_FILE", &log).env_remove("XIAOHU_NATIVE_LOG").env_remove("RUST_LOG");
+        let mut other = other.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        drop(other.stderr.take());
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.lines().any(|line| line.contains("ERROR") && line.contains("a panic on the thread") && line.ends_with("the reason, 42")), "{log}");
     }
 
     #[test]

@@ -6,11 +6,16 @@
 #![allow(dead_code, reason = "a stand-in has the whole of what it stands for, and rows that are not ready yet use none of it")]
 pub(crate) mod at_once;
 pub(crate) mod begin;
+mod card_sets;
+mod own_defaults;
+mod who;
 pub(crate) mod optimise;
 mod radeon_saves;
+pub(crate) mod extra_fps;
 pub(crate) mod ready;
 pub(crate) mod rig;
 pub(crate) mod sixty;
+pub(crate) mod sixty_own;
 pub(crate) use crate::player::{profiles, save_share};
 
 pub(crate) mod bindings;
@@ -89,6 +94,11 @@ pub(crate) mod gpu {
         }
 
         pub(crate) fn preset_label(value: &str) -> String {
+            // (The plain words of the row, which stand for no one letter: `render/dlss.rs`.)
+            let word = value.trim().to_ascii_lowercase();
+            if matches!(word.as_str(), "faster" | "sharper") {
+                return word;
+            }
             match parse_preset(value).unwrap_or(PRESET_M) {
                 n @ 1..=15 => char::from(b'A' + (n - 1) as u8).to_string(),
                 n => n.to_string(),

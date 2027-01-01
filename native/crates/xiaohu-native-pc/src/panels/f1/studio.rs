@@ -79,6 +79,9 @@ pub(super) struct Studio {
     tune_hand: bool,
     tune_hz: u32,
     tune_asked: bool,
+    /// What its last run came to and when, in words, and what the way back from it would change; empty where there is none.
+    tune_last: String,
+    tune_back: String,
     /// The profiles there are, by their slots, and their names.
     mine: Vec<usize>,
     names: Vec<String>,
@@ -124,6 +127,10 @@ fn edit(s: &mut State) -> &mut Studio {
 }
 pub(in crate::panels::f1) fn active(s: &State) -> bool {
     ui(s).page.is_some()
+}
+/// Whether a row asks for a second press.
+pub(in crate::panels::f1) fn asks(s: &State) -> bool {
+    ui(s).armed.is_some()
 }
 pub(super) fn pins(s: &State) -> &[Item] {
     &ui(s).pins
@@ -323,7 +330,6 @@ fn plan_pairs(s: &State, goal: usize, mode: usize) -> Vec<(&'static str, &'stati
         _ => vec![
             ("frame_generation", "off"),
             ("frame_rate", "unlimited"),
-            ("reflex", "on"),
         ],
     };
     if (goal < 4 || goal == 6) && !upscaler_on(s) {
@@ -453,14 +459,11 @@ pub(in crate::panels::f1) fn bench_steps(s: &State, goal: usize) -> Vec<crate::p
     steps
 }
 /// Settings every flight of `goal` has: the frame rate uncapped and no generated frames (the
-/// numbers say what the card renders); Low latency with Reflex; Native with the upscaler off
+/// numbers say what the card renders); Reflex stays as the player has it, also for Low latency; Native with the upscaler off
 /// at the full render size; the others with an upscaler for the upscaler step. Ray tracing
 /// and the plan's other choices (`c`) as the player made them, for every flight.
 fn bench_fixed(s: &State, goal: usize, c: &Choices) -> Vec<(String, String)> {
     let mut pairs = vec![("frame_rate", "unlimited"), ("frame_generation", "off")];
-    if goal == 5 {
-        pairs.push(("reflex", "on"));
-    }
     pairs.extend(upscaler_pairs(s, goal, c));
     let mut out = known(s, pairs);
     out.extend(chosen(c));
@@ -504,7 +507,7 @@ fn bench_keep(s: &State, goal: usize, c: &Choices) -> Vec<(String, String)> {
         6 => vec![("frame_rate", "60"), ("frame_generation", "off")],
         1 => vec![("frame_rate", "unlimited")],
         3 | 4 => vec![("frame_generation", "off")],
-        5 => vec![("frame_generation", "off"), ("frame_rate", "unlimited"), ("reflex", "on")],
+        5 => vec![("frame_generation", "off"), ("frame_rate", "unlimited")],
         _ => vec![],
     };
     pairs.extend(upscaler_pairs(s, goal, c));
@@ -554,7 +557,7 @@ pub(in crate::panels::f1) fn bench_job(
     job
 }
 /// The results screen with `rows` (`label<TAB>value` lines, a first `#slot N`), kept as the
-/// last results (`GraphicsProfiles\last-benchmark.txt`) and shown with the menu opened.
+/// last results ([`last_file`]) and shown with the menu opened.
 pub(in crate::panels::f1) fn show_results(s: &mut State, rows: &str) {
     keep_results(s, rows);
     read_results(s, rows);
@@ -562,13 +565,29 @@ pub(in crate::panels::f1) fn show_results(s: &mut State, rows: &str) {
     open(s, PageId::Results);
     super::show(s);
 }
+/// Where the last results are kept: those of "Tune my PC" in a file of their own, so that a benchmark does not take their place.
+fn last_file(s: &State, tune: bool) -> PathBuf {
+    dir(s).join(if tune { "last-tune.txt" } else { "last-benchmark.txt" })
+}
 /// Keeps `rows` as the last results, for the results page to read whenever it is opened.
 pub(in crate::panels::f1) fn keep_results(s: &mut State, rows: &str) {
-    if let Err(e) = write(s, dir(s).join("last-benchmark.txt"), rows) {
+    if let Err(e) = write(s, last_file(s, rows.starts_with("#tune")), rows) {
         tracing::warn!("benchmark results not kept: {e}");
     }
     // (What the page had read before is not the last any more.)
     edit(s).results.clear();
+}
+/// The last card of "Tune my PC". (Up to 4.3.0 it was in the benchmark's file. One of those that only offers its settings is left out: what it offers was
+/// written down in another way.)
+fn last_card(s: &State) -> String {
+    let old = || fs::read_to_string(last_file(s, false)).ok().filter(|rows| rows.starts_with("#tune") && !rows.starts_with("#tune offer"));
+    fs::read_to_string(last_file(s, true)).ok().or_else(old).unwrap_or_default()
+}
+/// The same, read: its rows, and what its first row does (none: there is no card).
+pub(in crate::panels::f1) fn last_tune(s: &mut State) -> (Vec<(String, String)>, Option<crate::panels::f1::tune::Kind>) {
+    let rows = last_card(s);
+    read_results(s, &rows);
+    (ui(s).results.clone(), ui(s).results_tune)
 }
 fn read_results(s: &mut State, rows: &str) {
     let mut slot = None;
@@ -601,9 +620,18 @@ fn tune_actions(kind: crate::panels::f1::tune::Kind) -> usize {
     1 + usize::from(kind != crate::panels::f1::tune::Kind::Plain)
 }
 /// The card is shown: the cursor stands on the row that says what came of it, below the ones that do something, so that a key pressed too early does
-/// nothing and the result is read in full beside the list.
+/// nothing and the result is read in full below the list.
 pub(in crate::panels::f1) fn results_cursor(s: &mut State, kind: crate::panels::f1::tune::Kind) {
-    edit(s).cursor = tune_actions(kind) + 1;
+    edit(s).cursor = tune_actions(kind);
+}
+/// The page of "Tune my PC" behind its card: on "Last result", so that a key pressed once too often starts no run.
+fn back_to_tune(s: &mut State) {
+    open(s, PageId::Tune);
+    on_tune_row(s, 1);
+}
+/// The cursor of that page goes to its row `n` behind the goals: the tick, the last result, the way back.
+pub(in crate::panels::f1) fn on_tune_row(s: &mut State, n: usize) {
+    edit(s).cursor = crate::panels::f1::tune::goals(ui(s).tune_hz).len() + n;
 }
 /// Opens the page of "Tune my PC".
 pub(in crate::panels::f1) fn launch_tune(s: &mut State) {
@@ -856,6 +884,9 @@ fn open(s: &mut State, page: PageId) {
             .find(|c| item.is_some_and(|i| c.items.contains(&i)))
             .map(|c| c.items.clone())
             .unwrap_or_default();
+        // (A row of the first page stands for one of the others.)
+        let real = |item: Item| super::front::real(s, item).unwrap_or(item);
+        let (item, sec) = (item.map(real), sec.into_iter().map(real).collect());
         edit(s).origin = item;
         edit(s).section = sec;
     }
@@ -884,9 +915,12 @@ fn open(s: &mut State, page: PageId) {
         edit(s).tune_hz = hw.monitor.map_or(0, |m| m.refresh_hz);
         edit(s).tune_asked = true;
     }
-    if page == PageId::Results && ui(s).results.is_empty() {
-        let rows = fs::read_to_string(dir(s).join("last-benchmark.txt")).unwrap_or_default();
-        read_results(s, &rows);
+    if matches!(page, PageId::Tune | PageId::Results) {
+        edit(s).tune_back = crate::panels::f1::tune::way_back(s);
+    }
+    if page == PageId::Tune {
+        let (rows, _) = last_tune(s);
+        edit(s).tune_last = crate::panels::f1::tune::whole(&rows);
     }
     if page == PageId::Profiles {
         let slots = mine::there(s);
@@ -976,7 +1010,11 @@ fn entries(s: &State, page: PageId) -> Vec<(String, String)> {
             let start = fmt("tune.start", &[&crate::panels::f1::tune::minutes()]);
             let mut list: Vec<_> = crate::panels::f1::tune::goals(u.tune_hz).iter().map(|(label, _)| row(label, &start)).collect();
             list.push(row(tr("tune.hand.label"), &on_off(u.tune_hand)));
-            list.push(row(tr("tune.last"), tr("bench.results.open_value")));
+            // (What it came to is on the row itself: nobody has to open anything to see whether it worked.)
+            list.push(row(tr("tune.last"), u.tune_last.lines().next().unwrap_or(tr("tune.last.none"))));
+            if !u.tune_back.is_empty() {
+                list.push(row(tr("tune.restore"), ""));
+            }
             list.push(row(tr("bench.plan.back"), ""));
             list
         }
@@ -1062,6 +1100,14 @@ fn confirm(s: &mut State, index: usize) -> bool {
         edit(s).armed = Some(index);
         s.menu.note = Some("Select again to confirm, or Back to cancel".into());
         false
+    }
+}
+/// Row `index` puts back what "Tune my PC" changed: at the second press, as there is no way forward again but a new run.
+fn put_back_tune(s: &mut State, index: usize) {
+    if confirm(s, index) {
+        crate::panels::f1::tune::restore(s);
+    } else {
+        s.menu.note = Some(tr("tune.restore_again").to_owned());
     }
 }
 fn restore_file(s: &mut State, path: PathBuf) {
@@ -1179,6 +1225,7 @@ pub(super) fn act(s: &mut State, a: u32) {
         match page {
             PageId::Rename => open(s, PageId::Mine),
             PageId::Mine => open(s, PageId::Profiles),
+            PageId::Results if ui(s).results_tune.is_some() => back_to_tune(s),
             PageId::Plan | PageId::Results => open(s, PageId::Advisor),
             _ => leave(s),
         }
@@ -1273,7 +1320,11 @@ pub(super) fn act(s: &mut State, a: u32) {
             u.replace = 5;
             open(s, PageId::Plan);
         }
-        PageId::Advisor if i == 2 * GOALS.len() => open(s, PageId::Results),
+        PageId::Advisor if i == 2 * GOALS.len() => {
+            let rows = fs::read_to_string(last_file(s, false)).unwrap_or_default();
+            read_results(s, &rows);
+            open(s, PageId::Results);
+        }
         PageId::Advisor if confirm(s, i) => {
             let i = i - GOALS.len();
             let dest = plan(s, i, 0);
@@ -1300,10 +1351,10 @@ pub(super) fn act(s: &mut State, a: u32) {
             let kind = ui(s).results_tune.unwrap_or(Kind::Plain);
             let (save, back) = (tune_actions(kind) - 1, tune_actions(kind) + ui(s).results.len().max(1));
             match (kind, i) {
-                (Kind::Restore, 0) => tune::restore(s),
+                (Kind::Restore, 0) => put_back_tune(s, 0),
                 (Kind::Offer, 0) => tune::take_offer(s),
                 (_, i) if i == save => tune::save_picture(s),
-                (_, i) if i >= back => leave(s),
+                (_, i) if i >= back => back_to_tune(s),
                 _ => {}
             }
         }
@@ -1325,7 +1376,13 @@ pub(super) fn act(s: &mut State, a: u32) {
                     }
                 }
                 Some(0) => edit(s).tune_hand = !ui(s).tune_hand,
-                Some(1) => open(s, PageId::Results),
+                Some(1) => {
+                    if let (_, Some(kind)) = last_tune(s) {
+                        open(s, PageId::Results);
+                        results_cursor(s, kind);
+                    }
+                }
+                Some(2) if !ui(s).tune_back.is_empty() => put_back_tune(s, i),
                 Some(_) => leave(s),
             }
         }
@@ -1394,7 +1451,7 @@ pub(super) fn decorate(s: &State, v: &mut View) {
             "Suggested from graphics memory and output size. Restores default texture detail.",
             "Native render scale and default texture detail. Disables generated frames.",
             "Keep your output resolution. Disable upscaling, neural rendering and generated frames.",
-            "Remove the cap and disable generated frames. Reflex requires compatible hardware.",
+            "Remove the cap and disable generated frames. NVIDIA Reflex, which shortens the delay further, stays as you have it.",
             "Caps at 60 real FPS and disables frame generation; the best tier that holds 60 (never a frame under 30) wins."
         ][at % GOALS.len()], if at < GOALS.len() {
             tr("bench.advisor.run_help_native")
@@ -1405,12 +1462,19 @@ pub(super) fn decorate(s: &State, v: &mut View) {
         }),
         PageId::Plan=>plan_help(s, at),
         // (The row's own words in full: the box beside it has room for some fifty letters, and a result's sentence is longer. Seen on the bench.)
+        // (The row of the result has each setting that was changed below it too, and the one that puts them back what it would change.)
         PageId::Results if u.results_tune.is_some()=>match data[at].1.as_str() {
-            "" => fmt("look.tune.about", &[&crate::panels::f1::tune::minutes()]),
+            "" if at == 0 && u.results_tune == Some(crate::panels::f1::tune::Kind::Restore) && !u.tune_back.is_empty() => u.tune_back.clone(),
+            "" => tr("tune.card_stays").to_owned(),
+            _ if u.results_tune.is_some_and(|kind| at == tune_actions(kind)) => crate::panels::f1::tune::whole(&u.results),
             whole => whole.to_owned(),
         },
         PageId::Results=>tr("bench.results.help").to_owned(),
-        PageId::Tune=>crate::panels::f1::tune::help(at, u.tune_hz),
+        PageId::Tune=>match at.checked_sub(crate::panels::f1::tune::goals(u.tune_hz).len()) {
+            Some(1) if !u.tune_last.is_empty() => u.tune_last.clone(),
+            Some(2) if !u.tune_back.is_empty() => u.tune_back.clone(),
+            _ => crate::panels::f1::tune::help(at, u.tune_hz),
+        },
         PageId::Profiles=>tr("look.mine.about").to_owned(),
         PageId::Mine=>tr("look.mine.one_about").to_owned(),
         PageId::Changes=>"Opening values are shown. Select one to restore it without changing other settings.".into(),
@@ -1457,6 +1521,8 @@ pub(super) fn decorate(s: &State, v: &mut View) {
         });
     }
     v.picked = at + 1;
+    v.front.clear();
+    v.explain.clear();
     v.bar = None;
     v.presets = None;
     v.quick = 0;

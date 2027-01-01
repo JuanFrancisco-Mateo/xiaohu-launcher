@@ -22,8 +22,8 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -789,13 +789,15 @@ pub(crate) enum RawView {
     Other,
 }
 
-/// See [`Views::samplers_follow`] and [`Views::sync_sampler_parts`].
+/// See [`Views::samplers_follow`] and [`Views::turn_samplers`].
 #[derive(Default)]
 struct Following {
     /// How much of the output's width they were last made for (`None`: they are as the engine made them).
     part: Option<f32>,
     /// By the slot: the engine's record, and what stands there.
     slots: HashMap<u32, (samplers::Record, [u32; 13])>,
+    /// How many the log has told of ([`Samplers::says`]).
+    told: u32,
 }
 
 /// Which descriptor heaps a view write targets.
@@ -806,10 +808,11 @@ enum HeapTarget {
     PlainOnly,
 }
 
-/// Bitmask of the live sampler parts currently working (bit 0: `ANISO_CAP`, bit 1: `CALM_MIP`).
+/// The live sampler parts that work just now ([`samplers::CAP`] and the others).
 #[inline]
 fn sampler_parts_mask() -> u8 {
-    u8::from(crate::engine::parts::ANISO_CAP.works()) | u8::from(crate::engine::parts::CALM_MIP.works()) << 1
+    use crate::engine::parts::{ANISO_CAP, ANISO_SEEN, CALM_MIP};
+    [(&ANISO_CAP, samplers::CAP), (&CALM_MIP, samplers::CALM), (&ANISO_SEEN, samplers::SEEN)].iter().filter(|(part, _)| part.works()).map(|(_, bit)| bit).sum()
 }
 
 /// See the module.
@@ -818,6 +821,13 @@ pub(crate) struct Views {
     seen: Heap,
     plain: Heap,
     samplers: Heap,
+    /// The samplers once more, from the first time on that a live part turns ([`Views::turn_samplers`]): lists read one heap while the other is written.
+    samplers_too: OnceLock<Heap>,
+    /// Which of the two lists set that begin now, and the frame it has been so since.
+    samplers_now: AtomicUsize,
+    samplers_since: AtomicU64,
+    /// Whether every slot past the title's own clamps ([`fallback_sampler_words`]).
+    clamps: bool,
     /// Formats the card reads buffers in, and those shaders write them in: a bit for each. (A view in another takes the card down.)
     texels: [u128; 2],
     shifts: Mapped,
@@ -840,7 +850,7 @@ pub(crate) struct Views {
     places: Places,
     shapes: Shapes,
     described: Samplers,
-    /// Those of the engine's samplers that go by the size that is drawn ([`Views::samplers_follow`]) or live parts ([`Views::sync_sampler_parts`]).
+    /// Those of the engine's samplers that go by the size that is drawn ([`Views::samplers_follow`]) or live parts ([`Views::turn_samplers`]).
     following: Mutex<Following>,
     /// Last applied [`sampler_parts_mask`] (0xff before first sync).
     sampler_parts: AtomicU8,
@@ -906,6 +916,10 @@ impl Views {
             seen: Heap::new(device, kind, SLOTS, true)?,
             plain: Heap::new(device, kind, SLOTS, false)?,
             samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
+            samplers_too: OnceLock::new(),
+            samplers_now: AtomicUsize::new(0),
+            samplers_since: AtomicU64::new(0),
+            clamps: crate::system::ram::on("XIAOHU_NATIVE_PC_SAMPLER_CLAMP"),
             texels: texels(device),
             shifts: Mapped::new(device, u64::from(LISTED) * 4)?,
             strides: Mapped::new(device, u64::from(LISTED) * 4)?,
@@ -958,9 +972,8 @@ impl Views {
         for slot in 0..SLOTS {
             v.null(slot, 4);
         }
-        let clamp = crate::system::ram::on("XIAOHU_NATIVE_PC_SAMPLER_CLAMP");
         for s in 0..SAMPLER_SLOTS {
-            v.sampler(s, &fallback_sampler_words(s, clamp));
+            v.sampler(s, &fallback_sampler_words(s, v.clamps));
         }
         let (window, at) = v.space.place_of_any(0).ok_or("the space has no first window")?;
         debug_assert_eq!(at, 0);
@@ -990,8 +1003,19 @@ impl Views {
     }
 
     /// The heaps every list of ours sets.
+    #[cfg(test)]
     pub(crate) fn heaps(&self) -> [Option<ID3D12DescriptorHeap>; 2] {
-        [Some(self.seen.heap.clone()), Some(self.samplers.heap.clone())]
+        self.heaps_now().0
+    }
+
+    /// The heaps a list of ours sets that begins now, and which of the two of samplers that is, for [`Self::sampler_card`].
+    pub(crate) fn heaps_now(&self) -> ([Option<ID3D12DescriptorHeap>; 2], usize) {
+        let which = self.samplers_now.load(Acquire);
+        ([Some(self.seen.heap.clone()), Some(self.samplers_in(which).heap.clone())], which)
+    }
+
+    fn samplers_in(&self, which: usize) -> &Heap {
+        if which == 0 { &self.samplers } else { self.samplers_too.get().unwrap_or(&self.samplers) }
     }
 
     /// Card memory held by shader-visible descriptor heaps and the shifts/strides buffers (excludes `tables` and `copies`, which live in `Space`).
@@ -1005,8 +1029,8 @@ impl Views {
         self.seen.card(slot)
     }
     #[inline]
-    pub(crate) fn sampler_card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        self.samplers.card(slot)
+    pub(crate) fn sampler_card(&self, which: usize, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        self.samplers_in(which).card(slot)
     }
     /// Where an address the card could not read lies beside the heaps, on a card whose places are addresses (AMD's): a program that opens a
     /// place outside a heap reads there.
@@ -1478,6 +1502,14 @@ impl Views {
     /// Sees to it that memory stands behind bytes a slot shows: the title's own where nobody says that a buffer lies there.
     fn stands(&self, slot: u32, address: u64, len: u64, says: &Says, last: bool) {
         let ring = Self::of_ring(slot);
+        // Vertices that rest ([`super::rests`]): a draw's own view brings them back as any draw does; one that lasts is named by tables nobody looks
+        // into, so what it shows stays from now on.
+        if self.space.rests.watching() {
+            let rests = if ring { self.space.rests.reached(address, len) } else { self.space.rests.viewed(address, len) };
+            if rests {
+                super::buffers::wakes(&self.space, address, len);
+            }
+        }
         if last && !ring && !self.space.backed(address, len) && pieces::around(address as usize).is_none() {
             // Not streamed memory: whoever puts a buffer there says so, if late, and the view shows its place already. (To be shown now, the page would
             // have to be opened by its address, while others write into it. See [`pieces`].)
@@ -1642,9 +1674,15 @@ impl Views {
     /// Writes the title's sampler into its slot.
     fn sampler(&self, slot: u32, words: &[u32; 13]) {
         if slot < SAMPLER_SLOTS {
-            // SAFETY: a sampler in our own heap.
-            unsafe { self.device.CreateSampler(&as_desc::<D3D12_SAMPLER_DESC, 13>(words), self.samplers.at(slot)) };
+            for heap in [Some(&self.samplers), self.samplers_too.get()].into_iter().flatten() {
+                self.sampler_in(heap, slot, words);
+            }
         }
+    }
+
+    fn sampler_in(&self, heap: &Heap, slot: u32, words: &[u32; 13]) {
+        // SAFETY: a sampler in our own heap, which has `SAMPLER_SLOTS` (the callers').
+        unsafe { self.device.CreateSampler(&as_desc::<D3D12_SAMPLER_DESC, 13>(words), heap.at(slot)) };
     }
 
     /// The slot shows something else from now on: what it showed goes when no list reads it. Its turn.
@@ -2238,6 +2276,9 @@ impl Views {
     pub(crate) fn buffer_ring(&self, slot: u32, v: &BufferView) {
         self.counts.buffers.fetch_add(1, Relaxed);
         let len = v.own_bytes();
+        if self.space.rests.reached(v.address, len) {
+            super::buffers::wakes(&self.space, v.address, len);
+        }
         if !self.space.known(v.address, len) {
             if let Err(why) = self.space.show(v.address, len, Wants::Always("a draw's view")) {
                 self.why(&format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
@@ -2267,6 +2308,10 @@ impl Views {
         if self.space.in_arena(v.address) {
             kept.left_out();
             return None;
+        }
+        // (Vertices that rest come back first: a place of these is named from frame to frame with nothing written.)
+        if self.space.rests.reached(v.address, v.own_bytes()) {
+            super::buffers::wakes(&self.space, v.address, v.own_bytes());
         }
         // (What the space has to be told of first goes the ring's way, which does that: [`Self::buffer_ring`].)
         if !self.space.known(v.address, v.own_bytes()) {
@@ -2641,17 +2686,26 @@ impl Views {
         match self.described.read(&record) {
             Some(words) if slot < SAMPLERS && self.described.has_live() => {
                 let mut all = self.following.lock().unwrap_or_else(|e| e.into_inner());
-                let mask = if self.described.has_parts() { sampler_parts_mask() } else { 0 };
-                let (aniso_on, calm_on) = (mask & 1 != 0, mask & 2 != 0);
+                // (As those around it are: the next turn comes to all of them.)
+                let stands = self.sampler_parts.load(Relaxed);
+                let mask = if !self.described.has_parts() { 0 } else if stands == 0xff { sampler_parts_mask() } else { stands };
                 // (A record of the start says what was right for the size of the start and any active live parts.)
-                let words = self.described.live(&record, all.part, aniso_on, calm_on).unwrap_or(*words);
+                let words = self.described.live(slot, &record, all.part, mask).unwrap_or(*words);
+                // (Each once, and no more than so many, should the title write them over and over.)
+                if all.told < 2 * SAMPLERS
+                    && all.slots.get(&slot).is_none_or(|(before, _)| *before != record)
+                    && let Some(says) = self.described.says(slot, &record)
+                {
+                    all.told += 1;
+                    tracing::info!("PC renderer: {says}");
+                }
                 self.sampler(slot, &words);
                 if record[2] == 0 && record[3] == 0 {
                     all.slots.remove(&slot);
                 } else {
                     all.slots.insert(slot, (record, words));
                 }
-                if self.described.has_parts() && self.sampler_parts.load(Relaxed) == 0xff {
+                if self.described.has_parts() && stands == 0xff {
                     self.sampler_parts.store(mask, Relaxed);
                 }
             }
@@ -2675,10 +2729,9 @@ impl Views {
         }
         all.part = Some(part);
         let mask = if self.described.has_parts() { sampler_parts_mask() } else { 0 };
-        let (aniso_on, calm_on) = (mask & 1 != 0, mask & 2 != 0);
         let mut written = 0;
         for (&slot, (record, stands)) in &mut all.slots {
-            if let Some(words) = self.described.live(record, Some(part), aniso_on, calm_on)
+            if let Some(words) = self.described.live(slot, record, Some(part), mask)
                 && words != *stands
             {
                 self.sampler(slot, &words);
@@ -2692,33 +2745,48 @@ impl Views {
         Some([written, all.slots.len()])
     }
 
-    /// Whether a live sampler part (`ANISO_CAP`, `CALM_MIP`) has flipped since the sampler heap was last written.
-    #[inline]
-    pub(super) fn samplers_need_sync(&self) -> bool {
-        self.described.has_parts() && self.sampler_parts.load(Relaxed) != sampler_parts_mask()
-    }
-
-    /// Rewrites tracked dynamic samplers in the heap for the current state of `ANISO_CAP` and `CALM_MIP`.
-    /// Must only be called while the GPU is idle and no command list is open ([`Lists::still`](super::submit)).
-    pub(super) fn sync_sampler_parts(&self) -> Option<[usize; 2]> {
-        if !self.described.has_parts() {
+    /// At a frame's end: when live sampler parts turned since, the samplers as they are now go into the heap no list reads, and the lists that begin from then on
+    /// set that one. How many are another than before, and how many there are; nothing where there is nothing to do, or not yet.
+    ///
+    /// (The one heap used to be written again while the card stood still. At a frame's end there is always a list begun already, so that never came, each frame
+    /// of such a turn waited 20 ms for it, and the samplers stayed as they were: what such runs said of `aniso_cap` and `calm_mip` up to 1 January 2027 is void.)
+    pub(super) fn turn_samplers(&self) -> Option<[usize; 2]> {
+        let (stands, mask) = (self.sampler_parts.load(Relaxed), sampler_parts_mask());
+        if !self.described.has_parts() || stands == mask || stands == 0xff {
+            return None;
+        }
+        // (Lists of the turn before may read the other one still.)
+        let now = self.frame.load(Relaxed);
+        if self.samplers_too.get().is_some() && now < self.samplers_since.load(Relaxed) + FRAMES {
             return None;
         }
         let mut all = self.following.try_lock().ok()?;
-        let mask = sampler_parts_mask();
-        let (aniso_on, calm_on) = (mask & 1 != 0, mask & 2 != 0);
-        let part = all.part;
-        let mut written = 0;
-        for (&slot, (record, stands)) in &mut all.slots {
-            if let Some(words) = self.described.live(record, part, aniso_on, calm_on)
-                && words != *stands
-            {
-                self.sampler(slot, &words);
-                *stands = words;
-                written += 1;
+        let to = 1 - self.samplers_now.load(Relaxed);
+        if self.samplers_too.get().is_none() {
+            match Heap::new(&self.device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true) {
+                Ok(heap) => {
+                    (0..SAMPLER_SLOTS).for_each(|s| self.sampler_in(&heap, s, &fallback_sampler_words(s, self.clamps)));
+                    all.slots.iter().for_each(|(&slot, (_, stands))| self.sampler_in(&heap, slot, stands));
+                    let _ = self.samplers_too.set(heap);
+                }
+                Err(why) => {
+                    self.why(&why);
+                    return None;
+                }
             }
         }
+        let heap = self.samplers_in(to);
+        let (part, mut written) = (all.part, 0);
+        for (&slot, (record, stands)) in &mut all.slots {
+            if let Some(words) = self.described.live(slot, record, part, mask) {
+                written += usize::from(words != *stands);
+                *stands = words;
+            }
+            self.sampler_in(heap, slot, stands);
+        }
         self.sampler_parts.store(mask, Relaxed);
+        self.samplers_since.store(now, Relaxed);
+        self.samplers_now.store(to, Release);
         Some([written, all.slots.len()])
     }
 
@@ -4104,6 +4172,48 @@ mod tests {
         }
         let c = &v.counts;
         assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (11, 4, 0));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// What a live part's turn does to the samplers needs no moment in which the card stands: lists begun before keep their heap, those begun after have the other.
+    #[test]
+    fn samplers_turn_while_lists_are_under_way() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        assert!(v.turn_samplers().is_none() && v.samplers_too.get().is_none(), "no part is in place: one heap");
+        // (Nobody else holds it yet but the files, weakly: so it is put in from behind.)
+        // SAFETY: this thread alone has the views.
+        unsafe { (*Arc::as_ptr(&v).cast_mut()).described = Samplers::for_a_turn() };
+        let mut described = [0u32; 27];
+        (described[1], described[2], described[3]) = (1, 1, 2);
+        (described[6], described[7], described[8]) = (3, 3, 3);
+        described[10] = 13f32.to_bits();
+        let record = v.described.record(&described).expect("room");
+        // (It stands there from before the part worked.)
+        v.sampler_parts.store(sampler_parts_mask() & !samplers::SEEN, Relaxed);
+        // SAFETY: a record of the test's.
+        unsafe { v.sampler_record(7, (&raw const record) as u64) };
+        let first = v.heaps_now().1;
+        assert_eq!(v.turn_samplers(), Some([1, 1]));
+        assert_ne!(v.heaps_now().1, first);
+        assert_ne!(v.sampler_card(0, 7).ptr, v.sampler_card(1, 7).ptr);
+        assert!(v.turn_samplers().is_none(), "once a turn");
+        // The next one waits until no list reads the first heap any more.
+        v.sampler_parts.store(sampler_parts_mask() & !samplers::SEEN, Relaxed);
+        for _ in 0..FRAMES {
+            assert!(v.turn_samplers().is_none());
+            v.frame();
+        }
+        assert!(v.turn_samplers().is_some());
+        assert_eq!(v.heaps_now().1, first);
+        gpu.run(|l| {
+            // SAFETY: heaps of ours on a list of ours.
+            unsafe { l.SetDescriptorHeaps(&v.heaps()) };
+        });
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

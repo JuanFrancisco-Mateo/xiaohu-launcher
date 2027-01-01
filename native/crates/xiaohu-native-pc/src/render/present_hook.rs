@@ -234,6 +234,7 @@ fn wake(extend_early: bool) {
 pub(crate) fn on_mod_changed() {
     if crate::mods::any_active() {
         super::strangers::watch();
+        crate::engine::threads_async::mod_came();
     }
     SNAPSHOT_ASKED.fetch_add(1, Release);
     wake(true);

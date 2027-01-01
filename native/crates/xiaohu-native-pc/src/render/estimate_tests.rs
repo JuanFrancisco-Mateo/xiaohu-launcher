@@ -413,6 +413,19 @@ fn what_rays_would_find_is_estimated() {
     room.d.quiet();
     drop(room);
 
+    // Gathered at half of the points in a frame: after two of them every point has its light.
+    if super::super::estimate::has_half() {
+        let Some(mut room) = Room::new(false) else { return };
+        room.d.r.estimate.half.store(true, Relaxed);
+        for _ in 0..4 {
+            (0..2).for_each(|p| room.run(p, 0));
+            room.d.r.frame();
+        }
+        let half = unpacked(room.shows(KEPT).0);
+        assert!(half.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{half:?} for {light:?}: {}", room.d.r.line());
+        room.d.quiet();
+    }
+
     // With the contrast of rooms: this wall is lit the same everywhere and has no creases, so its mean is the light near it, and nothing changes.
     let Some(mut room) = Room::new(false) else { return };
     room.d.r.estimate.contrast.store(true, Relaxed);
@@ -429,9 +442,12 @@ fn what_rays_would_find_is_estimated() {
     // the sky's light all the same reflects what is around. Under the open sky, which lights all there is, it stays, unless it is far too bright for that.
     if super::super::estimate::has_shine() {
         let places = [("all(p / 2 == 2)", "20", true, [2.0f32, 1.0, 0.5]), ("all(p / 2 == 2)", "20", false, [20.0; 3]), ("true", "20", true, [20.0; 3]), ("true", "120", true, [2.0, 1.0, 0.5])];
-        for (place, shine, held, want) in places {
+        // (Each a second time with what the picture is like asked once, if that was compiled: the same is to come out.)
+        let ways = if super::super::estimate::has_shine_once() { &[false, true][..] } else { &[false][..] };
+        for (&once, (place, shine, held, want)) in ways.iter().flat_map(|once| places.into_iter().map(move |one| (once, one))) {
             let Some(mut room) = Room::shining(place, shine) else { return };
             room.d.r.estimate.shine.store(held, Relaxed);
+            room.d.r.estimate.once.store(once, Relaxed);
             // Before there are any points: as the engine has it.
             room.run(6, 0);
             let first = room.shows(REFLECTED).1;
@@ -456,6 +472,28 @@ fn what_rays_would_find_is_estimated() {
         let seen = room.shows(REFLECTED).1;
         assert!(seen.iter().all(|v| (v / 20.0 - 1.0).abs() < 0.02), "{seen:?}: {}", room.d.r.line());
         room.d.quiet();
+    }
+
+    // A room that the engine takes for outdoors as a whole: the probes have the sky's light everywhere, 20 is no more than a street has, and it stays (above). With
+    // what the picture shows it is known for a room after some seconds, for all there is lies five metres away, and then what is around is reflected. Not at once,
+    // and a lamp stays as it was.
+    if super::super::estimate::has_shine() && super::super::estimate::has_sight() {
+        for (place, frames, want) in [("true", 10, [20.0f32; 3]), ("true", 500, [2.0, 1.0, 0.5]), ("false", 500, [20.0; 3])] {
+            let Some(mut room) = Room::shining(place, "20") else { return };
+            room.d.r.estimate.shine.store(true, Relaxed);
+            room.d.r.estimate.sight.store(true, Relaxed);
+            for _ in 0..3 {
+                (0..2).for_each(|p| room.run(p, 0));
+                room.d.r.frame();
+            }
+            for _ in 0..frames {
+                room.run(6, 0);
+                room.d.r.frame();
+            }
+            let seen = room.shows(REFLECTED).1;
+            assert!(seen.iter().zip(want).all(|(a, b)| (a / b - 1.0).abs() < 0.1), "{seen:?}, not {want:?}, for {place} after {frames}: {}", room.d.r.line());
+            room.d.quiet();
+        }
     }
 
     // Where the sky is told from a room, rays without a hit bring its light (1, 1, 1) to what is under it. In a room, where the engine's own light has none of

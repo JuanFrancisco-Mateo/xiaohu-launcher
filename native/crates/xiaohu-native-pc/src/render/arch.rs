@@ -149,6 +149,18 @@ pub(super) fn is_rtx_40(name: &str) -> bool {
     matches!(classify_dlss_tier(0, 0, name), DlssTier::Ada)
 }
 
+/// By its name alone: an RTX 30, or one of the same make for work.
+pub(super) fn is_rtx_30(name: &str) -> bool {
+    matches!(classify_dlss_tier(0, 0, name), DlssTier::AmpereDesktop | DlssTier::AmpereLight)
+}
+
+#[cfg(test)]
+#[test]
+fn an_rtx_30_is_known_by_its_name() {
+    assert!(["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 3090 Ti"].iter().all(|name| is_rtx_30(name)));
+    assert!(["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 2080 Ti", "AMD Radeon RX 7900 XT", ""].iter().all(|name| !is_rtx_30(name)));
+}
+
 #[cfg(test)]
 #[test]
 fn an_rtx_40_is_known_by_its_name() {
@@ -170,6 +182,31 @@ pub(super) fn older_rtx(name: &str) -> Option<(bool, &'static str)> {
         DlssTier::Turing if upper.contains("RTX") => Some((false, "e")),
         _ => None,
     }
+}
+
+/// By its name alone: one of NVIDIA's cards that reads textures at about half an RTX 4070's rate, so that many samples on slanted surfaces cost it about twice as
+/// much: GTX 16, RTX 2060 and 2070, RTX 3050 and 3060, the RTX 30 of laptops, RTX 4050, 4060 and 5050. (Reckoned from the cards' sizes and clocks; none of
+/// them was measured.)
+pub(super) fn reads_slowly(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let has = |words: &[&str]| words.iter().any(|word| upper.contains(word));
+    match classify_dlss_tier(0, 0, name) {
+        DlssTier::Turing => has(&["GTX 16", "RTX 2060", "RTX 2070"]),
+        DlssTier::AmpereLight => true,
+        DlssTier::Ada => has(&["RTX 4050", "RTX 4060"]) && !has(&["4060 TI"]),
+        DlssTier::Blackwell => has(&["RTX 5050"]),
+        DlssTier::AmpereDesktop | DlssTier::Other => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cards_that_read_textures_slowly_are_known_by_name() {
+    let slow = ["GTX 1660 Ti", "RTX 2060", "RTX 2070 SUPER", "RTX 3050", "RTX 3060 Ti", "RTX 3080 Laptop GPU", "RTX 4060", "RTX 4060 Laptop GPU", "RTX 5050"];
+    let others = ["RTX 2080 Ti", "RTX 3070", "RTX 3080", "RTX 4060 Ti", "RTX 4070", "RTX 5060", "RTX 5090", "GT 1030"];
+    assert!(slow.iter().all(|name| reads_slowly(&format!("NVIDIA GeForce {name}"))));
+    assert!(!others.iter().any(|name| reads_slowly(&format!("NVIDIA GeForce {name}"))));
+    assert!(!reads_slowly("AMD Radeon RX 6600") && !reads_slowly("Quadro RTX 6000") && !reads_slowly(""));
 }
 
 pub(super) fn classify_adapter_description(description: &str) -> Arch {

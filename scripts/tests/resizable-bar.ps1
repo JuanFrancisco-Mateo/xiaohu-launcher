@@ -99,7 +99,7 @@ Check ((Get-RebarRow @{ State = 'on'; ByLog = $true } $n40 12282 'en').Sub -ceq 
 
 # ---- The words ----
 $holes = { param([string]$Text) (@([regex]::Matches($Text, '\{\d\}') | ForEach-Object { $_.Value } | Sort-Object) -join ' ') }
-foreach ($tag in 'en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru', 'it') {
+foreach ($tag in 'en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru', 'it', 'cs') {
     $words = ([IO.File]::ReadAllText((Join-Path $tree "locales\$tag.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
     $bad = @(foreach ($k in $RebarEnglish.Keys) {
             $w = [string]$words."launcher.rebar.$k"

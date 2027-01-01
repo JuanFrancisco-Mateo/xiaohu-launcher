@@ -389,7 +389,8 @@ pub(crate) fn next() -> Keys {
         reader.pad_used = true;
     }
     let now_ms = now / 1000;
-    let mut pad = reader.game_pad(pads_out, all, now_ms);
+    // (Before the camera is told of the stick: it foretells what the game makes of it.)
+    let mut pad = crate::sticks::for_the_game(reader.game_pad(pads_out, all, now_ms));
     crate::sdl::gyro::allow(focused && !out);
     if let Some(told) = crate::aim::told() {
         (told.stick)(pad.right_x, pad.right_y, crate::vehicle::seat() != crate::vehicle::Seat::None);

@@ -507,6 +507,10 @@ struct Backing {
     left: HashMap<u64, u64>,
     /// Granules whose bytes are a copy of the title's ([`Space::copy_for_now`]), with no buffer in them.
     copied: BTreeSet<u64>,
+    /// Granules of buffers nobody reads, with nothing behind them ([`Space::hollow`]).
+    hollow: HashSet<u64>,
+    /// The tiles they had, and since which frame nobody is led there: lists on their way may still write there for [`FRAMES`] of them.
+    hollowed: VecDeque<(u64, (u32, u32))>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -715,6 +719,8 @@ pub(crate) struct Space {
     arena: OnceLock<Arena>,
     /// Whoever gives parts of the copy of the frames' data their memory, one after the other ([`Space::parts_for`]); and when the card had none for one.
     parting: Mutex<Option<Instant>>,
+    /// Which vertices of the game's files rest, with no memory of the card's until a draw reaches them again ([`super::rests`]).
+    pub(crate) rests: super::rests::Rests,
     pub(crate) counts: Counts,
 }
 
@@ -1045,6 +1051,8 @@ impl Space {
                 leaving: VecDeque::new(),
                 left: HashMap::new(),
                 copied: BTreeSet::new(),
+                hollow: HashSet::new(),
+                hollowed: VecDeque::new(),
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
@@ -1055,6 +1063,7 @@ impl Space {
             frame: AtomicU64::new(0),
             arena: OnceLock::new(),
             parting: Mutex::new(None),
+            rests: super::rests::Rests::new(),
             counts: Counts::default(),
         })
     }
@@ -1361,6 +1370,8 @@ impl Space {
     /// written where there is none is lost. (No buffer of the engine's lay in the frames' data in any log, but a view may be placed anywhere.)
     #[inline]
     pub(crate) fn card_writes(&self, address: u64, len: u64) {
+        // (What the card writes the title does not have: such vertices must not come back from the title's bytes, so they never rest.)
+        self.rests.stays(address, len);
         if let Some(a) = self.arena.get()
             && let Some(c) = &a.cached
         {
@@ -1947,6 +1958,14 @@ impl Space {
 
     fn hold_once(&self, address: u64, len: u64) -> Result<bool, String> {
         let mut b = self.lock();
+        if !b.hollow.is_empty() && Self::holds(address, len) && len <= STEP {
+            // (Who comes now gets memory like everybody.)
+            for (g, _) in Self::touched(address, len) {
+                if b.hollow.remove(&g) {
+                    self.set_granule(g, 0);
+                }
+            }
+        }
         let shown = Self::holds(address, len) && len <= STEP && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
         // Something else may lie in the same 64 KiB that needs the title's memory there, or was given it because of such a one. What was only named by
         // addresses in this buffer was this buffer, before the engine said so, or is gone: no two things lie at one address.
@@ -2068,6 +2087,46 @@ impl Space {
         }
     }
 
+    /// Nobody reads what is written into these bytes, which are held: no memory stands behind them any more. What a program writes there is lost, and it
+    /// reads noughts. Only granules that are this buffer's alone, and that nothing else shows. How many bytes went. (Held anew they have memory again.)
+    ///
+    /// Lists on their way may have been led to the tiles: those are nobody's until as many frames have ended as for any buffer that goes.
+    pub(crate) fn hollow(&self, address: u64, len: u64) -> u64 {
+        if !Self::holds(address, len) || self.in_arena(address) {
+            return 0;
+        }
+        let step = address / STEP;
+        let mut b = self.lock();
+        let mine = |b: &Backing, g: u64| {
+            g / PER == step
+                && b.held.get(&g) == Some(&1)
+                && b.places.contains_key(&g)
+                && self.shown_at(g) == 0
+                && !b.taken.contains(&g)
+                && !b.copied.contains(&g)
+                && self.seen_earlier(g).next().is_none()
+                && !self.also_before(g)
+                && b.second.as_ref().is_none_or(|second| !second.at.contains_key(&g))
+        };
+        let those: Vec<u64> = (address.div_ceil(GRANULE)..(address + len) / GRANULE).filter(|&g| mine(&b, g)).collect();
+        if those.is_empty() {
+            return 0;
+        }
+        let Ok(window) = self.window_from(step, 0) else { return 0 };
+        let rows: Vec<Row> = those.chunk_by(|a, b| a + 1 == *b).map(|run| Row { to: (run[0] % PER) as u32, from: 0, tiles: run.len() as u32 }).collect();
+        self.mapper.map(&window.resource, None, &rows);
+        let frame = self.frame.load(Relaxed);
+        for &g in &those {
+            b.shown.remove(&(step as u32, 0, (g % PER) as u32));
+            if let Some(tile) = b.places.remove(&g) {
+                b.hollowed.push_back((frame, tile));
+            }
+            b.hollow.insert(g);
+            self.set_granule(g, NO_ADDRESS);
+        }
+        those.len() as u64 * GRANULE
+    }
+
     /// How many frames there were.
     pub(crate) fn frames(&self) -> u64 {
         self.frame.load(Relaxed)
@@ -2078,8 +2137,23 @@ impl Space {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         look_at_reserve(now);
         let mut b = self.lock();
+        while let Some(&(since, tile)) = b.hollowed.front()
+            && since + FRAMES <= now
+        {
+            b.hollowed.pop_front();
+            let heap = &mut b.heaps[tile.0 as usize];
+            heap.used -= 1;
+            if heap.used == 0 {
+                b.empty.push_back((now, tile.0, Instant::now()));
+            }
+            b.free.insert(tile);
+            self.counts.given_back.fetch_add(GRANULE, Relaxed);
+        }
         while let Some(g) = b.over(now) {
             self.set_copied(&mut b, g, false);
+            if b.hollow.remove(&g) {
+                self.set_granule(g, 0);
+            }
             if let Some(tile) = b.places.remove(&g) {
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
@@ -2354,9 +2428,13 @@ impl Space {
                 }
                 fresh.push(g);
             }
-            if over && !self.also_before(g) {
+            // (One with nothing behind it, [`Self::hollow`], has no place.)
+            if over
+                && !self.also_before(g)
+                && let Some(&tile) = b.places.get(&g)
+            {
                 let before = address / STEP;
-                runs.add(before, 0, (g - before * PER) as u32, b.places[&g]);
+                runs.add(before, 0, (g - before * PER) as u32, tile);
                 over_seam.push(g);
             }
         }
@@ -3516,6 +3594,48 @@ mod tests {
         assert_eq!(second.free.all(), [(0, 5), (6, rest - 6)], "what went is one piece");
         drop(b);
         assert_eq!(space.short(end, 64), Some(short[3]), "the other one keeps its own");
+    }
+
+    /// A buffer nobody reads gives its memory to others, whoever shares a granule with it keeps his, and held anew it has memory again.
+    #[test]
+    fn a_hollow_buffer_takes_what_is_written_and_has_nothing() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        // It ends in the middle of its tenth granule, where another begins.
+        let (at, len) = (6u64 << 30, 9 * GRANULE + 100);
+        let (beside, bytes) = (at + 9 * GRANULE + 256, bytes_of(3, 256));
+        space.hold(at, len).expect("held");
+        space.hold(beside, 256).expect("held");
+        // SAFETY: our own vector.
+        unsafe { space.write(beside, bytes.as_ptr(), 256) }.expect("written");
+        let used = |space: &Space| space.lock().heaps.iter().map(|heap| heap.used).sum::<u32>();
+        assert_eq!(used(&space), 10);
+        assert_eq!((space.hollow(at, len), space.hollow(at, len)), (9 * GRANULE, 0), "once");
+        assert!(space.backed(at, len), "nobody looks for other memory there");
+        // Lists on their way may still write into what it had.
+        assert_eq!(used(&space), 10);
+        (0..FRAMES + 1).for_each(|_| space.frame());
+        assert_eq!(used(&space), 1);
+        let (window, from) = space.place(at).expect("a window");
+        gpu.write_buffer(window, from, &[7; 256]);
+        assert!(gpu.read_buffer(window, from, 256) == [0; 256], "it keeps nothing");
+        let (window, from) = space.place(beside).expect("a window");
+        assert!(gpu.read_buffer(window, from, 256) == bytes, "the other one has its own");
+        // The engine makes it anew.
+        space.let_go(at, len);
+        space.hold(at, len).expect("held");
+        assert_eq!(used(&space), 10);
+        // SAFETY: our own vector.
+        unsafe { space.write(at, bytes.as_ptr(), 256) }.expect("written");
+        let (window, from) = space.place(at).expect("a window");
+        assert!(gpu.read_buffer(window, from, 256) == bytes);
+        // And it goes while it is hollow: nothing is left in the books.
+        assert_eq!(space.hollow(at, len), 9 * GRANULE);
+        space.let_go(at, len);
+        (0..2 * FRAMES).for_each(|_| space.frame());
+        assert!(space.lock().hollow.is_empty() && !space.backed(at, 64));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 
     #[test]

@@ -187,6 +187,16 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     tracing::info!("PC renderer: {threads} threads make pipelines (XIAOHU_NATIVE_PC_PIPELINE_THREADS=auto: by the processors)");
     let pipelines = Pipelines::with(&device, pack.clone(), super::filling::threads_in_play(threads), compiled)?.at_most(most).without(broken(&device, folder.as_deref()).map(|broken| if super::filling::amds_compiler() { broken.in_play() } else { broken })).guarded(without_it);
     let pipelines = if super::defer::on() { pipelines.resting(super::defer::others_rest).deferring(frames::world_drawn) } else { pipelines };
+    let yields = &crate::engine::parts::BESIDE_YIELDS;
+    let pipelines = if !yields.wanted() {
+        pipelines
+    } else if super::defer::on() {
+        yields.is_not("XIAOHU_NATIVE_PC_RENDER_DEFER=1 does the same");
+        pipelines
+    } else {
+        yields.is_there("while a draw stands for its pipeline no other is begun ahead, and in play one at a time");
+        pipelines.yielding(|| crate::engine::parts::BESIDE_YIELDS.works(), frames::world_drawn)
+    };
     let space = Arc::new(Space::new(&device)?);
     let asked_near = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_NEAR");
     let asked_written = xiaohu_native_core::switch::on("XIAOHU_NATIVE_PC_RENDER_NEAR_WRITTEN");

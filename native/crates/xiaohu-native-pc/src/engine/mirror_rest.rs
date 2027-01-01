@@ -56,7 +56,7 @@ unsafe extern "system" fn mirrors() {
             WHY[0].fetch_add(refused.into(), Relaxed);
             WHY[1].fetch_add((!ready).into(), Relaxed);
             let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-            let step = state.frame(title, MIRROR_REST.works(), refused || !ready, (COUNT, APART), gather_rest::walk(true).unwrap_or(RULE));
+            let step = state.frame(title, MIRROR_REST.works(), refused || !ready, (COUNT, APART), gather_rest::walk(true).unwrap_or(RULE), [false; 2]);
             WIDER.fetch_add(state.rested_wider().into(), Relaxed);
             step
         };

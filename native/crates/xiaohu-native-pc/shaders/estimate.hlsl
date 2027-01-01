@@ -3,6 +3,7 @@
 //
 //   dxc -HV 2018 -T cs_6_6 -E <entry> -Fo estimate_<entry>.dxil estimate.hlsl
 //   (corner: vs_6_6, mirror: ps_6_6)
+//   (gather_half: the same; its file is empty until somebody compiles it)
 //   (raise_shared: until it is compiled its file is empty, and its switch does nothing)
 #define RS "RootConstants(num32BitConstants=6, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))," \
            "DescriptorTable(UAV(u0, flags=DESCRIPTORS_VOLATILE)), UAV(u1), UAV(u2)"
@@ -235,9 +236,7 @@ void light_at(float3 p, uint at0) {
     put(at0 + 1, float4(green / whole - light.g * toward, light.g));
     put(at0 + 2, float4(blue / whole - light.b * toward, light.b));
 }
-[RootSignature(RS)]
-[numthreads(32, 1, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+void gather_at(uint2 at) {
     // The CPU can record a keep ahead of a gather that executes first.
     if (cells[CELLS].a == 0.0) return;
     float2 size = float2(width, height);
@@ -297,6 +296,19 @@ void gather(uint3 at : SV_DispatchThreadID) {
     put(OTHER_Z + point_at, float4(p.z, others));
     // The UAV barrier after this dispatch makes the points and flag visible together.
     if (point_at == 0) put(POINTS_READY, float4(1, 0, 0, 0));
+}
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void gather(uint3 at : SV_DispatchThreadID) {
+    gather_at(at.xy);
+}
+// Every other point, like the fields of a chessboard of one colour, and the others the next time (bit 1 of `count`). Each texel lies between four points, and two
+// of them are of this frame. The others say how far away their surface was, so one that is no longer there counts for next to nothing (`at_depth`).
+#define OTHER_HALF 2u
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void gather_half(uint3 at : SV_DispatchThreadID) {
+    gather_at(uint2(at.x, at.y * 2 + ((at.x + ((count & OTHER_HALF) != 0 ? 1 : 0)) & 1)));
 }
 // The listed surfaces' light, shared out evenly: done in the gather by the thread that found
 // it, one bar made all the threads that run together wait for a second walk over the cells.

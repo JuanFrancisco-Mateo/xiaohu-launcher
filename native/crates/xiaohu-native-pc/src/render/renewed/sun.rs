@@ -15,24 +15,36 @@ const FLOAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 const WORDS: DXGI_FORMAT = DXGI_FORMAT_R32G32_UINT;
 const WORD: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
 
-/// The pictures it reads, from register 5 on. (The one at [`BITS`] is a list.)
-const READ: [DXGI_FORMAT; 24] = [
-    FLOAT, FLOAT, RGBA, WORD, FLOAT, FLOAT, RGBA, RGBA, FLOAT, RGBA, RGBA, FLOATS, FLOAT, RGBA, FLOAT, FLOAT, FLOATS, WORDS, RGBA, RGBA, RGBA, RGBA, RGBA, RGBA,
+/// The pictures it reads, from register 5 on. (The one at [`BITS`] is a list. The last, with a texel a tile, is for the programs for every other pixel alone:
+/// `chequered.rs`.)
+const READ: [DXGI_FORMAT; 25] = [
+    FLOAT, FLOAT, RGBA, WORD, FLOAT, FLOAT, RGBA, RGBA, FLOAT, RGBA, RGBA, FLOATS, FLOAT, RGBA, FLOAT, FLOAT, FLOATS, WORDS, RGBA, RGBA, RGBA, RGBA, RGBA, RGBA, WORD,
 ];
 const CASTERS: usize = 0;
 const CLEAR: usize = 1;
 const COLOUR: usize = 2;
-const DEPTH: usize = 5;
+pub(super) const DEPTH: usize = 5;
+pub(super) const BEHIND: usize = 8;
 const NOISE: usize = 12;
 const BITS: usize = 15;
-const KIND: usize = 17;
+pub(super) const KIND: usize = 17;
+const MATERIAL: usize = 18;
 const NORMAL: usize = 22;
+pub(super) const TILES: usize = 24;
+
+/// Which of them a program has at which register, from 5 on, and which of the raw buffers of the root it has at 128 to 131.
+pub(super) struct Registers {
+    pub(super) read: &'static [usize],
+    pub(super) raw: [usize; 4],
+}
+
+const EVERY_PIXEL: Registers = Registers { read: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23], raw: [0, 1, 2, 3] };
 
 /// A cascade of the shadow map is this wide and high; the four stand one below the other.
-const MAP: u32 = 128;
+pub(super) const MAP: u32 = 128;
 /// How deep in the shadow map the wall is.
 const WALL: f32 = 0.5;
-const NOTHING: u32 = 0x7fc0_1234;
+pub(super) const NOTHING: u32 = 0x7fc0_1234;
 
 fn words(format: DXGI_FORMAT) -> usize {
     match format {
@@ -44,19 +56,19 @@ fn words(format: DXGI_FORMAT) -> usize {
 
 /// What stands before the wall at a place of the first cascade: the depth of a caster, and depth and colour of one that lets light through.
 #[derive(Clone, Copy)]
-struct Before {
-    caster: f32,
-    clear: f32,
-    colour: [f32; 3],
+pub(super) struct Before {
+    pub(super) caster: f32,
+    pub(super) clear: f32,
+    pub(super) colour: [f32; 3],
 }
 
-const OPEN: Before = Before { caster: 1.0, clear: 1.0, colour: [1.0; 3] };
+pub(super) const OPEN: Before = Before { caster: 1.0, clear: 1.0, colour: [1.0; 3] };
 
-struct Scene {
-    size: [u32; 2],
-    read: Vec<Vec<u32>>,
+pub(super) struct Scene {
+    pub(super) size: [u32; 2],
+    pub(super) read: Vec<Vec<u32>>,
     /// The constants at registers 128 to 135, then the raw buffers at 128 to 131.
-    root: [Vec<u32>; 12],
+    pub(super) root: [Vec<u32>; 12],
     /// The raw buffers of the table, and how many words before the console's each view begins.
     raw: [Vec<u32>; 5],
     early: [u32; 5],
@@ -64,16 +76,16 @@ struct Scene {
     groups: u32,
 }
 
-struct Said {
-    colour: Vec<u32>,
-    light: Vec<u32>,
-    tiles: Vec<u32>,
+pub(super) struct Said {
+    pub(super) colour: Vec<u32>,
+    pub(super) light: Vec<u32>,
+    pub(super) tiles: Vec<u32>,
 }
 
 impl Scene {
     /// A wall ten metres away that fills the picture, straight towards the sun. `tiles`: the tiles that are to be lit.
-    fn of(size: [u32; 2], tiles: &[[u32; 2]], before: impl Fn(u32, u32) -> Before) -> Scene {
-        let sizes = |i: usize| if i <= COLOUR { [MAP, MAP * 4] } else { size };
+    pub(super) fn of(size: [u32; 2], tiles: &[[u32; 2]], before: impl Fn(u32, u32) -> Before) -> Scene {
+        let sizes = |i: usize| extent(i, size);
         let read = READ.iter().enumerate().map(|(i, &f)| vec![0; (sizes(i)[0] * sizes(i)[1]) as usize * words(f)]).collect();
         let bits = |all: &[(usize, f32)], len: usize| {
             let mut w = vec![0u32; len];
@@ -125,13 +137,18 @@ impl Scene {
         s
     }
 
-    fn put(&mut self, picture: usize, at: usize, texel: &[u32]) {
+    pub(super) fn put(&mut self, picture: usize, at: usize, texel: &[u32]) {
         let n = words(READ[picture]);
         self.read[picture][at * n..][..texel.len()].copy_from_slice(texel);
     }
 
     /// What `code` makes of it.
     fn run(&self, gpu: &Gpu, code: &[u8]) -> Said {
+        self.run_with(gpu, code, &EVERY_PIXEL)
+    }
+
+    /// The same for a program with its inputs at these registers.
+    pub(super) fn run_with(&self, gpu: &Gpu, code: &[u8], registers: &Registers) -> Said {
         let buffer = |words: &[u32]| {
             let b = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, words.len().max(64).next_multiple_of(64) as u64 * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             gpu.write_buffer(&b, 0, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
@@ -139,12 +156,17 @@ impl Scene {
         };
         let fill = |f, size: [u32; 2], texels: &[u32], flags| {
             let t = texture(&gpu.device, f, size, flags);
-            gpu.copy_rows(&t, &buffer(texels), f, size, size[0] * words(f) as u32 * 4, true);
+            let row = size[0] as usize * words(f);
+            let rows: Vec<u32> = texels.chunks_exact(row).flat_map(|one| one.iter().copied().chain(std::iter::repeat_n(0, pitch(row) - row))).collect();
+            gpu.copy_rows(&t, &buffer(&rows), f, size, pitch(row) as u32 * 4, true);
             let used = if flags == D3D12_RESOURCE_FLAG_NONE { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
             turn(gpu, &t, D3D12_RESOURCE_STATE_COPY_DEST, used);
             t
         };
-        let root = self.root.each_ref().map(|w| buffer(w));
+        // (The march finds the depth by its place in the heap.)
+        let mut root = self.root.clone();
+        root[5][134] = 5 + registers.read.iter().position(|&i| i == DEPTH).expect("the depth") as u32;
+        let root = root.each_ref().map(|w| buffer(w));
         let raw = std::array::from_fn(|i| buffer(&[vec![u32::MAX; self.early[i] as usize], self.raw[i].clone()].concat()));
         let read: Vec<ID3D12Resource> = READ
             .iter()
@@ -152,8 +174,7 @@ impl Scene {
             .enumerate()
             .map(|(i, (&f, texels))| match i {
                 BITS => buffer(texels),
-                CASTERS..=COLOUR => fill(f, [MAP, MAP * 4], texels, D3D12_RESOURCE_FLAG_NONE),
-                _ => fill(f, self.size, texels, D3D12_RESOURCE_FLAG_NONE),
+                _ => fill(f, extent(i, self.size), texels, D3D12_RESOURCE_FLAG_NONE),
             })
             .collect();
         let count = (self.size[0] * self.size[1]) as usize;
@@ -161,21 +182,37 @@ impl Scene {
         let tiles = buffer(&self.tiles);
         // (Two bits each, from the top down.)
         let shifts = self.early.iter().zip([30, 28, 26, 24, 22]).fold(0, |all, (e, at)| all | e << at);
-        launch(gpu, code, &root, &raw, &read, [&tiles, &written[0], &written[1]], [self.tiles.len() as u32, shifts, self.groups]);
+        launch(gpu, code, registers, &root, &raw, &read, [&tiles, &written[0], &written[1]], [self.tiles.len() as u32, shifts, self.groups]);
         let said = |b: &ID3D12Resource, len: usize| gpu.read_buffer(b, 0, len as u64 * 4).as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>();
         let [colour, light] = [(RGBA, 0), (FLOAT, 1)].map(|(f, i): (_, usize)| {
-            let b = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (count * words(f) * 4) as u64, D3D12_RESOURCE_FLAG_NONE);
+            let row = self.size[0] as usize * words(f);
+            let all = pitch(row) * self.size[1] as usize;
+            let b = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, all as u64 * 4, D3D12_RESOURCE_FLAG_NONE);
             turn(gpu, &written[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            gpu.copy_rows(&written[i], &b, f, self.size, self.size[0] * words(f) as u32 * 4, false);
-            said(&b, count * words(f))
+            gpu.copy_rows(&written[i], &b, f, self.size, pitch(row) as u32 * 4, false);
+            said(&b, all).chunks_exact(pitch(row)).flat_map(|one| one[..row].iter().copied()).collect()
         });
         Said { colour, light, tiles: said(&tiles, self.tiles.len()) }
     }
 
     /// The light at a pixel and its colour.
-    fn says(&self, said: &Said, [x, y]: [u32; 2]) -> [f32; 4] {
+    pub(super) fn says(&self, said: &Said, [x, y]: [u32; 2]) -> [f32; 4] {
         let i = (y * self.size[0] + x) as usize;
         [said.light[i], said.colour[i * 4], said.colour[i * 4 + 1], said.colour[i * 4 + 2]].map(f32::from_bits)
+    }
+}
+
+/// How many words a row of so many takes in a buffer that is copied to or from a picture: D3D12 wants 256 bytes or a multiple.
+fn pitch(row: usize) -> usize {
+    row.next_multiple_of(64)
+}
+
+/// How wide and high a picture is.
+fn extent(picture: usize, size: [u32; 2]) -> [u32; 2] {
+    match picture {
+        CASTERS..=COLOUR => [MAP, MAP * 4],
+        TILES => size.map(|side| side.div_ceil(16)),
+        _ => size,
     }
 }
 
@@ -201,6 +238,7 @@ fn turn(gpu: &Gpu, texture: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3
 fn launch(
     gpu: &Gpu,
     code: &[u8],
+    registers: &Registers,
     root: &[ID3D12Resource; 12],
     raw: &[ID3D12Resource; 5],
     read: &[ID3D12Resource],
@@ -211,7 +249,7 @@ fn launch(
     unsafe {
         let heap: ID3D12DescriptorHeap = gpu
             .device
-            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 32, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 40, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })
             .unwrap();
         let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         let place = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + i * step };
@@ -225,7 +263,9 @@ fn launch(
             gpu.device.CreateShaderResourceView(b, Some(&desc), place(at));
         };
         raw.iter().enumerate().for_each(|(i, b)| list(b, DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW, i));
-        for (i, t) in read.iter().enumerate() {
+        let count = registers.read.len();
+        for (n, &i) in registers.read.iter().enumerate() {
+            let t = &read[i];
             let layers = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: READ[i],
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -233,8 +273,8 @@ fn launch(
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() } },
             };
             match i {
-                BITS => list(t, FLOAT, D3D12_BUFFER_SRV_FLAG_NONE, 5 + i),
-                _ => gpu.device.CreateShaderResourceView(t, (i == NOISE).then_some(&raw const layers), place(5 + i)),
+                BITS => list(t, FLOAT, D3D12_BUFFER_SRV_FLAG_NONE, 5 + n),
+                _ => gpu.device.CreateShaderResourceView(t, (i == NOISE).then_some(&raw const layers), place(5 + n)),
             }
         }
         let tiles = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -242,10 +282,10 @@ fn launch(
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: words, ..Default::default() } },
         };
-        written.iter().enumerate().for_each(|(i, w)| gpu.device.CreateUnorderedAccessView(*w, None, (i == 0).then_some(&raw const tiles), place(29 + i)));
+        written.iter().enumerate().for_each(|(i, w)| gpu.device.CreateUnorderedAccessView(*w, None, (i == 0).then_some(&raw const tiles), place(5 + count + i)));
 
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE { RangeType: kind, NumDescriptors: count, BaseShaderRegister: 0, RegisterSpace: 2, OffsetInDescriptorsFromTableStart: at };
-        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 29, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 29)];
+        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5 + count as u32, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 5 + count as u32)];
         let address = |kind, register| D3D12_ROOT_PARAMETER {
             ParameterType: kind,
             Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 1 } },
@@ -307,7 +347,7 @@ fn launch(
             l.SetPipelineState(&pipeline);
             l.SetComputeRoot32BitConstants(0, 12, [0, 0, 0, 0, 0, 0, 0, 0, shifts, 0, 0, 0].as_ptr().cast(), 0);
             root[..8].iter().zip(1..).for_each(|(b, i)| l.SetComputeRootConstantBufferView(i, b.GetGPUVirtualAddress()));
-            root[8..].iter().zip(9..).for_each(|(b, i)| l.SetComputeRootShaderResourceView(i, b.GetGPUVirtualAddress()));
+            registers.raw.iter().zip(9..).for_each(|(&b, i)| l.SetComputeRootShaderResourceView(i, root[8 + b].GetGPUVirtualAddress()));
             l.SetComputeRootDescriptorTable(13, heap.GetGPUDescriptorHandleForHeapStart());
             l.Dispatch(groups, 1, 1);
         });
@@ -318,12 +358,12 @@ fn ours() -> &'static [u8] {
     super::SUN_ON_NVIDIA.1[0]
 }
 
-fn every_tile(size: [u32; 2]) -> Vec<[u32; 2]> {
+pub(super) fn every_tile(size: [u32; 2]) -> Vec<[u32; 2]> {
     (0..size[1].div_ceil(16)).flat_map(|y| (0..size[0].div_ceil(16)).map(move |x| [x, y])).collect()
 }
 
 #[track_caller]
-fn about(said: &[f32], want: &[f32], what: &str) {
+pub(super) fn about(said: &[f32], want: &[f32], what: &str) {
     assert!(said.iter().zip(want).all(|(s, w)| (s - w).abs() < 0.01), "{what}: {said:?}, not {want:?}");
 }
 
@@ -365,6 +405,91 @@ fn it_lights_the_tiles_its_list_names() {
     }
 }
 
+/// Numbers below 2 to the 28, the same in every run.
+pub(super) fn numbers() -> impl FnMut() -> u32 {
+    let mut seed = 0x1234_5678u32;
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed >> 4
+    }
+}
+
+/// Made-up pictures with everything the programs look at in them. `round`: with a colour or without (every fourth), and some of the switches.
+pub(super) fn made_up(size: [u32; 2], round: u32, any: &mut impl FnMut() -> u32) -> Scene {
+    let tinted = round % 4 != 0;
+    let mut unit = |top: f32| any() as f32 / 268_435_456.0 * top;
+    // One value to a block of eight by eight.
+    let blocks: Vec<[f32; 8]> = (0..(MAP / 8) * (MAP / 8) * 4 + size[0].div_ceil(8) * size[1].div_ceil(8)).map(|_| [0; 8].map(|_| unit(1.0))).collect();
+    let mut s = Scene::of(size, &every_tile(size), |_, _| OPEN);
+    for i in 0..(MAP * MAP * 4) as usize {
+        let b = blocks[i / MAP as usize / 8 * (MAP as usize / 8) + i % MAP as usize / 8];
+        s.put(CASTERS, i, &[(if b[0] < 0.4 { 0.2 + b[1] * 0.5 } else { 1.0 }).to_bits()]);
+        if tinted && b[2] < 0.4 {
+            s.put(CLEAR, i, &[(0.2 + b[3] * 0.5).to_bits()]);
+            s.put(COLOUR, i, &[b[4], b[5], b[6], 1.0].map(f32::to_bits));
+        }
+    }
+    for i in 0..(size[0] * size[1]) as usize {
+        let b = blocks[(MAP / 8 * MAP / 8 * 4) as usize + i / size[0] as usize / 8 * size[0].div_ceil(8) as usize + i % size[0] as usize / 8];
+        let byte = |v: f32| (v * 255.0).floor() / 255.0;
+        for (picture, &format) in READ.iter().enumerate().take(TILES).skip(3) {
+            let texel = [0; 4].map(|_| match format {
+                WORD | WORDS => unit(65536.0) as u32,
+                _ => byte(unit(1.0)).to_bits(),
+            });
+            s.put(picture, i, &texel[..words(format)]);
+        }
+        // Surfaces: four in ten plain, the rest of any kind; most of them turned to the camera more or less, at 6 to 14 metres.
+        let plain = b[0] < 0.4;
+        s.put(KIND, i, &[0, if plain { 0 } else { (b[1] * 256.0) as u32 }]);
+        s.put(MATERIAL, i, &[b[4], b[5], b[6], if plain { 0.0 } else { byte(b[2]) }].map(f32::to_bits));
+        if b[7] < 0.7 {
+            s.put(NORMAL, i, &[byte(b[3]), byte(unit(1.0)), 8.25 / 255.0, 128.25 / 255.0].map(f32::to_bits));
+        }
+        s.put(DEPTH, i, &[(1.0 - 1.0 / (6.0 + b[6] * 8.0 + unit(0.02))).to_bits()]);
+        s.put(4, i, &[(6.0 + b[6] * 8.0 + unit(0.2)).to_bits()]);
+        s.put(BITS, i, &[unit(1e9) as u32]);
+    }
+    let mut set = |at: usize, first: usize, values: &[f32]| values.iter().zip(first..).for_each(|(v, i)| s.root[at][i] = v.to_bits());
+    // The march towards the sun over the picture's depth: its lengths, thicknesses and strengths, and from the camera's space to the screen.
+    set(0, 24, &[0.05, 0.9, 0.25, 1e-4, -0.01, 0.01, 0.4]);
+    [(38, 0.5), (39, 0.007), (45, 0.016), (46, 0.9), (68, 0.9), (69, 0.5)].iter().for_each(|&(i, v)| set(0, i, &[v]));
+    set(0, 60, &[0.98, 0.005, 0.9]);
+    set(0, 64, &[300.0, 400.0, 0.97, 0.03]);
+    set(0, 124, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -1.0, 0.0]);
+    set(2, 98, &[-1.0, -1.0, 0.0, 0.0, -1.0, 0.0]);
+    // The cascades: how far each reaches, its search, its penumbra and its bias; and the clouds' shadow.
+    for (cascade, across) in [0.09, 0.06, 0.04, 0.02].into_iter().enumerate() {
+        set(1, 36 + cascade * 4, &[across, across, 0.05]);
+    }
+    set(1, 19, &[0.03, 0.005, 0.08, 0.25, 0.0, 9.0, 6.0, 1.5, 3.0, 4000.0, 2000.0, 1000.0, 500.0]);
+    set(1, 68, &[5e-4, 5e-4, 1e-3, 1e-3, 2e-3, 2e-3, 3e-3, 3e-3, 3e-3, 3e-3, 4e-3, 4e-3]);
+    set(1, 132, &[0.05, 0.0, 0.0, 0.5, 0.0, 0.05, 0.0, 0.5, 0.1, 0.0, 0.0, 0.5]);
+    set(11, 145, &[0.8, 0.1]);
+    // What the air takes of the light, and marks on the ground.
+    set(3, 448, &[0.1; 12]);
+    set(3, 460, &[0.01, 0.02, 0.03]);
+    set(3, 464, &[0.02, 0.01, 0.03, 5.0]);
+    set(4, 14, &[0.3, 0.4, 0.5, 0.0, 0.0, 0.0, 0.2, 0.3, 0.4]);
+    set(6, 0, &[0.05, 0.0, 0.0, 0.5, 0.0, 0.05, 0.0, 0.5]);
+    set(9, 77, &[0.5]);
+    set(9, 331, &[(round / 2 % 2) as f32]);
+    // Switches.
+    let mut number = |below: f32| unit(below) as u32;
+    [(63, 8192.0), (70, 4.0), (73, 2.0), (74, 2.0)].iter().for_each(|&(i, n)| s.root[0][i] = number(n));
+    (s.root[1][34], s.root[1][35], s.root[1][113]) = (number(2.0), (3.0 + (round / 8) as f32).to_bits(), number(2.0));
+    s.root[3][463] = number(16.0);
+    [(380, 64.0), (383, 9.0), (384, 9.0)].iter().for_each(|&(i, n)| s.root[9][i] = number(n));
+    s.raw[..4].iter_mut().flatten().for_each(|w| *w = number(4_194_304.0));
+    // (The second has directions: of zeros, each program would divide by none in its own way.)
+    s.raw[1].iter_mut().for_each(|w| *w = (number(2001.0) as f32 / 1000.0 - 1.0).to_bits());
+    s.early = [0; 5].map(|_| number(4.0));
+    s.tiles[..s.groups as usize].iter_mut().for_each(|w| *w |= number(65536.0) << 16);
+    s
+}
+
 /// Made-up pictures with everything the program looks at in them, through the title's own and through ours.
 #[test]
 #[ignore = "needs the pack (a player's own)"]
@@ -375,87 +500,12 @@ fn it_says_what_the_titles_own_program_says() {
     let pack = Pack::open(&real()).unwrap();
     let theirs = pack.program(super::SUN_ON_NVIDIA.0, Stage::Compute).unwrap().code;
     assert!(super::on([false, true], super::SUN_ON_NVIDIA.0, Stage::Compute, &theirs).is_some(), "this pack's binds something else, and stays");
-    let mut seed = 0x1234_5678u32;
-    let mut any = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        seed >> 4
-    };
+    let mut any = numbers();
     let size = [640u32, 368];
     // Lit, in part, dark, and in a colour.
     let mut seen = [0; 4];
     for round in 0..16 {
-        let tinted = round % 4 != 0;
-        let mut unit = |top: f32| any() as f32 / 268_435_456.0 * top;
-        // One value to a block of eight by eight.
-        let blocks: Vec<[f32; 8]> = (0..(MAP / 8) * (MAP / 8) * 4 + (size[0] / 8) * (size[1] / 8)).map(|_| [0; 8].map(|_| unit(1.0))).collect();
-        let mut s = Scene::of(size, &every_tile(size), |_, _| OPEN);
-        for i in 0..(MAP * MAP * 4) as usize {
-            let b = blocks[i / MAP as usize / 8 * (MAP as usize / 8) + i % MAP as usize / 8];
-            s.put(CASTERS, i, &[(if b[0] < 0.4 { 0.2 + b[1] * 0.5 } else { 1.0 }).to_bits()]);
-            if tinted && b[2] < 0.4 {
-                s.put(CLEAR, i, &[(0.2 + b[3] * 0.5).to_bits()]);
-                s.put(COLOUR, i, &[b[4], b[5], b[6], 1.0].map(f32::to_bits));
-            }
-        }
-        for i in 0..(size[0] * size[1]) as usize {
-            let b = blocks[(MAP / 8 * MAP / 8 * 4) as usize + i / size[0] as usize / 8 * (size[0] as usize / 8) + i % size[0] as usize / 8];
-            let byte = |v: f32| (v * 255.0).floor() / 255.0;
-            for (picture, &format) in READ.iter().enumerate().skip(3) {
-                let texel = [0; 4].map(|_| match format {
-                    WORD | WORDS => unit(65536.0) as u32,
-                    _ => byte(unit(1.0)).to_bits(),
-                });
-                s.put(picture, i, &texel[..words(format)]);
-            }
-            // Surfaces: four in ten plain, the rest of any kind; most of them turned to the camera more or less, at 6 to 14 metres.
-            let plain = b[0] < 0.4;
-            s.put(KIND, i, &[0, if plain { 0 } else { (b[1] * 256.0) as u32 }]);
-            s.put(READ.len() - 6, i, &[b[4], b[5], b[6], if plain { 0.0 } else { byte(b[2]) }].map(f32::to_bits));
-            if b[7] < 0.7 {
-                s.put(NORMAL, i, &[byte(b[3]), byte(unit(1.0)), 8.25 / 255.0, 128.25 / 255.0].map(f32::to_bits));
-            }
-            s.put(DEPTH, i, &[(1.0 - 1.0 / (6.0 + b[6] * 8.0 + unit(0.02))).to_bits()]);
-            s.put(4, i, &[(6.0 + b[6] * 8.0 + unit(0.2)).to_bits()]);
-            s.put(BITS, i, &[unit(1e9) as u32]);
-        }
-        let mut set = |at: usize, first: usize, values: &[f32]| values.iter().zip(first..).for_each(|(v, i)| s.root[at][i] = v.to_bits());
-        // The march towards the sun over the picture's depth: its lengths, thicknesses and strengths, and from the camera's space to the screen.
-        set(0, 24, &[0.05, 0.9, 0.25, 1e-4, -0.01, 0.01, 0.4]);
-        [(38, 0.5), (39, 0.007), (45, 0.016), (46, 0.9), (68, 0.9), (69, 0.5)].iter().for_each(|&(i, v)| set(0, i, &[v]));
-        set(0, 60, &[0.98, 0.005, 0.9]);
-        set(0, 64, &[300.0, 400.0, 0.97, 0.03]);
-        set(0, 124, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -1.0, 0.0]);
-        set(2, 98, &[-1.0, -1.0, 0.0, 0.0, -1.0, 0.0]);
-        // The cascades: how far each reaches, its search, its penumbra and its bias; and the clouds' shadow.
-        for (cascade, across) in [0.09, 0.06, 0.04, 0.02].into_iter().enumerate() {
-            set(1, 36 + cascade * 4, &[across, across, 0.05]);
-        }
-        set(1, 19, &[0.03, 0.005, 0.08, 0.25, 0.0, 9.0, 6.0, 1.5, 3.0, 4000.0, 2000.0, 1000.0, 500.0]);
-        set(1, 68, &[5e-4, 5e-4, 1e-3, 1e-3, 2e-3, 2e-3, 3e-3, 3e-3, 3e-3, 3e-3, 4e-3, 4e-3]);
-        set(1, 132, &[0.05, 0.0, 0.0, 0.5, 0.0, 0.05, 0.0, 0.5, 0.1, 0.0, 0.0, 0.5]);
-        set(11, 145, &[0.8, 0.1]);
-        // What the air takes of the light, and marks on the ground.
-        set(3, 448, &[0.1; 12]);
-        set(3, 460, &[0.01, 0.02, 0.03]);
-        set(3, 464, &[0.02, 0.01, 0.03, 5.0]);
-        set(4, 14, &[0.3, 0.4, 0.5, 0.0, 0.0, 0.0, 0.2, 0.3, 0.4]);
-        set(6, 0, &[0.05, 0.0, 0.0, 0.5, 0.0, 0.05, 0.0, 0.5]);
-        set(9, 77, &[0.5]);
-        set(9, 331, &[(round / 2 % 2) as f32]);
-        // Switches.
-        let mut number = |below: f32| unit(below) as u32;
-        [(63, 8192.0), (70, 4.0), (73, 2.0), (74, 2.0)].iter().for_each(|&(i, n)| s.root[0][i] = number(n));
-        (s.root[1][34], s.root[1][35], s.root[1][113]) = (number(2.0), (3.0 + (round / 8) as f32).to_bits(), number(2.0));
-        s.root[3][463] = number(16.0);
-        [(380, 64.0), (383, 9.0), (384, 9.0)].iter().for_each(|&(i, n)| s.root[9][i] = number(n));
-        s.raw[..4].iter_mut().flatten().for_each(|w| *w = number(4_194_304.0));
-        // (The second has directions: of zeros, each program would divide by none in its own way.)
-        s.raw[1].iter_mut().for_each(|w| *w = (number(2001.0) as f32 / 1000.0 - 1.0).to_bits());
-        s.early = [0; 5].map(|_| number(4.0));
-        s.tiles[..s.groups as usize].iter_mut().for_each(|w| *w |= number(65536.0) << 16);
-
+        let s = made_up(size, round, &mut any);
         let [a, b] = [&*theirs, ours()].map(|code| s.run(&gpu, code));
         // (To what a picture of eight bits shows.)
         let near = |a: &u32, b: &u32| {

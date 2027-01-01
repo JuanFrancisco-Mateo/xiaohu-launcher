@@ -105,7 +105,7 @@ impl Target {
             Target::Warmth => Some("0%"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
-            Target::Reflex => Some("on"),
+            Target::Reflex => Some("off"),
             Target::FrameGeneration => Some("off"),
             // (Whoever can on this card: `render/generate.rs` says who.)
             Target::FrameGenerator => Some("auto"),
@@ -594,7 +594,7 @@ const XIAOHU_NATIVES: &[Setting] = &[
         key: "reflex",
         page: Page::Picture,
         label: "NVIDIA Reflex",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
+        about: "Quicker controls: the game begins each frame as late as the card can take it, so what the pad does shows sooner. Costs some fps, so it is off by itself. Boost also holds the card at its highest clock. Frame generation has it on while it makes frames, unless you choose Off here; DLSS by way of Streamline always does. NVIDIA cards.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,

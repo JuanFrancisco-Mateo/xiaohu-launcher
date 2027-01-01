@@ -3,7 +3,6 @@
 //! shown at once and given when the player lets go: each change stops the picture for a moment.
 use std::time::{Duration, Instant};
 
-use super::base::begin;
 use super::base::core::i18n;
 use super::base::game::settings::{Setting, Target};
 use super::base::gpu::overlay::dmenu::{Knob, MARKS};
@@ -88,13 +87,11 @@ pub(super) fn by_dlss(s: &State) -> bool {
 }
 
 /// The last percent the bar goes to, and the text that says why that is not 100.
-pub(super) fn end(output: (u32, u32), sixty: bool) -> (u32, Option<&'static str>) {
+///
+/// (Beside "60 fps" it ends there too: what that gives the row stands until the player moves the bar, and then his choice counts, `base/sixty_own.rs`.)
+pub(super) fn end(output: (u32, u32)) -> (u32, Option<&'static str>) {
     let lit = upscaler::last_percent([output.0, output.1]);
-    // (Beside "60 fps", which draws no more than Balanced, or Quality where it is to be sharper.)
-    let most = begin::sixty_ends_at();
-    if sixty && most <= lit {
-        (most, Some("look.scale.fps60"))
-    } else if lit < MOST {
+    if lit < MOST {
         (lit.max(LEAST), Some("look.scale.wide"))
     } else {
         (MOST, None)
@@ -130,7 +127,7 @@ pub(super) fn knob(part: f64, end: u32) -> Knob {
 
 /// The end of the bar as the settings stand.
 pub(super) fn end_now(s: &State) -> (u32, Option<&'static str>) {
-    end(super::look::output_size(s), begin::sixty_runs())
+    end(super::look::output_size(s))
 }
 
 /// A key's step, or the arrow of a pad: bigger while it is held or with Shift.
@@ -164,6 +161,8 @@ pub(super) fn give(s: &mut State) {
     // (Moved away and back: what nobody chose stays unchosen, and 0.6667 of a variable what it is.)
     if percent(shown_part(s, moved.opt)) != moved.to {
         let to = pick(s.opts[moved.opt].def, moved.to);
+        // (Moved beside "60 fps": the row is the player's from here on. One that only was touched stays what it was.)
+        super::base::sixty_own::by_hand(s, super::look::Item::Opt(moved.opt));
         menu::change(s, moved.opt, to);
     }
 }
@@ -240,13 +239,12 @@ mod tests {
         assert!(knob.marks.is_sorted());
     }
 
-    /// Beside "60 fps" it ends at Balanced, on a very wide picture at 4096 pixels; what was chosen past that stays until it is moved.
+    /// On a very wide picture it ends at 4096 pixels; what was chosen past that stays until it is moved. ("60 fps" does not end it: who moves it has chosen.)
     #[test]
     fn it_ends_where_more_cannot_be_drawn() {
-        assert_eq!(end((2560, 1440), false), (100, None));
-        assert_eq!(end((3840, 2160), true), (58, Some("look.scale.fps60")));
-        assert_eq!(end((5120, 1440), false), (80, Some("look.scale.wide")));
-        assert_eq!(end((5120, 1440), true).0, 58);
+        assert_eq!(end((2560, 1440)), (100, None));
+        assert_eq!(end((3840, 2160)), (100, None));
+        assert_eq!(end((5120, 1440)), (80, Some("look.scale.wide")));
         assert_eq!((step(100, true, 1, 80), step(100, false, 1, 80), step(80, true, 1, 80)), (100, 80, 80));
     }
 

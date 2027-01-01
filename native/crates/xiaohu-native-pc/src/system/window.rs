@@ -468,6 +468,26 @@ extern "system" fn create(
     window
 }
 
+/// This game is about to end and another one of ours begins in its place: that one may bring its window to the front, which Windows lets a program do only
+/// if the one in front says so. (1 Jan 2027: behind "Tune my PC" the taskbar lay over the game until somebody clicked it.) Only where the game itself is in
+/// front now: whoever has gone to another program stays there. And Windows takes the word back by itself as soon as the player presses a key or a button
+/// anywhere else. `to`: the new process; none: it is not there yet, and whoever comes may.
+pub(super) fn hands_on_the_front(to: Option<u32>) {
+    let mut whose = 0;
+    // SAFETY: plain questions, and a word to Windows about its own rule.
+    let (front, heard) = unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut whose);
+        let front = whose == std::process::id();
+        (front, front && AllowSetForegroundWindow(to.unwrap_or(ASFW_ANY)) != 0)
+    };
+    let who = if to.is_some() { "the new one" } else { "the next one" };
+    tracing::info!("window: {}", match (front, heard) {
+        (true, true) => format!("the game is in front, and {who} may be"),
+        (true, false) => format!("the game is in front, and Windows does not let {who} be told that it may"),
+        (false, _) => "another program is in front, and stays there".to_owned(),
+    });
+}
+
 /// (It is shown, and comes to the front, however the engine wishes to show it.)
 extern "system" fn show(window: HWND, _how: i32) -> i32 {
     // SAFETY: the engine's window.
@@ -475,7 +495,11 @@ extern "system" fn show(window: HWND, _how: i32) -> i32 {
         let was = ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
         if ours() == Some(window) {
-            BEHIND.store(GetForegroundWindow() != window, Release);
+            let behind = GetForegroundWindow() != window;
+            BEHIND.store(behind, Release);
+            if behind {
+                tracing::info!("window: it is shown, and Windows keeps another program in front");
+            }
         }
         crate::panels::waiting::over();
         was

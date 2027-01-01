@@ -242,9 +242,14 @@ const AS_WINDOWS: &str = "auto";
 
 /// The player chose for an option, for good or (`keep` is not set) until the menu takes it back.
 fn choose(s: &mut State, o: usize, to: Pick, keep: bool) {
+    let _ = chosen(s, o, to, keep);
+}
+
+/// The same, and whether it went: an error where the setting does not take it, or the file could not be written.
+fn chosen(s: &mut State, o: usize, to: Pick, keep: bool) -> Result<(), String> {
     let opt = &mut s.opts[o];
     if opt.wanted == to || !opt.ready {
-        return;
+        return Ok(());
     }
     let key = opt.def.key;
     if opt.def.target == Target::Language {
@@ -253,14 +258,16 @@ fn choose(s: &mut State, o: usize, to: Pick, keep: bool) {
         if keep {
             menu::set_value(s, key, tag.or_else(|| of_classic(key).map(|_| AS_WINDOWS)));
         }
-        return renew(s);
+        renew(s);
+        return Ok(());
     }
     let went = if keep { settings::choose(key, to) } else { settings::try_out(key, to.map_or("default", |i| opt.def.choices[i].text)) };
-    if let Err(why) = went {
+    if let Err(why) = &went {
         tracing::warn!("menu: {key}: {why}");
-        s.menu.note = Some(why);
+        s.menu.note = Some(why.clone());
     }
     renew(s);
+    went
 }
 
 /// The choice of `s` that a text means: by its text or its number; `Some(None)` for `default`.
@@ -371,6 +378,11 @@ pub(crate) fn keep_vise(on: bool) {
 fn mods_of(values: &std::collections::BTreeMap<String, String>) -> crate::mods::Kept {
     let on = |row: &str| values.get(row).is_some_and(|value| value == "1");
     crate::mods::Kept { plain: on(crate::mods::PLAIN_ROW), vise: on(crate::mods::VISE_ROW) }
+}
+
+/// Once: that "Extra fps" is on though nobody chose it, and where to change it.
+pub(crate) fn extra_fps_notice() -> Option<(String, String)> {
+    base::extra_fps::tells_once()
 }
 
 /// Start-time notice when the active settings exceed the card's video memory budget.

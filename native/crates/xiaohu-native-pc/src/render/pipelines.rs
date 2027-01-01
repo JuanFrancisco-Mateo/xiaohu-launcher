@@ -239,7 +239,7 @@ fn goes_with(protect: bool, last: u32, fresh: bool, place: usize) -> (bool, u32,
 
 /// Whether a worker thread may pick up a background `Turn::Ahead` pipeline right now.
 ///
-/// With `defer_mode` (`XIAOHU_NATIVE_PC_RENDER_DEFER=1`), background `Ahead`/`Beside` work yields completely while any foreground `Now` or `LeftOut`
+/// With `defer_mode` (`XIAOHU_NATIVE_PC_RENDER_DEFER=1`, or the part `beside_yields` while it is not held off), background `Ahead`/`Beside` work yields completely while any foreground `Now` or `LeftOut`
 /// pipeline is queued or in-flight (so it never contends on Windows' `D3DSCache` lock or the driver's PSO mutex), and during active play (`in_play`)
 /// at most one background worker runs at a time instead of `threads - 2`.
 fn can_take_ahead(defer_mode: bool, in_play: bool, at_now: usize, at_left_out: usize, at_ahead: usize, most_ahead: usize, has_left_out: bool) -> bool {
@@ -543,6 +543,9 @@ struct Shared {
     /// caps `Ahead` workers to 1 during play, and boosts priority of an in-flight `Ahead` worker when a `NOW` draw hits it.
     defer_mode: AtomicBool,
     in_play: OnceLock<fn() -> bool>,
+    /// Whether what is made ahead makes way for a draw that stands, as with `defer_mode`, though nothing is ever left out ([`Pipelines::yielding`]). It is
+    /// asked each time, for it can be held off. None: it never does.
+    yields: OnceLock<fn() -> bool>,
     formats: Formats,
     /// By [`key`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
@@ -648,6 +651,7 @@ impl Pipelines {
             rests: OnceLock::new(),
             defer_mode: AtomicBool::new(false),
             in_play: OnceLock::new(),
+            yields: OnceLock::new(),
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
@@ -695,6 +699,14 @@ impl Pipelines {
     pub(super) fn deferring(self, in_play: fn() -> bool) -> Self {
         let _ = self.shared.in_play.set(in_play);
         self.shared.defer_mode.store(true, Ordering::Release);
+        self
+    }
+
+    /// The turns of [`Self::deferring`] alone, while `yields` says so (the part `beside_yields`): nothing is left out for it, and what goes when there are
+    /// too many is as ever. A draw that stands then has the driver's lock and Windows' file to itself, but for what was begun before it came.
+    pub(super) fn yielding(self, yields: fn() -> bool, in_play: fn() -> bool) -> Self {
+        let _ = self.shared.in_play.set(in_play);
+        let _ = self.shared.yields.set(yields);
         self
     }
 
@@ -1035,7 +1047,7 @@ impl Shared {
             let _whole = lock(&made.done);
             made.asked.fetch_max(urgency, Ordering::AcqRel)
         };
-        if before == BEGUN && urgency == NOW && self.defer_mode.load(Ordering::Acquire) {
+        if before == BEGUN && urgency == NOW && self.yields() {
             let tid = made.worker.load(Ordering::Acquire);
             if tid != 0 && boost_thread_priority(tid) {
                 made.boosted.store(true, Ordering::Release);
@@ -1064,6 +1076,11 @@ impl Shared {
             }
         }
         made
+    }
+
+    /// Whether what is made ahead makes way for what a draw stands for, just now.
+    fn yields(&self) -> bool {
+        self.defer_mode.load(Ordering::Acquire) || self.yields.get().is_some_and(|yields| yields())
     }
 
     /// Everything but the pipeline state.
@@ -1205,7 +1222,8 @@ impl Shared {
             }
             self.is_through(turn);
             // (Whoever left the next one to others because too many were at it, or paused Ahead for foreground work.)
-            if turn == Turn::Now && self.defer_mode.load(Ordering::Relaxed) {
+            // (All of them too where it is only held off: they may have gone to sleep before that.)
+            if turn == Turn::Now && (self.defer_mode.load(Ordering::Relaxed) || self.yields.get().is_some()) {
                 self.work.notify_all();
             } else if turn != Turn::Now {
                 self.work.notify_one();
@@ -1243,7 +1261,7 @@ impl Shared {
                 q.at_left_out += 1;
                 return Some((made, Turn::LeftOut));
             }
-            let defer_mode = self.defer_mode.load(Ordering::Acquire);
+            let defer_mode = self.yields();
             let in_play = defer_mode && self.in_play.get().is_some_and(|f| f());
             if !q.ahead.is_empty() && can_take_ahead(defer_mode, in_play, q.at_now, q.at_left_out, q.at_ahead, self.most_ahead, !q.left_out.is_empty()) {
                 if !self.rests(&mut q) {
@@ -2695,6 +2713,32 @@ pub(crate) mod tests {
             std::hint::spin_loop();
         }
         assert!((20.0..120.0).contains(&at_work.share()), "{}", at_work.share());
+    }
+
+    /// A draw stands: nothing more is taken up ahead until its pipeline is there, and then it goes on. Held off, all is as without.
+    #[test]
+    fn what_is_made_ahead_makes_way_for_a_draw_that_stands_only_while_it_is_to() {
+        static YIELDS: AtomicBool = AtomicBool::new(true);
+        let (Some(device), Some(pack)) = (device(), small_pack("yields")) else { return };
+        // (No threads: the test takes them out itself.)
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap().yielding(|| YIELDS.load(Ordering::Relaxed), || true);
+        let s = &pipelines.shared;
+        assert!(s.yields() && !s.defer_mode.load(Ordering::Relaxed), "what goes when there are too many is as ever");
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let _ahead = [1, 2, 3].map(|n| pipelines.prepare(&with_mask(n), false));
+        let _stands = pipelines.get(&with_mask(9), false);
+        let may = || {
+            let q = lock(&s.queues);
+            can_take_ahead(s.yields(), true, q.at_now, q.at_left_out, q.at_ahead, 4, !q.left_out.is_empty())
+        };
+        assert!(s.next().unwrap().1 == Turn::Now && !may());
+        YIELDS.store(false, Ordering::Relaxed);
+        assert!(may(), "held off");
+        YIELDS.store(true, Ordering::Relaxed);
+        s.is_through(Turn::Now);
+        assert!(may() && s.next().unwrap().1 == Turn::Ahead && !may(), "one at a time while somebody plays");
+        s.is_through(Turn::Ahead);
+        assert!(may());
     }
 
     /// Somebody who draws finds a thread, however much is made ahead.

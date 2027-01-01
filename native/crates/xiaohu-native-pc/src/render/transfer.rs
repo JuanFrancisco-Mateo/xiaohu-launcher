@@ -296,6 +296,11 @@ impl Recorder {
                 return;
             }
             self.mark(clock::CLEARS, || "clears".into());
+            // (A clear writes targets and depth, which are bound: of what shaders write it touches nothing, `WRITTEN_LATE`.)
+            if self.tracker.owes_late() {
+                self.tracker.writes(Some(&[]));
+            }
+            self.tracker.writes_no_plane();
             self.tracker.emit_said(&list);
             let value = |view: usize| {
                 let texture = get::<usize>(view + 8);
@@ -424,6 +429,7 @@ impl Recorder {
         crate::render::changed::by_card(to, len);
         r.space.card_writes(to, len);
         let list = self.list();
+        self.writes_bytes_alone();
         self.tracker.emit_said(&list);
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
@@ -635,6 +641,7 @@ impl Recorder {
             // (Programs wrote it. The engine knows of no copy here and says nothing of one.)
             self.tracker.memory();
             let list = self.list();
+            self.writes_bytes_alone();
             self.tracker.emit(&list);
             list.CopyBufferRegion(to, place, from, at, len);
             self.waits_for_copies();
@@ -678,6 +685,7 @@ impl Recorder {
             crate::render::changed::by_card(r.space.title_address(address), len);
             r.space.card_writes(r.space.title_address(address), len);
             let list = self.list();
+            self.writes_bytes_alone();
             self.tracker.emit_said(&list);
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
@@ -925,6 +933,7 @@ impl Recorder {
             }
         }
         let list = self.list();
+        self.tracker.writes_no_plane();
         self.tracker.emit_said(&list);
         list
     }
@@ -1061,6 +1070,7 @@ impl Recorder {
                 let r = self.shared();
                 self.barriers();
                 let list = self.list();
+                self.writes_bytes_alone();
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
                 crate::render::changed::by_card(r.space.title_address(to), 8);
@@ -1130,6 +1140,7 @@ impl Recorder {
             };
             self.barriers();
             let list = self.list();
+            self.writes_bytes_alone();
             self.tracker.emit(&list);
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);

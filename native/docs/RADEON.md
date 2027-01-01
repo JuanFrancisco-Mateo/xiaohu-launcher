@@ -186,6 +186,21 @@ F1 later do not take the second step back: it is chosen at the start.)
 For a tester: set `XIAOHU_NATIVE_RADEON_SAVINGS=watch` (then `2` at the next start), play 15 minutes in the city, and send the log's lines with
 `RADEON_SAVINGS`, `card memory breakdown:`, `no page is left`, `a dead target is read by` and `lazy constant copies`, and the last line with `limits:`.
 
+## "60 fps" and "Tune my PC" on a Radeon and an Arc
+Read from the code on 1 January 2027; neither has run on such a card.
+
+- **An Arc** is not let in by the launcher (`Get-NativeClosed`, `pc_no_nvidia`): the player gets Classic. With `XIAOHU_NATIVE_ANY_CARD=1` by hand it has
+  Tune, and the row "60 fps" is dim and says for which cards it is. No Arc has sent a record, so it has no row in the table.
+- **An RX 5000** has no mesh shaders, which the renderer cannot do without (`render/card.rs`, `lacks`): neither matters there.
+- **"60 fps" on an RX 6000, 7000, 9000** (`panels/f1/base/sixty.rs`): rays off, also where they are off already; Quality, Balanced or Performance by the
+  card and the picture; FSR 3.1 in the place of 4 on an RX 6000 and 7000 alone; no DLSS model and no lead of ours, which are NVIDIA's.
+- **Tune** lowers people, view, textures and the drawn size: no maker's own. Its memory numbers are DXGI's, which every card has. DLSS's two rows are
+  never a step on another maker's card or beside FSR, and the size is none where the title's own upscaler is chosen by name (`scene/bench/tune.rs`,
+  `counts_here`).
+- **Tune on an RX 9000 with rays on**: the page says first that they may stop the game. A run takes minutes, and four records with rays there ended 27 to
+  61 seconds after the start. Rays count from a start on, so the run cannot turn them off.
+- **Memory**: neither of the two gives a Radeon of 8 GB any of the sets above. `XIAOHU_NATIVE_RADEON_SAVINGS` counts beside "60 fps", too.
+
 ## The driver's processor time
 Looked at on 1 January 2027, against AMD's RDNA performance guide (gpuopen.com) and the code of its open layer under the drivers (PAL, github.com/GPUOpen-Drivers/pal).
 **Nothing of it is measured on a Radeon**: no log of a player says what the processor spends inside the driver. `XIAOHU_NATIVE_PC_CALL_COST=1` is there to find out

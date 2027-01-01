@@ -24,6 +24,14 @@ pub(crate) const SUN: &str = "XIAOHU_NATIVE_FAST_SUN_ALPHA";
 pub(crate) const PARTS: [&str; 5] =
     [SUN, "XIAOHU_NATIVE_SKIP_HIDDEN", "XIAOHU_NATIVE_LIGHT_FORMS", "XIAOHU_NATIVE_GI_HALF_GATHER", "XIAOHU_NATIVE_RT_FASTER"];
 
+/// `XIAOHU_NATIVE_FASTER_RAYLESS=1` (off by itself until a run has shown it): without rays, on an NVIDIA card, the two of the five that trace none. The sun's program
+/// reads the sun's shadow maps, and the programs of the light are its tiles and the shimmering air. The passes of the shadows took 0.63 ms a frame without rays
+/// and 0.46 with them, where the two are on (1 Jan 2027, RTX 4070, 1704x960, twelve looks each on one road).
+pub(crate) const RAYLESS: &str = "XIAOHU_NATIVE_FASTER_RAYLESS";
+const TRACE_NOTHING: [&str; 2] = [SUN, "XIAOHU_NATIVE_LIGHT_FORMS"];
+/// Whether that is asked for and has the card, and no rays.
+static RAYLESS_ON: OnceLock<bool> = OnceLock::new();
+
 /// Whether it is asked for and has a card and rays. (Not known before [`drawn_with`]; none of the five is asked for earlier.)
 static ON: OnceLock<bool> = OnceLock::new();
 /// The process that only compiles has read that the game will have no rays. (It has no settings that would say so.)
@@ -47,11 +55,22 @@ fn refuses(maker: u32, rays: bool) -> Option<&'static str> {
 /// The maker of the renderer's card is known, and whether rays will find anything. Before anybody asks for one of the five.
 pub(super) fn drawn_with(maker: u32, rays: bool) {
     let asked = switch::on(SWITCH);
-    let why = refuses(maker, rays && !WITHOUT_RAYS.load(Relaxed));
+    let rays = rays && !WITHOUT_RAYS.load(Relaxed);
+    let without = switch::on(RAYLESS) && goes_without(maker, rays);
+    let _ = RAYLESS_ON.set(without);
+    if without {
+        tracing::info!("PC renderer: no rays, and {} are asked for all the same ({RAYLESS}=1)", TRACE_NOTHING.join(" and "));
+    }
+    let why = refuses(maker, rays);
     let _ = ON.set(asked && why.is_none());
     if let Some(why) = why.filter(|_| asked) {
         tracing::info!("PC renderer: faster ray tracing does nothing here: {why} ({SWITCH}=1)");
     }
+}
+
+/// Whether [`RAYLESS`] is for this PC.
+fn goes_without(maker: u32, rays: bool) -> bool {
+    maker == NVIDIA && !rays
 }
 
 fn is_on() -> bool {
@@ -60,7 +79,8 @@ fn is_on() -> bool {
 
 /// Whether this one word asks for the part with this switch, whose own says nothing.
 pub(crate) fn asks(switch: &str) -> bool {
-    is_on() && asks_for(switch, std::env::var_os(switch).as_deref())
+    let without = || TRACE_NOTHING.contains(&switch) && RAYLESS_ON.get().copied().unwrap_or(false);
+    (is_on() || without()) && asks_for(switch, std::env::var_os(switch).as_deref())
 }
 
 /// The same where it is on. `says`: what the switch of its own says.
@@ -97,6 +117,13 @@ mod tests {
         assert_eq!(refuses(NVIDIA, true), None);
         assert!(refuses(NVIDIA, false).is_some());
         assert!([0x1002, 0x8086, 0].iter().all(|&maker| refuses(maker, true).is_some()));
+    }
+
+    #[test]
+    fn without_rays_two_of_the_five_are_left() {
+        assert!(goes_without(NVIDIA, false) && !goes_without(NVIDIA, true) && !goes_without(0x1002, false));
+        // (They are of the five, so a word of their own goes first here too.)
+        assert!(TRACE_NOTHING.iter().all(|part| PARTS.contains(part) && asks_for(part, None) && !asks_for(part, Some(OsStr::new("0")))));
     }
 
     #[test]

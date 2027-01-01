@@ -27,10 +27,12 @@ use super::{antilag, hold, lead};
 use super::streamline;
 use super::xess::Latency;
 use crate::engine::gap::{self, At};
+use crate::engine::parts::{MIN_QUEUE, OWN_LEAD, UNMARKED};
 
 const SET_SLEEP_MODE: u32 = 0xac1c_a9e0;
 const SLEEP: u32 = 0x852c_d1d2;
 const SET_LATENCY_MARKER: u32 = 0xd998_4c05;
+const GET_LATENCY: u32 = 0x1a58_7f9c;
 
 /// `NV_SET_SLEEP_MODE_PARAMS_V1`.
 #[repr(C)]
@@ -54,7 +56,19 @@ struct Marker {
     rest: [u64; 8],
 }
 
-const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88);
+/// `NV_LATENCY_RESULT_PARAMS_V1`: of the last 64 frames the driver's own times, in microseconds, by their places in `FrameReport`.
+#[repr(C)]
+struct Report {
+    version: u32,
+    frames: [[u64; 30]; 64],
+    rest: [u8; 32],
+}
+
+/// `simStartTime` and `gpuRenderEndTime`.
+const SIMULATION_STARTS: usize = 2;
+const CARD_ENDS: usize = 13;
+
+const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88 && size_of::<Report>() == 15_400);
 
 const fn version<T>() -> u32 {
     size_of::<T>() as u32 | 1 << 16
@@ -78,6 +92,8 @@ struct Api {
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+    /// (For [`super::delay`] alone; a driver may be without.)
+    latency: Option<unsafe extern "C" fn(*mut c_void, *mut Report) -> i32>,
 }
 
 const OFF: u8 = 0;
@@ -87,6 +103,16 @@ const BOOST: u8 = 2;
 const OURS: u8 = 4;
 /// The driver has not been told anything yet.
 const NOTHING: u8 = u8::MAX;
+/// With one of them, where the driver holds the ticks ([`MIN_QUEUE`]): it is to "consider all submission overlaps (both in between frames and within each frame)"
+/// (NVIDIA's `nvapi.h`, `bUseMinQueueTime`). A frame of ours reaches the card in some six calls over 6 to 10 ms, while it is at the first of them. Without the word
+/// the driver lets a tick begin so late that the first lists come just in time, and wherever a later one is not ready when the card wants it, the card stands.
+const WITHIN: u8 = 8;
+/// With one of them, where the driver holds the ticks ([`UNMARKED`]): it is not to go by our markers (`bUseMarkersToOptimize`). NVIDIA's guide to Reflex leaves that
+/// off in its example: it "only works with bLowLatencyBoost enabled", is for where the processor is the limit, and wants markers that "are placed correctly".
+/// We always asked for it. The markers themselves go on.
+const PLAIN: u8 = 16;
+/// All that is no mode but says how it goes.
+const HOW: u8 = OURS | WITHIN | PLAIN;
 
 /// Looked for when the mode is first to be on.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
@@ -100,7 +126,7 @@ enum Way {
 
 /// The mode was given by way of Streamline.
 static BY_STREAMLINE: AtomicBool = AtomicBool::new(false);
-static WANTED: AtomicU8 = AtomicU8::new(ON);
+static WANTED: AtomicU8 = AtomicU8::new(OFF);
 static GIVEN: AtomicU8 = AtomicU8::new(NOTHING);
 /// We make pictures between the engine's.
 static GENERATES: AtomicBool = AtomicBool::new(false);
@@ -146,10 +172,20 @@ fn counts() -> bool {
     ACTIVE.load(Relaxed) || RESTS.load(Relaxed)
 }
 
-/// What the setting says: 0 off, 1 on, 2 on with the card at its highest clock; none: on. Any thread, any time: the engine's next thread that comes by
-/// tells the driver.
+/// What the setting says: 0 off, 1 on, 2 on with the card at its highest clock; none: off (on until 4.3.0). Any thread, any
+/// time: the engine's next thread that comes by tells the driver.
 pub(crate) fn set(value: Option<f64>) {
+    CHOSEN.store(value.is_some(), Relaxed);
     WANTED.store(mode(value), Relaxed);
+}
+
+/// The player, or a variable, said what it is.
+static CHOSEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the mode is on whatever it is by itself: what Streamline generates needs it always, and the pictures we make were paced with its wait, which is ours
+/// then ([`waited`]), so they have it unless somebody chose "off".
+fn needed(streamline: bool, generates: bool, chosen: bool) -> bool {
+    streamline || (generates && !chosen)
 }
 
 /// What [`now`] says while XeSS makes pictures: its own low latency holds the frames back, whatever the setting says.
@@ -163,7 +199,7 @@ pub(super) fn now() -> u8 {
     if !ACTIVE.load(Relaxed) {
         return OFF;
     }
-    let is = GIVEN.load(Relaxed) & !OURS;
+    let is = GIVEN.load(Relaxed) & !HOW;
     // (A menu's boost is nothing the player chose.)
     if is == BOOST && WANTED.load(Relaxed) == ON { ON } else { is }
 }
@@ -180,7 +216,7 @@ fn lifted(mode: u8, light: bool, active: bool, generates: bool) -> u8 {
 
 /// Whether two modes hold a tick back in the same way: boost alone changes nothing of what is known of the lead.
 fn alike(before: u8, now: u8) -> bool {
-    let waits = |mode: u8| (mode & !OURS != OFF, mode & OURS);
+    let waits = |mode: u8| (mode & !HOW != OFF, mode & OURS);
     before != NOTHING && waits(before) == waits(now)
 }
 
@@ -222,7 +258,7 @@ pub(super) fn ours() -> bool {
 /// The same, for a mode that is on. Behind Streamline only once the driver there holds nobody: else a tick would wait twice.
 fn leads(given: u8, by_streamline: bool, holds_nobody: bool) -> bool {
     if by_streamline {
-        given & !OURS != OFF && holds_nobody
+        given & !HOW != OFF && holds_nobody
     } else {
         given & OURS != 0
     }
@@ -230,7 +266,7 @@ fn leads(given: u8, by_streamline: bool, holds_nobody: bool) -> bool {
 
 fn mode(value: Option<f64>) -> u8 {
     match value {
-        None => ON,
+        None => OFF,
         Some(v) if v >= 1.5 => BOOST,
         Some(v) if v >= 0.5 => ON,
         Some(_) => OFF,
@@ -247,18 +283,38 @@ fn meant(wanted: u8, needed: bool) -> u8 {
     if needed { wanted.max(ON) } else { wanted }
 }
 
-/// `XIAOHU_NATIVE_REFLEX_OWN_LEAD=1` (off by itself): even without generated pictures (and without V-Sync), hold ticks by our own depth rule
-/// ([`super::lead_depth`]) instead of NVIDIA's sleep, keeping driver low-latency mode off and latency markers on. Beside generated pictures, whoever makes
+/// The switch of the row "Reflex timing": "More fps" is our own rule ([`OWN_LEAD`]), "NVIDIA's own" the driver's sleep.
+pub(crate) const TIMING: &str = "XIAOHU_NATIVE_REFLEX_OWN_LEAD";
+
+/// `XIAOHU_NATIVE_REFLEX_OWN_LEAD` (on by itself since 4.3.1; `0`: NVIDIA's sleep): with Reflex "on", without generated pictures and without V-Sync, hold ticks by
+/// our own depth rule ([`super::lead_depth`]) instead of NVIDIA's sleep, keeping driver low-latency mode off and latency markers on. Standing in the city on an RTX
+/// 4070 (1 January 2027) a frame was 1.07 ms shorter, give or take 0.28, and the card was through 35.5 ms after its tick began, against 33.3 with NVIDIA's and
+/// 44.5 with Reflex off. Beside generated pictures, whoever makes
 /// them, everything is as without it, until a run has shown that it does no harm there.
 pub(super) fn own_lead() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_native_core::switch::on("XIAOHU_NATIVE_REFLEX_OWN_LEAD"))
+    OWN_LEAD.on()
+}
+
+/// Whether it is wanted in this run at all, held off just now or not.
+pub(super) fn own_lead_there() -> bool {
+    OWN_LEAD.on() || OWN_LEAD.is_in_place()
+}
+
+/// Whether what our own reckoning knows is of another time, now that somebody else holds the ticks, or the same one otherwise. Not where only the turns of a run
+/// change that, or [`super::lead_depth::wins`]: it goes on learning meanwhile ([`super::lead_depth`]).
+fn forgets(before: u8, given: u8, turns: bool) -> bool {
+    !alike(before, given) && !(turns && before != NOTHING && before & !HOW == given & !HOW)
 }
 
 /// Whether [`own_lead`] takes over the wait: only without generated pictures and without V-Sync (`lead_depth` stops holding under V-Sync, while
 /// driver `low_latency` would be off).
 fn own_active(own: bool, generates: bool, refresh_interval: u32) -> bool {
     own && !generates && refresh_interval == 0
+}
+
+/// Whether the setting leaves the ticks to [`own_lead`]: "On" alone. "On + Boost" is the driver's as ever, for our wait goes without boost ([`boosted`]).
+fn own_meant(mode: u8) -> bool {
+    mode == ON
 }
 
 /// Whether [`lead`] (rather than [`hold`]) holds ticks when [`ours`] is active (`hold` acts only while we generate pictures).
@@ -284,6 +340,35 @@ fn waited(mode: u8, generates: bool, own_lead: bool, lead_on: bool) -> u8 {
     if ours { mode | OURS } else { mode }
 }
 
+/// The driver does not know that word: it is not said again.
+static NOT_WITHIN: AtomicBool = AtomicBool::new(false);
+
+/// A mode, and whether the driver is to look within a frame too: only where it is the one who holds the ticks.
+fn within(mode: u8, asked: bool) -> u8 {
+    if asked && mode != OFF && mode & OURS == 0 { mode | WITHIN } else { mode }
+}
+
+/// A mode, and whether the driver is to leave our markers aside: as [`within`].
+fn plain(mode: u8, asked: bool) -> u8 {
+    if asked && mode != OFF && mode & OURS == 0 { mode | PLAIN } else { mode }
+}
+
+/// The device whose frames NVIDIA's driver is told of by us; none where nobody is told, or by somebody else.
+pub(super) fn device_told() -> Option<usize> {
+    if !ACTIVE.load(Relaxed) || BY_STREAMLINE.load(Relaxed) {
+        return None;
+    }
+    API.get()?.as_ref().ok().map(|api| api.device)
+}
+
+/// How the ticks are held just now, for the log.
+pub(super) fn how() -> String {
+    let given = GIVEN.load(Relaxed);
+    let words = [(OURS, "the wait is ours"), (WITHIN, "within a frame too"), (PLAIN, "not by our markers")];
+    let said: Vec<&str> = words.iter().filter(|(bit, _)| given != NOTHING && given & bit != 0).map(|(_, word)| *word).collect();
+    if said.is_empty() { "as ever".into() } else { said.join(", ") }
+}
+
 /// Whether the driver is asked for the card's highest clock. Not beside our own wait: asked for it with the low latency mode off, it held pictures back
 /// at 3x on an RTX 40, for a minute or two after each menu (v2026.12.26.01; with the mode "on" it did not).
 fn boosted(mode: u8, ours: bool) -> bool {
@@ -292,10 +377,12 @@ fn boosted(mode: u8, ours: bool) -> bool {
 
 fn api() -> Option<Way> {
     let generates = GENERATES.load(Relaxed);
-    let own = own_active(own_lead(), generates || streamline::needs_reflex(), super::refresh::interval());
+    // (Nor under a limit of the frame rate: [`super::lead_depth::limited`].)
+    let own = own_active(own_lead() && own_meant(WANTED.load(Relaxed)), generates || streamline::needs_reflex(), super::refresh::interval()) && !super::lead_depth::limited() && super::lead_depth::wins();
     let lead_on = lead_always();
-    let asked = || lifted(meant(WANTED.load(Relaxed), streamline::needs_reflex()), LIGHT.load(Relaxed), ACTIVE.load(Relaxed), generates || own || lead_on);
+    let asked = || lifted(meant(WANTED.load(Relaxed), needed(streamline::needs_reflex(), generates, CHOSEN.load(Relaxed))), LIGHT.load(Relaxed), ACTIVE.load(Relaxed), generates || own || lead_on);
     let wanted = if RESTS.load(Relaxed) { OFF } else { waited(asked(), generates, own, lead_on) };
+    let wanted = plain(within(wanted, MIN_QUEUE.on() && !NOT_WITHIN.load(Relaxed)), UNMARKED.on());
     if GIVEN.load(Acquire) != wanted {
         give(wanted);
     }
@@ -317,7 +404,8 @@ fn give(wanted: u8) {
         return;
     }
     let given = wanted;
-    let (wanted, ours) = (given & !OURS, given & OURS != 0);
+    let (wanted, ours) = (given & !HOW, given & OURS != 0);
+    let mut looks_within = given & WITHIN != 0;
     let on = wanted != OFF;
     let through = streamline::has_reflex();
     let api = match through {
@@ -354,20 +442,29 @@ fn give(wanted: u8) {
                 low_latency: (on && !ours).into(),
                 boost: boost.into(),
                 least_us: 0,
-                markers: 1,
-                least_queue_time: 0,
+                markers: (given & PLAIN == 0).into(),
+                least_queue_time: looks_within.into(),
                 rest: [0; 30],
             };
             // SAFETY: the renderer's device, and a structure of the version it names.
-            let answer = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            let mut answer = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            if answer != 0 && looks_within {
+                // (An older driver has that byte among those that have to be nought.)
+                tracing::info!("Reflex: the driver refuses to look within a frame ({answer}): without that (XIAOHU_NATIVE_REFLEX_MIN_QUEUE)");
+                NOT_WITHIN.store(true, Relaxed);
+                (looks_within, mode.least_queue_time) = (false, 0);
+                // SAFETY: as above.
+                answer = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            }
             if answer != 0 {
                 tracing::warn!("Reflex: the driver refuses the low latency mode: {answer}");
             } else {
-                tracing::info!("Reflex: low latency mode {}{}", if boost { "on, with boost" } else if on { "on" } else { "off" }, match (ours, wanted == BOOST) {
+                tracing::info!("Reflex: low latency mode {}{}{}", if boost { "on, with boost" } else if on { "on" } else { "off" }, match (ours, wanted == BOOST) {
                     (true, true) => ", and the wait is ours; boost rests as long",
                     (true, false) => ", and the wait is ours",
+                    _ if looks_within => ", and the driver looks within a frame too",
                     _ => "",
-                });
+                }, if given & PLAIN != 0 { ", and it does not go by our markers" } else { "" });
             }
             on && answer == 0
         }
@@ -379,7 +476,7 @@ fn give(wanted: u8) {
         // (Should it be the boost of light frames that is refused: not again before the next ones.)
         LIGHT.store(false, Relaxed);
     }
-    if BY_STREAMLINE.swap(through, Relaxed) != through || !alike(before, given) {
+    if BY_STREAMLINE.swap(through, Relaxed) != through || forgets(before, given, OWN_LEAD.turns() || super::lead_depth::changes_hands()) {
         lead::anew();
     }
     *sleep_guard() = SleepGuard::default();
@@ -464,6 +561,7 @@ fn load() -> Result<Api, String> {
             set_sleep_mode: driver.get(SET_SLEEP_MODE).map_err(|why| why.0)?,
             sleep: driver.get(SLEEP).map_err(|why| why.0)?,
             marker: driver.get(SET_LATENCY_MARKER).map_err(|why| why.0)?,
+            latency: driver.get(GET_LATENCY).ok(),
         })
     }
 }
@@ -595,6 +693,35 @@ fn mark(way: &Way, frame: u64, kind: Kind) {
     COUNTS[5].fetch_add((answer != 0).into(), Relaxed);
 }
 
+/// Who holds the ticks now, for [`super::delay`].
+fn held_by() -> super::delay::By {
+    if ours() {
+        super::delay::By::Ours
+    } else if counts() {
+        super::delay::By::Driver
+    } else {
+        super::delay::By::Nobody
+    }
+}
+
+/// Of so many of the last frames, by the driver's own clock: milliseconds from the marker of the tick's beginning until the card was through.
+fn of_report(frames: &[[u64; 30]]) -> Option<(usize, f64)> {
+    let took: Vec<u64> = frames.iter().filter(|f| f[SIMULATION_STARTS] != 0).filter_map(|f| f[CARD_ENDS].checked_sub(f[SIMULATION_STARTS])).filter(|us| (1..500_000).contains(us)).collect();
+    (!took.is_empty()).then(|| (took.len(), took.iter().sum::<u64>() as f64 / 1000.0 / took.len() as f64))
+}
+
+/// The same, asked of the driver. None where it is not told of the frames by us.
+pub(super) fn drivers_delay() -> Option<(usize, f64)> {
+    if !ACTIVE.load(Relaxed) || BY_STREAMLINE.load(Relaxed) {
+        return None;
+    }
+    let api = API.get()?.as_ref().ok()?;
+    let mut report = Box::new(Report { version: version::<Report>(), frames: [[0; 30]; 64], rest: [0; 32] });
+    // SAFETY: the renderer's device, and a structure of the version it names.
+    let answer = unsafe { (api.latency?)(api.device as *mut c_void, &mut *report) };
+    if answer == 0 { of_report(&report.frames) } else { None }
+}
+
 fn tick_begins() {
     let Some(way) = api() else {
         let began = super::slow::more().then(Instant::now);
@@ -608,6 +735,9 @@ fn tick_begins() {
     };
     // (Intel's library on a card of AMD's, say: that holds the ticks now.)
     antilag::rests();
+    if matches!(way, Way::Driver(_)) {
+        super::cadence::tell();
+    }
     let guard_on = sleep_guard_on();
     let driver_sleep = !ours() && matches!(way, Way::Streamline | Way::Driver(_));
     // (Asked before the guard is held: Streamline has locks of its own.)
@@ -682,6 +812,7 @@ fn untold(way: &Way, frame: u64) {
 /// The frame heaps turn: the tick has built its frame. (Outside of a tick, and at its second turn, nothing.)
 pub(super) fn frame_built() {
     hold::frame_built();
+    super::delay::frame_built();
     let frame = TICK.load(Relaxed);
     if frame != 0 && TURNED.swap(frame, Relaxed) != frame {
         lead::built(frame);
@@ -692,6 +823,7 @@ pub(super) fn frame_built() {
 /// The thread that feeds the card begins a frame.
 pub(super) fn submit_begin() {
     hold::submit_begin();
+    super::delay::submit_begins();
     let Some(api) = api() else { return };
     let (frame, ticked) = {
         let mut s = submitting();
@@ -757,7 +889,9 @@ extern "system" fn ticking(state: usize) -> usize {
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(TICKING.load(Acquire)) };
     tick_begins();
     gap::ticks();
+    super::delay::tick_begins(held_by);
     let done = super::tick::timed(|| original(state));
+    super::delay::tick_ends();
     tick_ends();
     done
 }
@@ -771,6 +905,9 @@ extern "system" fn posting(token: u64) -> u64 {
     super::upscaler::frame_begins();
     let built = BUILT.swap(0, Relaxed);
     hold::frame_posted(token);
+    if token == 0 {
+        super::delay::posted();
+    }
     if token == 0 && counts() {
         lead::drawn(built);
         submitting().post(built);
@@ -817,8 +954,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_setting_has_three_values_and_is_on_by_itself() {
-        assert_eq!([None, Some(0.0), Some(1.0), Some(2.0)].map(mode), [ON, OFF, ON, BOOST]);
+    fn the_setting_has_three_values_and_is_off_by_itself() {
+        assert_eq!([None, Some(0.0), Some(1.0), Some(2.0)].map(mode), [OFF, OFF, ON, BOOST]);
     }
 
     #[test]
@@ -862,10 +999,82 @@ mod tests {
     }
 
     #[test]
+    fn the_driver_looks_within_a_frame_only_where_it_holds_the_ticks() {
+        assert_eq!([OFF, ON, BOOST, ON | OURS, BOOST | OURS].map(|m| within(m, true)), [OFF, ON | WITHIN, BOOST | WITHIN, ON | OURS, BOOST | OURS]);
+        assert_eq!([OFF, ON, BOOST, ON | OURS].map(|m| within(m, false)), [OFF, ON, BOOST, ON | OURS]);
+        // It is no mode of its own: the same one goes on, and nothing that is known is of another time.
+        assert!(alike(ON, ON | WITHIN) && alike(ON | WITHIN, BOOST) && !alike(OFF, ON | WITHIN) && !alike(ON | WITHIN, ON | OURS));
+        assert!(!forgets(ON, ON | WITHIN, false) && !forgets(ON | WITHIN, ON | OURS, true) && forgets(ON | WITHIN, ON | OURS, false));
+        assert!(!leads(ON | WITHIN, false, false) && leads(ON | WITHIN, true, true) && !leads(ON | WITHIN, true, false));
+        assert!(ON | WITHIN != NOTHING && BOOST | HOW != NOTHING);
+        // The byte lies where NVIDIA's header has it, behind the one for markers.
+        assert_eq!(std::mem::offset_of!(SleepMode, least_queue_time), 13);
+    }
+
+    #[test]
+    fn the_driver_leaves_our_markers_aside_only_where_it_holds_the_ticks() {
+        assert_eq!([OFF, ON, BOOST, ON | OURS, ON | WITHIN].map(|m| plain(m, true)), [OFF, ON | PLAIN, BOOST | PLAIN, ON | OURS, ON | WITHIN | PLAIN]);
+        assert_eq!([OFF, ON, BOOST, ON | OURS].map(|m| plain(m, false)), [OFF, ON, BOOST, ON | OURS]);
+        // No mode of its own either, and no bit of another's.
+        assert!(alike(ON, ON | PLAIN) && !alike(ON | PLAIN, ON | OURS) && !forgets(ON | WITHIN, ON | PLAIN, false));
+        assert!(BOOST | HOW != NOTHING && (ON | BOOST) & HOW == 0 && OURS & WITHIN == 0 && PLAIN & (OURS | WITHIN) == 0);
+    }
+
+    #[test]
+    fn pictures_of_ours_keep_their_wait_unless_off_was_chosen() {
+        // (What the setting says, as the value it has; whether we make pictures; what the ticks get.)
+        for (value, generates, is) in [
+            (None, false, OFF),
+            (None, true, ON | OURS),
+            (Some(0.0), true, OFF),
+            (Some(1.0), true, ON | OURS),
+            (Some(2.0), true, BOOST | OURS),
+        ] {
+            assert_eq!(waited(meant(mode(value), needed(false, generates, value.is_some())), generates, false, false), is, "{value:?} {generates}");
+        }
+        // Streamline's need it even so.
+        assert_eq!(meant(mode(Some(0.0)), needed(true, false, true)), ON);
+    }
+
+    #[test]
+    fn on_is_ours_and_on_with_boost_the_drivers() {
+        assert_eq!([OFF, ON, BOOST].map(own_meant), [false, true, false]);
+        let given = |mode| waited(mode, false, own_active(own_meant(mode), false, 0), false);
+        assert_eq!([OFF, ON, BOOST].map(given), [OFF, ON | OURS, BOOST]);
+        // So the driver gets boost with the clock.
+        assert!(boosted(given(BOOST), given(BOOST) & OURS != 0));
+        // Generated pictures and V-Sync are not for it.
+        assert!(!own_active(own_meant(ON), true, 0) && !own_active(own_meant(ON), false, 1));
+    }
+
+    #[test]
+    fn only_a_turn_of_our_own_lead_keeps_what_is_known() {
+        // Without turns everything as ever: who holds the ticks changed, so all begins anew.
+        assert!(forgets(ON, ON | OURS, false) && forgets(ON | OURS, ON, false) && !forgets(ON, BOOST, false));
+        // With turns the driver and we hold them one after the other.
+        assert!(!forgets(ON, ON | OURS, true) && !forgets(BOOST | OURS, BOOST, true));
+        // The mode itself, or the first word of all, is another time even so.
+        assert!(forgets(OFF, ON | OURS, true) && forgets(ON | OURS, OFF, true) && forgets(NOTHING, ON, true) && forgets(NOTHING, ON | OURS, true));
+    }
+
+    #[test]
     fn structures_say_their_size_and_lie_as_the_driver_has_them() {
         assert_eq!((version::<SleepMode>(), version::<Marker>()), (0x1_002c, 0x1_0058));
         assert_eq!((std::mem::offset_of!(SleepMode, least_us), std::mem::offset_of!(SleepMode, markers)), (8, 12));
         assert_eq!((std::mem::offset_of!(Marker, frame), std::mem::offset_of!(Marker, kind)), (8, 16));
+    }
+
+    #[test]
+    fn the_drivers_report_is_read_where_its_header_has_it() {
+        assert_eq!((std::mem::offset_of!(Report, frames), version::<Report>()), (8, 0x1_3c28));
+        let frame = |starts: u64, ends: u64| {
+            let mut f = [0u64; 30];
+            (f[SIMULATION_STARTS], f[CARD_ENDS]) = (starts, ends);
+            f
+        };
+        // Empty ones, one that is not through yet, and one that says an hour are none.
+        assert_eq!(of_report(&[frame(0, 0), frame(5_000, 0), frame(1_000, 3_600_000_000)]), None);
+        assert_eq!(of_report(&[frame(0, 0), frame(1_000, 31_000), frame(17_000, 49_000)]), Some((2, 31.0)));
     }
 
     #[test]

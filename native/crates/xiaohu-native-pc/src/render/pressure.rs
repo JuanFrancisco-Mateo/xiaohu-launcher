@@ -71,6 +71,25 @@ pub(super) fn steady() -> bool {
     })
 }
 
+/// `XIAOHU_NATIVE_VRAM_PRESSURE_NEAR_STAYS=1` (off by itself until a run on a full card has shown it), for the steady form: the nearest textures lose a level
+/// only once Windows has in fact moved things out. Without it two seconds with more in use than we may have bring the third level, and that is sooner than the
+/// first two can show what they give: a texture is made coarser when the engine next asks for it, its old place is then a hole in a heap, and Windows counts the
+/// heap until what is left in it has moved together (`files_card.rs`, `choose`). A card that enters the world over its line (a player's RTX 3060 Ti had 7,247
+/// MiB of 6,602 in the world's first frame, 1 Jan 2027) would have all three levels within 127 frames, whatever the first two gave. With it the count of frames
+/// brings the second level at the most, and the third and fourth come as before when Windows says it moved 256 MiB and a gigabyte out of a card that is nearly full.
+const NEAR_STAYS: &str = "XIAOHU_NATIVE_VRAM_PRESSURE_NEAR_STAYS";
+
+fn near_stays() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on(NEAR_STAYS);
+        if on {
+            tracing::info!("PC renderer: VRAM pressure: the nearest textures lose a level only once Windows has moved things out ({NEAR_STAYS}=1)");
+        }
+        on
+    })
+}
+
 /// A step up waits so many frames for what the one before brought, unless Windows has moved things out already.
 const SETTLE_FRAMES: u32 = 90;
 /// A step up so soon after a step down is the textures coming back: the level was worth what came.
@@ -100,12 +119,12 @@ struct Seen {
     demoted: u64,
 }
 
-/// The level that is asked for at the least; `over`: for so many frames in a row more was in use than we may have.
-fn floor_of(s: Seen, over: u32) -> u32 {
+/// The level that is asked for at the least; `over`: for so many frames in a row more was in use than we may have; `near_stays`: [`NEAR_STAYS`].
+fn floor_of(s: Seen, over: u32, near_stays: bool) -> u32 {
     let tight = s.active >= near(s.room);
     if tight && s.demoted > DEMOTED_LEVEL_FOUR {
         MOST_PRESSURE
-    } else if (tight && s.demoted > DEMOTED_LEVEL_THREE) || over >= SUSTAINED_OVERSHOOT_FRAMES {
+    } else if (tight && s.demoted > DEMOTED_LEVEL_THREE) || (over >= SUSTAINED_OVERSHOOT_FRAMES && !near_stays) {
         3
     } else if s.active >= full(s.room) {
         2
@@ -135,6 +154,11 @@ impl Steady {
 
     /// A frame ended. The new level, if it changed.
     fn step(&mut self, s: Seen) -> Option<u32> {
+        self.step_by(s, near_stays())
+    }
+
+    /// The same, with [`NEAR_STAYS`] as it is said.
+    fn step_by(&mut self, s: Seen, near_stays: bool) -> Option<u32> {
         self.since_raise = self.since_raise.saturating_add(1);
         self.since_lower = self.since_lower.saturating_add(1);
         self.over = if s.active > s.room { self.over.saturating_add(1) } else { 0 };
@@ -143,7 +167,7 @@ impl Steady {
             self.quiet = 0;
             self.gave = self.gave.map(|gave| (gave - gave / 4).max(GAVE_LEAST));
         }
-        let floor = floor_of(s, self.over);
+        let floor = floor_of(s, self.over, near_stays);
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
@@ -424,6 +448,39 @@ mod tests {
         let mut s = Steady::NEW;
         assert_eq!(run(&mut s, 3 * RAISE_FRAMES, seen(6_700, 300)), vec![1, 2, 3]);
         assert!(run(&mut s, 1_000, seen(6_700, 300)).is_empty());
+    }
+
+    /// A card that enters the world over its line, as a player's RTX 3060 Ti did: 7,247 MiB where Windows gave 6,602, and later 7,374 of 6,942.
+    #[test]
+    fn the_nearest_textures_stay_until_windows_has_moved_things_out() {
+        if std::env::var_os(NEAR_STAYS).is_none() {
+            assert!(!near_stays(), "off by itself");
+        }
+        let room = 6_942 * MIB;
+        let seen = |active: u64, demoted: u64| Seen { active: active * MIB, room, demoted: demoted * MIB };
+        let run = |s: &mut Steady, stays: bool, frames: u32, seen: Seen| (0..frames).filter_map(|_| s.step_by(seen, stays)).collect::<Vec<u32>>();
+        // As it is: the three levels within 127 frames (the 8th, the 98th and the 127th), the third half a second behind the second, whatever those two are
+        // about to give.
+        let mut s = Steady::NEW;
+        assert_eq!(run(&mut s, false, SUSTAINED_OVERSHOOT_FRAMES + RAISE_FRAMES - 2, seen(7_374, 0)), vec![1, 2]);
+        assert_eq!(run(&mut s, false, 1, seen(7_374, 0)), vec![3]);
+        // With the switch: the first two as fast as before, and no third however long the card is over its line with nothing moved out (that player stood at
+        // 7,374 of 6,942 for a minute with none of it outside, at 60 frames a second).
+        let mut s = Steady::NEW;
+        assert_eq!(run(&mut s, true, RAISE_FRAMES + SETTLE_FRAMES, seen(7_374, 0)), vec![1, 2]);
+        assert!(run(&mut s, true, 10_000, seen(7_374, 0)).is_empty() && s.level == 2);
+        // What Windows had outside there, 231 MiB, is not enough for the third either; 300 MiB are, at once, and a gigabyte brings the last.
+        assert!(run(&mut s, true, 1_000, seen(7_374, 231)).is_empty());
+        assert_eq!(run(&mut s, true, RAISE_FRAMES, seen(7_374, 300)), vec![3]);
+        assert_eq!(run(&mut s, true, RAISE_FRAMES, seen(7_374, 1_100)), vec![4]);
+        // Under the line again it comes down as ever.
+        assert_eq!(run(&mut s, true, 3 * LOWER_FRAMES, seen(6_000, 0)), vec![3, 2, 1]);
+        // And with the card under its line the switch changes nothing: the same levels at the same frames.
+        let (mut a, mut b) = (Steady::NEW, Steady::NEW);
+        for active in [5_900, 6_500, 6_900, 6_500, 6_100] {
+            assert_eq!(run(&mut a, false, 400, seen(active, 0)), run(&mut b, true, 400, seen(active, 0)), "{active}");
+        }
+        assert_eq!(a, b);
     }
 
     #[test]

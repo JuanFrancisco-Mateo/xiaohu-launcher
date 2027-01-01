@@ -598,12 +598,10 @@ pub fn first_start_auto_detect(settings: &Path) {
         "  {}",
         picks.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
     );
-    print!(
+    xiaohu_native_core::aloud::ask(format_args!(
         "Apply them now? Only settings you have not changed are set; this is asked once. [Y/n] (no answer in {} s: not applied) ",
         OFFER_WAIT.as_secs()
-    );
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
+    ));
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().name("console-answer".into()).spawn(move || {
         let mut line = String::new();

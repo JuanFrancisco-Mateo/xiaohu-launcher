@@ -26,7 +26,7 @@
 //! Windows, lines for the log, and to free what is large. What that is of is decided with the books, and done [`Behind`] them. (One exception is left: rows of
 //! nothing for levels that never came, [`Card::blank`]. No log has seen them yet.)
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::Location;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError, Weak};
@@ -39,6 +39,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::fast::Map;
 use super::files_card::{Capture, Captured, Card, Done, HostSnapshot, Job, Made, SNAPSHOT_FULL, Tex, Upload, Worker};
+use super::files_census as census;
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
 use super::host_cache;
@@ -213,6 +214,62 @@ fn kept_by_room() -> bool {
         }
         on
     })
+}
+
+/// `XIAOHU_NATIVE_KEPT_COMES_BACK=1` (off by itself): of the textures nobody shows, one that was asked for again after somebody had let go of it is let go
+/// later than the others ([`kept_place`]), and up to [`BACK_FLOOR`] of such stay where the card's line alone would let nothing be kept ([`Store::trim_above`]).
+/// (On a full card of 8 GB a few hundred textures were let go, copied into the PC's memory and brought back every three seconds, for as long as the player
+/// stood there: `docs/PC_RENDER.md`, "The files' textures".)
+fn kept_comes_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_KEPT_COMES_BACK");
+        if on {
+            tracing::info!("PC renderer: a texture nobody shows that was asked for again is the last to go, {} MiB of such stay on a full card (XIAOHU_NATIVE_KEPT_COMES_BACK=1)", BACK_FLOOR >> 20);
+        }
+        on
+    })
+}
+
+/// So many bytes of kept textures stay although the card's line would let none be kept, while the one that would go next came back before. Whoever needs
+/// room for something gets it all the same ([`Files::trim`], [`Files::makes_room`]).
+const BACK_FLOOR: u64 = 96 << 20;
+/// One that came back stands so many places later among the kept for each time it did, and no more times than that count.
+const BACK_LATER: u64 = 8192;
+const BACK_MOST: u8 = 4;
+
+/// Where a texture that is let go as the `times`-th stands in the row of the kept, the smallest first to go; `back`: how often it was asked for again after
+/// somebody had let go of it. Without `on` it is `times`, as ever. With it no two have the same place: the low bits are those of `times`, and two that differ
+/// there by a multiple of 2^24 are further apart than any bonus.
+fn kept_place(times: u64, back: u8, on: bool) -> u64 {
+    if !on {
+        return times;
+    }
+    ((times + BACK_LATER * u64::from(back.min(BACK_MOST))) << 24) | (times & 0xFF_FFFF)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test has [`coarser_from_card`] on for what its own thread asks.
+    static COARSER_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `XIAOHU_NATIVE_COARSER_FROM_CARD=1` (off by itself; `coarser_from_card` among the parts that take turns): a whole set of a texture that begins at a coarser
+/// level than one the card has of the same picture is copied from that one by the card, and nobody reads, unpacks or lays it out ([`Files::open`]).
+fn coarser_from_card() -> bool {
+    #[cfg(test)]
+    {
+        if COARSER_IN_TEST.get() {
+            return true;
+        }
+    }
+    crate::engine::parts::COARSER_FROM_CARD.on()
+}
+
+/// Whether a set from `first` on, of a texture with so many levels and slices, can be copied whole from another: it has a level to copy, and `common` finds
+/// every level of every slice in both ([`Card::common`]). (Whoever is answered so reads nothing: what is not all there must be read.)
+fn copies_whole(first: u32, mips: u32, slices: u32, common: impl Fn(u32, u32) -> bool) -> bool {
+    first < mips && slices > 0 && (first..mips).all(|level| (0..slices).all(|slice| common(level, slice)))
 }
 
 fn kept_fitting(room: u64, used: u64, kept: u64) -> u64 {
@@ -417,6 +474,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// How often it was asked for again after somebody had let go of it: found while it was only kept, or brought back from the PC's memory.
+    back: u8,
 }
 
 /// How long a snapshot stays when the texture is not evicted from the card again.
@@ -781,6 +840,10 @@ struct Store {
     kept_bytes: u64,
     times: u64,
     host: HostCache,
+    /// Pictures that come back to the level they had, for the census ([`census::Fro`]; nothing is in it without `XIAOHU_NATIVE_FILES_CENSUS=1`).
+    fro: census::Fro,
+    /// [`kept_comes_back`], as whoever made the store found it.
+    comes_back: bool,
 }
 
 impl Store {
@@ -793,10 +856,21 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
+            s.back = s.back.saturating_add(1);
         }
         s.users += 1;
         s.tex.is_kept(false);
         Some(s.tex.clone())
+    }
+
+    /// The nearest whole texture of the same picture that begins at a finer level than `name`, shown or only kept, which the copy queue has been told to fill
+    /// and which did not fail: its own bytes are on their way to the card or there, so nothing but a lost card can come between. (Everything here is whole:
+    /// [`Files::complete`] enters nothing else.) Nothing changes for it: whoever copies from it holds it, and it is neither had by one more nor kept any
+    /// longer for that.
+    fn finer(&self, name: Name, key: &Key) -> Option<Arc<Tex>> {
+        let finest = Name { first: 0, ..name };
+        let fit = |s: &Stored| s.key == *key && s.tex.held < name.first && s.tex.is_filled() && s.tex.bytes() > 0;
+        self.named.range(finest..name).rev().find(|(_, s)| fit(s)).map(|(_, s)| s.tex.clone())
     }
 
     /// A new one has this name from now on, and one that has it. `false`: another in use has the name already.
@@ -812,7 +886,7 @@ impl Store {
                 self.host.clear_resident(name, &old_key);
             }
         }
-        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
+        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0, back: 0 });
         self.host.mark_resident(name, &key);
         true
     }
@@ -835,7 +909,7 @@ impl Store {
         if s.users > 0 {
             return;
         }
-        let key = s.key;
+        let (key, back) = (s.key, s.back);
         let bytes = tex.bytes();
         if bytes == 0 {
             // Nobody has it and the card has not made it yet: the job that brings it may let it go when done.
@@ -844,11 +918,12 @@ impl Store {
             return;
         }
         self.times += 1;
+        let place = kept_place(self.times, back, self.comes_back);
         if let Some(s) = self.named.get_mut(&name) {
-            s.since = self.times;
+            s.since = place;
             s.bytes = bytes;
         }
-        self.kept.insert(self.times, name);
+        self.kept.insert(place, name);
         self.kept_bytes += bytes;
         tex.is_kept(true);
     }
@@ -858,11 +933,25 @@ impl Store {
         self.trim_some(bytes, usize::MAX)
     }
 
+    /// The texture of this name was brought back from the PC's memory: it came back as one that is found among the kept does.
+    fn came_back(&mut self, name: Name) {
+        if let Some(s) = self.named.get_mut(&name) {
+            s.back = s.back.saturating_add(1);
+        }
+    }
+
     /// The same for `most` of them. (With fewer than that there are no more to go.)
     fn trim_some(&mut self, bytes: u64, most: usize) -> Vec<(Name, Key, Arc<Tex>)> {
+        self.trim_above(bytes, most, 0)
+    }
+
+    /// The same, but that `floor` bytes stay while the one that would go next came back before ([`kept_comes_back`]; 0: as ever). What never came back goes
+    /// first, being earlier in the row; one of these that stands behind one that came back stays with it, so no more than `floor` bytes stay in all.
+    fn trim_above(&mut self, bytes: u64, most: usize, floor: u64) -> Vec<(Name, Key, Arc<Tex>)> {
         let mut gone = Vec::new();
         while self.kept_bytes > bytes
             && gone.len() < most
+            && !(self.kept_bytes <= floor && self.kept.first_key_value().is_some_and(|(_, name)| self.named.get(name).is_some_and(|s| s.back > 0)))
             && let Some((_, name)) = self.kept.pop_first()
         {
             if let Some(s) = self.named.remove(&name) {
@@ -917,6 +1006,9 @@ struct Change {
     found: bool,
     /// Rows kept in GPU-visible system memory to fill this change without a read.
     host: Option<Arc<HostSnapshot>>,
+    /// A whole texture of the same picture that begins at a finer level and lies on the card: this one is copied from it, and nothing is read
+    /// ([`Store::finer`], `XIAOHU_NATIVE_COARSER_FROM_CARD`). Whoever holds it here keeps its memory, whatever the store does with its name meanwhile.
+    from: Option<Arc<Tex>>,
     since: Option<Instant>,
     /// When the engine asked for this change ([`Files::open`]).
     asked: Instant,
@@ -1157,6 +1249,8 @@ struct Counts {
     /// Changes that were answered from the card, and the bytes nobody had to read for them.
     found: AtomicU64,
     saved: AtomicU64,
+    /// Whole sets that were copied from a finer one on the card, and not read ([`Change::from`]).
+    from_finer: AtomicU64,
     reads: AtomicU64,
     read: AtomicU64,
     failed: AtomicU64,
@@ -1343,6 +1437,7 @@ impl Files {
         card.snapshot_set_limit(host_limit);
         let mut store = Store::default();
         store.host.allowed = host_limit;
+        store.comes_back = kept_comes_back();
         Ok(Arc::new(Files {
             card,
             books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: VecDeque::new() }),
@@ -1497,7 +1592,22 @@ impl Files {
         let cacheable = name.is_some() && matches!(r.kind, Kind::Whole | Kind::InPlace) && !r.cpu_read && !r.shifted && r.layout.is_some();
         let found = name.and_then(|n| store.find(n, &r.key));
         let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
-        let host = if found.is_none() && cacheable && !(r.latest.is_some() && first > r.target) {
+        // A whole set for a new handle, every level of which the card has in a finer set of the same picture: copied from there, and not read.
+        let fresh = matches!(r.kind, Kind::Whole) && r.latest.is_none() && r.changes.is_empty() && new == (first, r.mips().max(first));
+        let from = if found.is_none() && cacheable && fresh && coarser_from_card() {
+            match (name, tex.as_ref(), r.layout.as_ref()) {
+                (Some(n), Some(tex), Some(l)) => store
+                    .finer(n, &r.key)
+                    .filter(|old| copies_whole(first, l.desc.mips, tiles::slices(l), |level, slice| Card::common(old, tex, level, slice).is_some())),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // (Then none of its levels is new: all of them are older ones, as for a set that only lets go of levels.)
+        let new = if from.is_some() { (first, first) } else { new };
+        self.counts.from_finer.fetch_add(u64::from(from.is_some()), Relaxed);
+        let host = if found.is_none() && from.is_none() && cacheable && !(r.latest.is_some() && first > r.target) {
             match (name, tex.as_ref(), r.layout.as_ref()) {
                 (Some(n), Some(_), Some(l)) => match store.host.find(n, &r.key) {
                     Some(snap) => snap.fits(l, first).then_some(snap),
@@ -1512,6 +1622,12 @@ impl Files {
             None
         };
         self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
+        if census::on()
+            && let (Some(n), Some(l)) = (name, r.layout.as_ref())
+        {
+            let answered = found.is_some() || from.is_some() || host.is_some();
+            store.fro.asked((n.path, n.index), first, l.bytes_from(first), answered, Instant::now());
+        }
         r.changed += 1;
         r.target = first;
         r.changes.push_back(Change {
@@ -1526,6 +1642,7 @@ impl Files {
             name,
             found: found.is_some(),
             host,
+            from,
             since: None,
             asked: Instant::now(),
         });
@@ -1542,6 +1659,9 @@ impl Files {
     }
 
     fn complete(&self, store: &mut Store, handle: u64, r: &mut Record, c: Change, behind: &mut Behind) {
+        // (What it is copied from was held by the change and is held by the job that copies from here on, as the texture before a set that lets go of
+        // levels is: the store may let its name go at any time, its memory stays until the card is through with the list that reads it.)
+        let from = c.from;
         let (Some(l), Some(tex)) = (r.layout.clone(), c.tex) else { return };
         if crate::system::ahead_measure() && c.since.is_some() {
             let waited = c.asked.elapsed().as_micros() as u64;
@@ -1573,6 +1693,9 @@ impl Files {
             let mut name = c.name.filter(|_| restored);
             name = name.filter(|&n| store.enter(n, r.key, &tex));
             if restored {
+                if let Some(n) = name {
+                    store.came_back(n);
+                }
                 self.counts.host_restores.fetch_add(1, Relaxed);
                 host_cache::restored();
                 if let Some(n) = c.name {
@@ -1607,7 +1730,9 @@ impl Files {
             }
         } else {
             let (mips, slices, volume) = (l.desc.mips, tiles::slices(&l), tiles::volume(&l));
-            let before = r.latest.as_ref().map(|t| t.held);
+            // The texture its older levels come from: the one before it on this handle, or a finer one of the same picture ([`Change::from`]).
+            let source = from.as_ref().or(r.latest.as_ref());
+            let before = source.map(|t| t.held);
             let shrinks = c.new.0 == c.new.1;
             // Levels it counts on that never came, or none of those it brings.
             let lacks = c.new.1 < mips && before.is_none_or(|first| first > c.new.1);
@@ -1626,9 +1751,9 @@ impl Files {
             let older = pieces(&mut (c.first..mips).filter(|level| !is_new(level)));
             whole = missing.is_empty();
             if !older.is_empty()
-                && let Some(old) = &r.latest
+                && let Some(old) = source
             {
-                whole &= r.whole;
+                whole &= from.is_some() || r.whole;
                 let mut parts = Vec::with_capacity(older.len());
                 for (level, slice) in older {
                     match Card::common(old, &tex, level, slice) {
@@ -2232,13 +2357,15 @@ impl Files {
         } else {
             (most, pressure)
         };
+        // (What came back stays only where nobody asks for room, Windows has moved nothing out for want of it and still promises memory.)
+        let floor = if books.store.comes_back && want == 0 && eased == 0 && !promise::is_in_doubt() { BACK_FLOOR.min(commit_limit) } else { 0 };
         let portion = if in_portions() { PORTION } else { usize::MAX };
         // (No more than there were: others may let go of some meanwhile, and those are the next round's.)
         let mut left = books.store.kept.len();
         let (mut gave, mut asides) = (0, Vec::new());
         loop {
             let before = books.store.kept_bytes;
-            let evicted = books.store.trim_some(most, portion);
+            let evicted = books.store.trim_above(most, portion, floor);
             let many = evicted.len();
             self.counts.trimmed.fetch_add(many as u64, Relaxed);
             gave += before - books.store.kept_bytes;
@@ -2543,7 +2670,37 @@ impl Files {
         self.card.heap_there(object, va)
     }
 
+    /// `XIAOHU_NATIVE_FILES_CENSUS=1`: every texture on the card once, whoever shows it, then those that are only kept, and what came back.
+    fn census(&self) -> String {
+        let mut all = census::Census::default();
+        let mut seen: HashSet<usize> = HashSet::new();
+        self.each(LOOKED_AT, |r| {
+            let Some(tex) = &r.shown else { return };
+            if !seen.insert(Arc::as_ptr(tex) as usize) {
+                return;
+            }
+            let how = match (&r.own, &r.loaded, r.kind) {
+                (Some(_), ..) => census::How::Own,
+                (None, Some(_), _) => census::How::Loaded,
+                (None, None, Kind::InPlace) => census::How::InPlace,
+                (None, None, Kind::Whole) => census::How::Whole,
+            };
+            all.add(tex.census(how));
+        });
+        let fro = {
+            let books = self.books();
+            for s in books.store.named.values().filter(|s| s.users == 0) {
+                if seen.insert(Arc::as_ptr(&s.tex) as usize) {
+                    all.add(s.tex.census(census::How::Kept));
+                }
+            }
+            books.store.fro.line()
+        };
+        all.line(&fro)
+    }
+
     pub(crate) fn line(&self) -> String {
+        let counted = if census::on() { self.census() } else { String::new() };
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let measure = crate::system::ahead_measure();
@@ -2567,6 +2724,11 @@ impl Files {
         let host_errors = n(&c.host_errors);
         let odd: Vec<String> = lock(&self.odd).iter().map(|(k, n)| format!("{k} ({n})")).collect();
         let shown = n(&c.shown).max(1);
+        // (At the line's end, and only where there is something to say: those who read the line by its words find them where they were.)
+        let from_finer = match n(&c.from_finer) {
+            0 => String::new(),
+            many => format!("; {many} coarser sets copied from finer ones on the card, and not read"),
+        };
         let measure_line = if measure {
             let ready = n(&c.asked_ready);
             format!(
@@ -2581,7 +2743,7 @@ impl Files {
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
              {} reads with {} MiB ({} failed), {} answered from the card ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
              {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
-             forgotten; {}{}; host {host}, restores {host_restores}, errors {host_errors}{measure_line}",
+             forgotten; {}{}; host {host}, restores {host_restores}, errors {host_errors}{measure_line}{from_finer}{counted}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -2662,7 +2824,7 @@ impl Files {
     }
 
     pub(super) fn wants_reads(&self, handle: u64) -> bool {
-        self.books().get(handle).and_then(|r| r.changes.back()).is_none_or(|c| c.issued || (!c.found && c.host.is_none()))
+        self.books().get(handle).and_then(|r| r.changes.back()).is_none_or(|c| c.issued || (!c.found && c.host.is_none() && c.from.is_none()))
     }
 
     pub(super) fn not_read(&self, bytes: u64) {
@@ -2676,7 +2838,7 @@ impl Files {
         let at = block.at;
         let change = {
             let mut books = self.books();
-            let open = books.get(handle).and_then(|r| r.changes.back_mut()).filter(|c| !c.issued && !c.found && c.host.is_none());
+            let open = books.get(handle).and_then(|r| r.changes.back_mut()).filter(|c| !c.issued && !c.found && c.host.is_none() && c.from.is_none());
             open.map(|c| {
                 c.open += 1;
                 c.id
@@ -2891,6 +3053,32 @@ mod kept_by_room_tests {
         assert_eq!(kept_fitting(16 << 30, 8 << 30, 0), KEPT_CAP_LARGE);
         assert_eq!(kept_fitting(16 << 30, 15 << 30, 0), KEPT_CAP_TRIM);
         assert_eq!(apply_kept_by_room(0, 0, 0, 999 * MIB), 999 * MIB);
+    }
+
+    /// Off, the kept stand in the order they were let go in. On, one that came back stands later, the more so the oftener it did, and no two places are one.
+    #[test]
+    fn what_came_back_stands_later_among_the_kept() {
+        assert_eq!([kept_place(1, 0, false), kept_place(77, 3, false)], [1, 77]);
+        assert!(kept_place(1, 0, true) < kept_place(2, 0, true) && kept_place((1 << 24) - 1, 0, true) < kept_place(1 << 24, 0, true));
+        assert!(kept_place(1, 1, true) > kept_place(BACK_LATER, 0, true) && kept_place(1, 1, true) < kept_place(BACK_LATER + 2, 0, true));
+        assert!(kept_place(1, 2, true) > kept_place(1, 1, true) && kept_place(1, 200, true) == kept_place(1, BACK_MOST, true));
+        let mut places = std::collections::HashSet::new();
+        for times in (1..30_000u64).chain((1 << 24) - 30_000..(1 << 24) + 30_000) {
+            for back in 0..=BACK_MOST {
+                assert!(places.insert(kept_place(times, back, true)), "{times} {back}");
+            }
+        }
+    }
+
+    /// Only a set the other texture has every level of, in every slice, is copied from it: whoever is answered so reads nothing.
+    #[test]
+    fn only_a_set_that_is_all_there_is_copied_from_the_card() {
+        assert!(copies_whole(2, 9, 6, |_, _| true));
+        assert!(copies_whole(8, 9, 1, |level, slice| (level, slice) == (8, 0)), "the last level alone");
+        assert!(!copies_whole(2, 9, 6, |level, slice| (level, slice) != (8, 5)), "one level of one slice is missing");
+        assert!(!copies_whole(2, 9, 6, |level, _| level > 2), "its first level is missing");
+        assert!(!copies_whole(9, 9, 1, |_, _| true), "no level to copy");
+        assert!(!copies_whole(0, 9, 0, |_, _| true), "no slice");
     }
 }
 

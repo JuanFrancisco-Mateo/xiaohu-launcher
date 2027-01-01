@@ -25,7 +25,8 @@ fn named(build: Option<&'static str>) -> &'static str {
 
 /// A line of the log's head: what it is about, and what there is to know. (Lines without a time are the head's.)
 fn head(about: &str, text: &str) {
-    eprintln!("{}", line(about, text));
+    // (Never `eprintln!`: it ends the game where whoever started it has closed the pipe.)
+    xiaohu_native_core::aloud::err(format_args!("{}", line(about, text)));
 }
 
 fn line(about: &str, text: &str) -> String {
@@ -121,6 +122,18 @@ fn in_use([used, room, beside]: [u64; 3]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 1 Jan 2027: the game did not come back from "Tune my PC", as a line of this file went into a pipe whose other end was closed.
+    #[test]
+    fn nothing_here_ends_the_game_by_printing() {
+        for (file, text) in [("session.rs", include_str!("session.rs")), ("start.rs", include_str!("start.rs")), ("tools.rs", include_str!("panels/f1/tools.rs"))] {
+            let code = text.lines().map(str::trim).filter(|line| !line.starts_with("//"));
+            // (Put together here, or this line would be one of them.)
+            let prints = ["print", "println"].map(|name| format!("{name}!("));
+            let found: Vec<&str> = code.filter(|line| prints.iter().any(|print| line.contains(print.as_str()))).collect();
+            assert!(found.is_empty(), "{file}: {found:?} (xiaohu_native_core::aloud says it and ends nothing)");
+        }
+    }
 
     #[test]
     fn a_build_has_the_name_it_was_given() {

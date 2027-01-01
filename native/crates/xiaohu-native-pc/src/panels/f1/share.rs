@@ -80,6 +80,18 @@ const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 1 << 20;
 
 const HEADER: &str = "xiaohu-native-settings";
+
+/// A profile or an export of before 4.3.1 has Reflex on because it was so by itself then. It turns it on no more: the row stays as the player has it.
+pub(super) fn without_old_reflex(text: &str, lines: &mut Vec<Line>) {
+    if !text.contains(REFLEX_SINCE.trim_end()) {
+        lines.retain(|line| !(line.section == SETTINGS_SECTION && line.key == "reflex" && !line.value.eq_ignore_ascii_case("off")));
+        // (Nor does the Off that "Reflex timing" had by itself then say anything.)
+        lines.retain(|line| !(line.section == MENU_SECTION && line.key == "reflex_own_lead"));
+    }
+}
+
+/// In the head of what is written since 4.3.1, which turned Reflex off once: what such a file says of it was chosen since then.
+pub(super) const REFLEX_SINCE: &str = "; Reflex in it was chosen with 4.3.1 or later (reflex_off_once).\n";
 /// In the header since 4.2.3: the file knows that [`ON_SINCE`] may be on by themselves.
 const KNOWS: &str = "on_by_themselves";
 /// A file from before, a profile too, has an Off for each of these whether the player chose it or never touched the row: that Off says nothing ([`parse`]).
@@ -184,8 +196,10 @@ pub(super) fn render(entries: &[Entry]) -> String {
         "; Xiaohu Native settings export (F10 menu). Share this file and import it with\n\
          ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
-         ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
+         ; memory budgets. Unknown keys are ignored and invalid values skipped.\n",
     );
+    out.push_str(REFLEX_SINCE);
+    out.push('\n');
     out.push_str(&format!("[{HEADER}]\nformat = {FORMAT}\nversion = {VERSION}\n{KNOWS} = 1\n"));
     for section in [SETTINGS_SECTION, MENU_SECTION, CONTROLS_SECTION, CONTROLLER_SECTION] {
         let mut any = false;
@@ -590,7 +604,9 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
             return Err("the file is too large to be a settings file".to_owned());
         }
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let lines = parse(&mouse::decode_controls(&bytes))?;
+        let text = mouse::decode_controls(&bytes);
+        let mut lines = parse(&text)?;
+        without_old_reflex(&text, &mut lines);
         let plan = plan(&lines);
         let only = CONTROLS_ONLY.swap(false, std::sync::atomic::Ordering::Relaxed);
         Ok(apply(s, if only { plan.bindings_only() } else { plan }))

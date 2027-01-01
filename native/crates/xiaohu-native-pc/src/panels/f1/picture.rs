@@ -480,6 +480,11 @@ pub(super) fn live(key: &str) -> bool {
 /// The name a start row's value is shown by: for the GPU row's cards, the
 /// card's name (`crate::panels::f1::base::gpu::adapter::cards`), else the value's own.
 pub(super) fn value_name(key: &str, value: &str, name: &'static str) -> String {
+    // (It is on though nobody chose, so the row says that it is.)
+    if key == super::base::extra_fps::ROW && super::base::begin::by_itself(key) && value == super::base::begin::value_by_itself(key) {
+        let name = crate::panels::f1::base::core::i18n::text(name);
+        return crate::panels::f1::base::core::i18n::format("look.extra_fps.default", &[&name]);
+    }
     if key == "adapter"
         && let Some(n) = value.strip_prefix('#').and_then(|n| n.parse::<usize>().ok())
     {

@@ -3,7 +3,7 @@ use super::super::careful::{self, Part};
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Place, Program as Step, SMALL_HEAD, TOP, Waits};
 use super::super::records;
 use super::*;
-use crate::engine::parts::{RAY_BUILDS_FAST, RAY_LENGTHS_KEPT};
+use crate::engine::parts::{RAY_BUILDS_FAST, RAY_FAR_BEAT, RAY_LENGTHS_KEPT};
 use crate::system::pieces;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
@@ -551,6 +551,10 @@ impl Recorder {
         if address == 0 || len == 0 {
             return (0, 0);
         }
+        // (Vertices that rest come back as for a draw. Without this they would be copied for now, below, for every build again, and never come back.)
+        if space.rests.reached(address, len) {
+            super::super::buffers::wakes(space, address, len);
+        }
         if (!space.backed(address, len) || space.is_copy(address, len)) && (pieces::around(address as usize).is_none() || space.is_window_backed(address)) {
             // (Streamed memory, or crossing past card-backed window granules: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now).)
             if let Err(why) = space.copy_for_now(address, len) {
@@ -628,6 +632,10 @@ impl Recorder {
                     && all.may_be_updated(top, b.flags, job.of.wanted())
                     && (top || all.source_submitted(job.to, self.number))
             });
+        // (Far away: every second or third time. What is there is whole and is what its kept triangles are of.)
+        if !top && again && RAY_FAR_BEAT.on() && all.rests(job.to) {
+            return Ok(());
+        }
         // Skip `GetRaytracingAccelerationStructurePrebuildInfo` on identical bottom-level `PERFORM_UPDATE` refits when enabled:
         // for `!top`, `before.sum == sum` guarantees geometry count, flags, formats, and vertex/index counts match.
         let cache_on = all.refit_cache();
@@ -650,6 +658,14 @@ impl Recorder {
         };
         if top && job.of.count != 0 && instances == 0 {
             return Err("a structure whose instances are nowhere".into());
+        }
+        if top && RAY_FAR_BEAT.on() && let Some((first, many)) = all.far_window(job.of.count) {
+            let mut these = [[0u32; 16]; rays::FAR_PIECE];
+            let from = r.space.title_address(job.of.at + 64 * u64::from(first));
+            // SAFETY: our own words, as many as are asked for; the engine is through with the descriptions.
+            if unsafe { r.space.read(from, these.as_mut_ptr().cast(), 64 * many as u64) } {
+                all.far_seen(job.of.count, &these[..many]);
+            }
         }
         // (From the first update on and not from the build: what is not all there yet when a structure is built is looked at once more. The switch is asked
         // only where there is something to keep, and costs nothing where it is off.)
@@ -712,6 +728,9 @@ impl Recorder {
         let place = all.built_with(job.to, is, kept, top.then_some((self.number, job.of.count)));
         if !top && !again {
             all.built_on(job.to, self.number);
+            if RAY_FAR_BEAT.is_in_place() {
+                all.far_anew(job.to);
+            }
         }
         if keeps_lengths {
             if let Some(now) = lengths.changed() {
