@@ -351,7 +351,8 @@ pub(crate) static PUDDLE_REST: Part = Part::new("puddle_rest", "XIAOHU_NATIVE_PC
 /// The light caches have their turns in the frames in which the gathering of the light around (and the fog, where it rests) has none, whenever each of them
 /// last had to run ([`super::beats`]). No less work, but more even frames. Not by itself until a run has shown that.
 pub(crate) static BEATS_APART: Part = Part::new("beats_apart", "XIAOHU_NATIVE_PC_BEATS_APART", When::Never);
-/// The sun's shadows near the eye have sharper edges ([`super::shadow_sharpness`]). It is seen, so never by itself.
+/// The sun's shadows near the eye have sharper edges ([`super::shadow_sharpness`]). It is seen, so never by itself; Crisp shadows, on by itself since
+/// 2 Jan 2027, turns it on at 30 (`crisp_shadows::wants_shadow_sharpness`).
 pub(crate) static SHADOW_SHARPNESS: Part = Part::new("shadow_sharpness", "XIAOHU_NATIVE_SHADOW_SHARPNESS", When::Never);
 /// Sun maps wider than High's 2048 points keep High's depth bias, against rings of shadow in low sun ([`super::sun_bias`]). It is seen, so never by itself.
 /// (Not among those that take turns: the title works the bias out when settings are applied, not in every frame.)

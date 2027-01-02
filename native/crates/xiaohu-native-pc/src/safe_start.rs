@@ -48,6 +48,7 @@ const WITHOUT: &[(&str, &str)] = &[
     ("XIAOHU_NATIVE_RAYLESS_LIGHT", "0"),
     ("XIAOHU_NATIVE_PC_FILES_HEAP_MEND", "0"),
     (crate::render::reflex::TIMING, "0"),
+    ("XIAOHU_NATIVE_CRISP_SHADOWS", "0"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
