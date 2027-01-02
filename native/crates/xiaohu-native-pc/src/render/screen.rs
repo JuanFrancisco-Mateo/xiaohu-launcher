@@ -128,6 +128,32 @@ fn keeps_black() -> bool {
     })
 }
 
+/// `XIAOHU_NATIVE_DEBAND=0` turns it off; on by itself. The present nudges each pixel of the picture by less than half a step of the output's
+/// colours, the same in every frame, so 8- and 10-bit output does not band across skies and gradients (`shaders/screen.hlsl`).
+fn debands() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "XIAOHU_NATIVE_DEBAND";
+        let on = xiaohu_native_core::switch::default_on(NAME);
+        if on {
+            tracing::info!("the present: static per-pixel dither keeps 8- and 10-bit output from banding ({NAME}=0 turns it off)");
+        }
+        on
+    })
+}
+
+/// One step of the target's colours for [`debands`]: 8 or 10 bits; 0: none (the switch is off, or a target of full floats, which does not band).
+fn dither_step(format: DXGI_FORMAT, on: bool) -> f32 {
+    if !on {
+        return 0.0;
+    }
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => 1.0 / 255.0,
+        DXGI_FORMAT_R10G10B10A2_UNORM => 1.0 / 1023.0,
+        _ => 0.0,
+    }
+}
+
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
 #[repr(C)]
 pub(crate) struct Plane {
@@ -1690,6 +1716,8 @@ struct Pass {
     grade: bool,
     /// See [`ui_crisp`]. (Before the first draw: 4-tap UI downsample and linear HDR UI blend.)
     crisp: bool,
+    /// See [`debands`].
+    deband: bool,
 }
 
 /// `numbers` at `b0`, a buffer at `t0`, and the views of the heap; `seen`: by which programs.
@@ -1781,7 +1809,7 @@ impl Pass {
             let grade = grades_picture();
             let crisp = !grade && ui_crisp();
             Ok(Pass {
-                signature: signature(device, if grade { 23 } else { 19 }, D3D12_SHADER_VISIBILITY_PIXEL)?,
+                signature: signature(device, if grade { 24 } else { 20 }, D3D12_SHADER_VISIBILITY_PIXEL)?,
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
                 made: Vec::new(),
                 moved: None,
@@ -1791,6 +1819,7 @@ impl Pass {
                 black: !grade && !crisp && keeps_black(),
                 grade,
                 crisp,
+                deband: debands(),
             })
         }
     }
@@ -1938,17 +1967,18 @@ impl Pass {
             let times = wanted.times() * if bright && laid.under.bright { hdr::times() } else { 1.0 };
             let lift = if laid.white > 0.0 && !super::laid::lift_in_hdr() { 0.0f32 } else { wanted.lift }.to_bits();
             let grade_words = super::laid::grade().map(f32::to_bits);
+            let dither = dither_step(format, self.deband).to_bits();
             #[rustfmt::skip]
             let constants = [
                 slot, slot + 1, what, laid.white.to_bits(),
                 width, height, times.to_bits(), fit,
                 radar, edge, left, top,
                 by.to_bits(), beside.to_bits(), lift, sharp.to_bits(),
-                red, green, blue,
+                red, green, blue, dither,
             ];
-            let mut graded_constants = [0u32; 23];
-            graded_constants[..19].copy_from_slice(&constants);
-            graded_constants[19..].copy_from_slice(&grade_words);
+            let mut graded_constants = [0u32; 24];
+            graded_constants[..20].copy_from_slice(&constants);
+            graded_constants[20..].copy_from_slice(&grade_words);
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             let whole = D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() };

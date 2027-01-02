@@ -17,8 +17,8 @@ const PIECE_CORNER: &[u8] = include_bytes!("../../shaders/screen_piece_corner.dx
 const PIECE_TEXEL: &[u8] = include_bytes!("../../shaders/screen_piece_texel.dxil");
 
 /// The numbers of the ordinary draw, the way back, and the size of the interface.
-const NUMBERS: usize = 22;
-const NUMBERS_GRADED: usize = 26;
+const NUMBERS: usize = 23;
+const NUMBERS_GRADED: usize = 27;
 
 /// The pieces of an interface that moved, for a picture between two.
 #[derive(Clone, Copy)]
@@ -63,17 +63,17 @@ impl MovedPass {
         &self,
         list: &ID3D12GraphicsCommandList7,
         [picture, pieces]: &[ID3D12PipelineState; 2],
-        numbers: &[u32; 19],
+        numbers: &[u32; 20],
         grade: Option<[u32; 4]>,
         own: [u32; 2],
         canvas: Canvas,
         moved: Moved,
     ) {
         let mut all = [0u32; NUMBERS_GRADED];
-        all[..19].copy_from_slice(numbers);
-        all[19..22].copy_from_slice(&[moved.way_back, own[0] as f32, own[1] as f32].map(f32::to_bits));
+        all[..20].copy_from_slice(numbers);
+        all[20..23].copy_from_slice(&[moved.way_back, own[0] as f32, own[1] as f32].map(f32::to_bits));
         let count = if let Some(g) = grade {
-            all[22..26].copy_from_slice(&g);
+            all[23..27].copy_from_slice(&g);
             NUMBERS_GRADED as u32
         } else {
             NUMBERS as u32

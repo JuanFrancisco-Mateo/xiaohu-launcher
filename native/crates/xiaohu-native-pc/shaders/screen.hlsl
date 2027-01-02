@@ -48,6 +48,9 @@ cbuffer C : register(b0) {
 #endif
     // What its red, green and blue are multiplied by besides, for how warm it is (`Wanted::tint`); 1 each: they stay as they are.
     float3 tint;
+    // One step of the output's colours (8 or 10 bits), for the dither that keeps them from banding (`XIAOHU_NATIVE_DEBAND` in
+    // src/render/screen.rs); 0: no dither.
+    float dither;
 #ifdef MOVED
     // How much of the way from the interface's own picture back to the one before, and the interface's size in texels.
     float way_back;
@@ -285,6 +288,25 @@ float3 graded(float3 c, bool bright) {
 }
 #endif
 
+// A hash of a whole number: a different one for each of them, spread out.
+uint scrambled(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+// Triangular noise in (-1, 1) at a place of the screen: the difference of two hashes of it, so it is the same in every frame (it does not
+// flicker) and its mean is 0.
+float triangular(float2 at) {
+    uint x = uint(at.x), y = uint(at.y);
+    uint a = scrambled(x + scrambled(y));
+    uint b = scrambled(y + scrambled(x + 0x9e3779b9u));
+    return (float(a >> 8) - float(b >> 8)) * (1.0 / 16777216.0);
+}
+
 float4 texel(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy - origin;
     if (any(at < 0.0) || any(at >= size))
@@ -314,6 +336,9 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
 #ifdef GRADE
     c.rgb = graded(c.rgb, white > 0.0);
 #endif
+    // (Less than half a step either way, so a colour already on a step stays on it; the interface over it is laid after, untouched.)
+    if (dither > 0.0)
+        c.rgb += dither * 0.5 * triangular(at);
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];
         // (Two pixels of the black are under the interface's edge.)

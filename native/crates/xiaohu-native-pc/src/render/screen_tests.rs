@@ -838,7 +838,8 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
     };
     // 100 nits are 0.50808 of the scale, in every colour.
     let shot = drawn(100.0, &under, true, Some(&over));
-    assert_eq!(ten(at(&shot, 0, 0)), [520; 3], "white");
+    // (±1: the present's dither, on by itself.)
+    assert!(near(ten(at(&shot, 0, 0)), [520; 3], 1), "white: {:?}", ten(at(&shot, 0, 0)));
     // Seen as an ordinary screen shows it, the interface has its own colours again, and the picture is as it was where nothing covers it.
     let seen = plain_up_to(&shot, 1.0).unwrap();
     for (x, c) in colours.iter().enumerate().take(4) {
@@ -864,7 +865,7 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
     assert!(near(ten(at(&shot, 4, 2)), want, 2), "{:?} for {want:?}", ten(at(&shot, 4, 2)));
     // A picture that is not made for such a screen (its menus while it starts) is brought there as well.
     let shot = drawn(100.0, &over, false, None);
-    assert_eq!(ten(at(&shot, 0, 0)), [520; 3]);
+    assert!(near(ten(at(&shot, 0, 0)), [520; 3], 1), "{:?}", ten(at(&shot, 0, 0)));
     // And on an ordinary screen nothing is done to anything.
     let shot = drawn(0.0, &under, false, None);
     assert_eq!(at(&shot, 7, 3), scene(7, 3));
@@ -1281,6 +1282,20 @@ fn a_bright_picture_keeps_what_is_above_white() {
     assert!((brightest(&shot(3_400)) - 4.0).abs() < 0.1, "{}", brightest(&shot(3_400)));
     assert_eq!(brightest(&shot(1)), 1.0);
     assert_eq!(brightest(&Shot { white: 0.0, ..shot(3_400) }), 1.0);
+}
+
+/// The present nudges 8- and 10-bit output by less than half a step by itself (`XIAOHU_NATIVE_DEBAND=0` turns it off), and leaves targets of full
+/// floats alone.
+#[test]
+fn the_present_dithers_its_output_by_default_and_can_be_turned_off() {
+    if std::env::var_os("XIAOHU_NATIVE_DEBAND").is_none() {
+        assert!(debands());
+    }
+    assert_eq!(dither_step(DXGI_FORMAT_R8G8B8A8_UNORM, true), 1.0 / 255.0);
+    assert_eq!(dither_step(DXGI_FORMAT_B8G8R8A8_UNORM, true), 1.0 / 255.0);
+    assert_eq!(dither_step(DXGI_FORMAT_R10G10B10A2_UNORM, true), 1.0 / 1023.0);
+    assert_eq!(dither_step(DXGI_FORMAT_R8G8B8A8_UNORM, false), 0.0);
+    assert_eq!(dither_step(DXGI_FORMAT_R16G16B16A16_FLOAT, true), 0.0);
 }
 
 #[test]
