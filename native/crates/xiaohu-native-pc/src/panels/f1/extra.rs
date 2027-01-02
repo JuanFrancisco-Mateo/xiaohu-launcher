@@ -256,6 +256,7 @@ const PICTURE_PRESETS: &[(&str, &str)] = &[
     ("veryhigh", "look.start.picture_preset.veryhigh"),
     ("max", "look.start.picture_preset.max"),
     ("pro", "look.start.picture_preset.pro"),
+    ("photo", "look.start.picture_preset.photo"),
 ];
 
 /// Xiaohu Native's TEXTURE LOD BIAS values (`crate::panels::f1::base::gpu::mip_bias`): off (the

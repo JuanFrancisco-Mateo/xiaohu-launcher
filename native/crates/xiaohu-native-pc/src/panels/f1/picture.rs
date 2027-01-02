@@ -40,6 +40,8 @@ const PRESETS: &[(&str, Preset)] = &[
     ("max", Preset { series_s: false, x_res: "4k", s_res: "720", dlss: "dlaa", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "4", textures: "" }),
     // (Its resolution and DLSS mode go by the card and the screen: `like_a_pro`.)
     (PRO, Preset { series_s: false, x_res: "1440", s_res: "720", dlss: "quality", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "medium" }),
+    // (`Max`'s picture and the title's own quality rows on top: `photo_by_memory`.)
+    (PHOTO, Preset { series_s: false, x_res: "4k", s_res: "720", dlss: "dlaa", rt: "hardware", ambient: "0.8", specular: "1", air: "1", painted: "", textures: "" }),
 ];
 
 /// Off by itself (`settings::Opt::unblurred`), and by every preset, as depth of field is.
@@ -49,6 +51,36 @@ const MOTION_BLUR: &str = "motion_blur";
 /// where the card has the time and the memory for them, fewer where it has not. That console's ray-traced shadows of the sun are left out: the rows for
 /// them are the first that go back after a lost card (`render::crash`). The frame rate, generated pictures and Ray Reconstruction stay as they are.
 const PRO: &str = "pro";
+
+/// The best picture of the row: everything [`PRO`] asks for and, on top, the title's own quality rows, sharper textures, a negative LOD bias, NIS sharpening
+/// and 16x filtering. Each card takes the part of it that fits its memory ([`photo_by_memory`]).
+const PHOTO: &str = "photo";
+
+/// What [`PHOTO`] sets on every card: asks for no rays and no memory of its own. (Not `shadow_soft_shadows`: "Crisp shadows" holds it at low.)
+const PHOTO_ALWAYS: [Set; 5] = [
+    Set::Opt("sharper_textures", "on"),
+    Set::Start("XIAOHU_NATIVE_MIP_BIAS", "-0.5"),
+    Set::Opt("upscaler_sharpening", "0.5"),
+    Set::Start("XIAOHU_NATIVE_SHARPENER", "nis"),
+    Set::Start("XIAOHU_NATIVE_ANISO", "16"),
+];
+/// The title's own rows of quality that [`PHOTO`] raises at every level: at the top of the range from 10 GB on, one step less below.
+const PHOTO_ROWS: [&str; 4] = ["tree_quality", "imposter_quality", "timecycle_quality", "particle_quality"];
+/// The same from 7 GB on: the volume, the water, the surfaces and what is drawn into them.
+const PHOTO_FROM_7_GB: [&str; 12] = [
+    "volumetrics_raymarch_quality",
+    "volumetrics_lighting_quality",
+    "water_lighting_quality",
+    "water_tessellation_quality",
+    "water_simulation_quality",
+    "subsurface_scatter_quality",
+    "tessellation",
+    "decal_quality",
+    "deepsurface_quality",
+    "pom_quality",
+    "fur_display_quality",
+    "hair_simulation_quality",
+];
 
 /// What [`PRO`] raises above Series X's own, where rays are on: that console has its light at medium and its reflections at low. (Not at ultra: nobody has
 /// measured that, and light at ultra is said to turn fog outside white.)
@@ -68,6 +100,42 @@ fn finer_than_series_x(sets: &mut Vec<Set>, most: f64) {
     }
     if rays && rig::is_near_a_pro(most) {
         sets.push(Set::Opt(STRUCTURES.0, STRUCTURES.1));
+    }
+}
+
+/// What [`PHOTO`] adds on top of its own picture, by the card's memory (`memory` 0: not known, which counts as the largest):
+/// - every card: sharpening and filtering, and the title's tree, imposter, time-of-day and particle rows at high (ultra from 10 GB on);
+/// - from 7 GB: "Crisp shadows" and the title's volume, water, subsurface, tessellation, decal, POM, fur and hair rows, water reflections at their largest;
+/// - from 10 GB: "More detail far away";
+/// - where rays are on (the row kept them: `too_small_for_rays` and a Radeon take them away before this): light and reflections at high, the ray-traced local
+///   shadows at high, and the structures at high (ultra from 20 GB on). The sun's ray-traced shadows are left as the player has them: above Low they take
+///   the near shadows away from the maps (2048, traced) and leaves read softer than on the 3072 maps.
+/// (Light and reflections not at ultra: `FINER` says why. Rays that the card does not have are not turned on here: another row does that.)
+fn photo_by_memory(sets: &mut Vec<Set>, memory: u64) {
+    let at_least = |cut: u64| memory == 0 || memory >= cut;
+    let quality = if at_least(CARD_10_GB) { "ultra" } else { "high" };
+    sets.extend(PHOTO_ALWAYS);
+    sets.extend(PHOTO_ROWS.map(|key| Set::Opt(key, quality)));
+    if !at_least(CARD_7_GB) {
+        return;
+    }
+    sets.extend(PHOTO_FROM_7_GB.map(|key| Set::Opt(key, quality)));
+    sets.extend([
+        Set::Start("XIAOHU_NATIVE_CRISP_SHADOWS", "1"),
+        Set::Opt("volumetrics_raymarch_resolution_unclamped", "on"),
+        Set::Opt("water_reflection_res_x", "2048"),
+        Set::Opt("water_reflection_res_y", "1024"),
+        Set::Opt("water_reflection_ssr", "on"),
+    ]);
+    if at_least(CARD_10_GB) {
+        sets.push(Set::Start("XIAOHU_NATIVE_FAR_DETAIL", "1"));
+    }
+    if sets.contains(&Set::Start("XIAOHU_NATIVE_MENU_RT", "hardware")) {
+        sets.extend(FINER.map(|(key, text)| Set::Opt(key, text)));
+        sets.extend([
+            Set::Opt("rt_local_shadows", "high"),
+            Set::Opt(STRUCTURES.0, if at_least(CARD_20_GB) { STRUCTURES.1 } else { "high" }),
+        ]);
     }
 }
 
@@ -105,11 +173,18 @@ fn below_16gb(memory: u64) -> bool {
     memory > 0 && memory < CARD_16_GB
 }
 
+/// (A card of 20 GB shows a little less.)
+const CARD_20_GB: u64 = 19 << 30;
+
+/// (A card of 10 GB shows a little less.) The same cut as `engine::crisp_shadows`' ten-gigabyte floor and `whole_textures_by_memory`'s.
+const CARD_10_GB: u64 = 19 << 29;
+
+/// Under this a card takes none of [`PHOTO`]'s rows that cost memory: `engine::crisp_shadows`' own floor, under 7 GB.
+const CARD_7_GB: u64 = 6_800 << 20;
+
 /// All of 4K's pixels are too many for a card of 16 GB, which gets DLSS Quality for them (an RTX 5080 took 43 ms a frame and needed up to 14.5 of its 15 GB).
 /// From 20 GB on, where the memory is not known, and in a smaller picture the preset's own mode stays.
 fn four_k_by_memory(sets: &mut [Set], memory: u64) {
-    // (A card of 20 GB shows a little less.)
-    const CARD_20_GB: u64 = 19 << 30;
     let pixels = |size: &str| size.split_once('x').and_then(|(w, h)| Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?));
     let four_k = sets.iter().any(|set| matches!(*set, Set::Opt("resolution", size) if pixels(size) >= Some(3840 * 2160)));
     if !four_k || !(1..CARD_20_GB).contains(&memory) {
@@ -128,8 +203,6 @@ fn quality_for_native(sets: &mut [Set]) {
 
 /// Series X at 2560x1440 with Quality and whole textures needs 7 GB without rays and 8 with them, so from 10 GB on no preset takes a level away there.
 fn whole_textures_by_memory(sets: &mut [Set], memory: u64) {
-    // (A card of 10 GB shows a little less.)
-    const CARD_10_GB: u64 = 19 << 29;
     if memory < CARD_10_GB || !sets.contains(&Set::Console(false)) {
         return;
     }
@@ -208,6 +281,9 @@ impl Preset {
         }
         if let Some(most) = most {
             finer_than_series_x(&mut sets, most);
+        }
+        if name == PHOTO {
+            photo_by_memory(&mut sets, memory);
         }
         sets
     }
@@ -705,7 +781,7 @@ mod tests {
             let mut sets = preset.sets_for(None, false, true);
             let all = sets.len();
             sets.retain(leaves_rays_alone);
-            assert_eq!(all - sets.len(), usize::from(["veryhigh", "max", PRO].contains(name)), "{name}");
+            assert_eq!(all - sets.len(), usize::from(["veryhigh", "max", PRO, PHOTO].contains(name)), "{name}");
         }
     }
 
@@ -743,5 +819,97 @@ mod tests {
         assert_eq!(resolution_of("medium", Some((2560, 1600)), false), "1920x1200");
         assert_eq!(resolution_of("high", Some((2560, 1600)), false), "2560x1600");
         assert_eq!(resolution_of("max", Some((3840, 2400)), false), "3840x2400");
+    }
+
+    /// The sets of [`PHOTO`] for a card of `mib` MiB, as [`Preset::sets`] builds them (no screen).
+    fn photo_sets(mib: u64) -> Vec<Set> {
+        let memory = mib << 20;
+        let mut sets = PRESETS.iter().find(|(n, _)| *n == PHOTO).unwrap().1.sets_for(None, false, below_16gb(memory));
+        if too_small_for_rays(memory) {
+            sets.retain(leaves_rays_alone);
+        }
+        photo_by_memory(&mut sets, memory);
+        sets
+    }
+
+    #[test]
+    fn photo_stacks_the_picture_and_gives_up_what_the_card_cannot_pay_for() {
+        let opt = |sets: &[Set], key: &str| sets.iter().find_map(|set| match *set { Set::Opt(k, text) if k == key => Some(text), _ => None });
+        let start = |sets: &[Set], var: &str| sets.iter().find_map(|set| match *set { Set::Start(v, value) if v == var => Some(value), _ => None });
+        // 24 GB: all of it, the structures at ultra.
+        let big = photo_sets(24_564);
+        for (key, text) in [
+            ("sharper_textures", "on"),
+            ("upscaler_sharpening", "0.5"),
+            ("volumetrics_raymarch_resolution_unclamped", "on"),
+            ("water_reflection_res_x", "2048"),
+            ("water_reflection_res_y", "1024"),
+            ("water_reflection_ssr", "on"),
+            ("global_illumination_quality", "high"),
+            ("reflection_quality", "high"),
+            ("rt_local_shadows", "high"),
+            ("bvh_quality", "ultra"),
+        ] {
+            assert_eq!(opt(&big, key), Some(text), "24 GB: {key}");
+        }
+        assert_eq!(opt(&big, "rt_directional_shadows"), None, "the sun's shadows stay on the sharp maps");
+        for key in PHOTO_ROWS.into_iter().chain(PHOTO_FROM_7_GB) {
+            assert_eq!(opt(&big, key), Some("ultra"), "24 GB: {key}");
+        }
+        for (var, value) in [
+            ("XIAOHU_NATIVE_MIP_BIAS", "-0.5"),
+            ("XIAOHU_NATIVE_SHARPENER", "nis"),
+            ("XIAOHU_NATIVE_ANISO", "16"),
+            ("XIAOHU_NATIVE_CRISP_SHADOWS", "1"),
+            ("XIAOHU_NATIVE_FAR_DETAIL", "1"),
+            ("XIAOHU_NATIVE_MENU_RT", "hardware"),
+        ] {
+            assert_eq!(start(&big, var), Some(value), "24 GB: {var}");
+        }
+        // 12 GB: the same, but the structures at high (ultra is the 20 GB cut).
+        let twelve = photo_sets(12_282);
+        assert_eq!(opt(&twelve, "bvh_quality"), Some("high"));
+        assert_eq!((opt(&twelve, "global_illumination_quality"), opt(&twelve, "reflection_quality")), (Some("high"), Some("high")));
+        assert_eq!((start(&twelve, "XIAOHU_NATIVE_CRISP_SHADOWS"), opt(&twelve, "water_simulation_quality")), (Some("1"), Some("ultra")));
+        // 8 GB: no rays at all, the title's rows a step less, crisp shadows and the volume still there.
+        let eight = photo_sets(8_188);
+        for key in ["global_illumination_quality", "reflection_quality", "bvh_quality", "rt_local_shadows", "rt_directional_shadows"] {
+            assert_eq!(opt(&eight, key), None, "8 GB: {key}");
+        }
+        assert_eq!(start(&eight, "XIAOHU_NATIVE_MENU_RT"), None);
+        assert_eq!(start(&eight, "XIAOHU_NATIVE_CRISP_SHADOWS"), Some("1"));
+        assert_eq!(start(&eight, "XIAOHU_NATIVE_FAR_DETAIL"), None);
+        for key in PHOTO_ROWS.into_iter().chain(PHOTO_FROM_7_GB) {
+            assert_eq!(opt(&eight, key), Some("high"), "8 GB: {key}");
+        }
+        assert_eq!((opt(&eight, "volumetrics_raymarch_resolution_unclamped"), opt(&eight, "water_reflection_res_x")), (Some("on"), Some("2048")));
+        // 6 GB: only what costs neither rays nor memory.
+        let six = photo_sets(6_144);
+        for key in ["volumetrics_raymarch_quality", "water_simulation_quality", "tessellation", "pom_quality", "fur_display_quality"] {
+            assert_eq!(opt(&six, key), None, "6 GB: {key}");
+        }
+        assert_eq!(start(&six, "XIAOHU_NATIVE_CRISP_SHADOWS"), None);
+        for (key, text) in [("sharper_textures", "on"), ("upscaler_sharpening", "0.5"), ("tree_quality", "high"), ("imposter_quality", "high"), ("timecycle_quality", "high"), ("particle_quality", "high")] {
+            assert_eq!(opt(&six, key), Some(text), "6 GB: {key}");
+        }
+        for (var, value) in [("XIAOHU_NATIVE_MIP_BIAS", "-0.5"), ("XIAOHU_NATIVE_SHARPENER", "nis"), ("XIAOHU_NATIVE_ANISO", "16")] {
+            assert_eq!(start(&six, var), Some(value), "6 GB: {var}");
+        }
+        // Not knowing the card counts as the largest.
+        assert_eq!(opt(&photo_sets(0), "bvh_quality"), Some("ultra"));
+        // Every row it names is one the menu has, with that text.
+        let rows = &super::super::base::settings::SETTINGS;
+        for mib in [24_564, 12_282, 8_188, 6_144] {
+            for set in photo_sets(mib) {
+                match set {
+                    Set::Opt(key, text) => {
+                        let def = rows.iter().find(|row| row.key == key).unwrap_or_else(|| panic!("{key} has no row"));
+                        assert!(super::super::parse(def, text).is_some(), "{mib}: {key} = {text}");
+                    }
+                    Set::Start(var, value) => assert!(start_of(var, value).is_some(), "{mib}: {var} = {value}"),
+                    Set::Console(_) => {}
+                }
+            }
+        }
     }
 }

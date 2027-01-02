@@ -226,7 +226,7 @@ static SIMPLER_HERE: AtomicBool = AtomicBool::new(false);
 /// Who chose the best picture, or more of what is far, does not get less of it without a word: `preset` is the menu's "Picture preset", `farther` whether a
 /// row or a switch for more detail far away is on.
 fn simpler_by_itself(preset: Option<&str>, farther: bool) -> bool {
-    !farther && !preset.is_some_and(|name| ["veryhigh", "max", "pro"].contains(&name.trim()))
+    !farther && !preset.is_some_and(|name| ["veryhigh", "max", "pro", "photo"].contains(&name.trim()))
 }
 
 /// Whether "Extra fps" is on where nobody chose: on every card, but not for who chose the best picture or more of what is far, as [`simpler_by_itself`] has it.
@@ -1107,7 +1107,7 @@ mod tests {
             assert!(simpler_by_itself(preset, false), "{preset:?}");
             assert!(!simpler_by_itself(preset, true), "{preset:?}");
         }
-        for preset in ["veryhigh", "max", "pro"] {
+        for preset in ["veryhigh", "max", "pro", "photo"] {
             assert!(!simpler_by_itself(Some(preset), false), "{preset}");
         }
         assert_eq!(["optimised", "faster_rays"].map(value_by_itself), ["2", "1"]);
