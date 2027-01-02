@@ -50,6 +50,24 @@ const MOTION_BLUR: &str = "motion_blur";
 /// them are the first that go back after a lost card (`render::crash`). The frame rate, generated pictures and Ray Reconstruction stay as they are.
 const PRO: &str = "pro";
 
+/// What "Max" and [`PRO`] add on top of their picture and that costs them no frames: the title's sharper textures, a negative texture LOD bias, the picture
+/// sharpened with NIS and the textures filtered at 16x. (None of them draws more of the world: the sharpening row says off saves only about 0.1 ms a frame.
+/// Sharper textures takes some more memory on the card.) Every other preset leaves these to the player.
+const CLEARER: [Set; 5] = [
+    Set::Opt("sharper_textures", "on"),
+    Set::Start("XIAOHU_NATIVE_MIP_BIAS", "-0.5"),
+    Set::Opt("upscaler_sharpening", "0.5"),
+    Set::Start("XIAOHU_NATIVE_SHARPENER", "nis"),
+    Set::Start("XIAOHU_NATIVE_ANISO", "16"),
+];
+
+/// [`CLEARER`] for the presets it is meant for (`name`), nothing for the rest.
+fn clearer(name: &str, sets: &mut Vec<Set>) {
+    if name == "max" || name == PRO {
+        sets.extend(CLEARER);
+    }
+}
+
 /// What [`PRO`] raises above Series X's own, where rays are on: that console has its light at medium and its reflections at low. (Not at ultra: nobody has
 /// measured that, and light at ultra is said to turn fog outside white.)
 const FINER: [(&str, &str); 2] = [("global_illumination_quality", "high"), ("reflection_quality", "high")];
@@ -190,6 +208,7 @@ impl Preset {
         let memory = crate::render::card_memory();
         let memory = if memory > 0 { memory } else { crate::render::card_memory_to_be() };
         let mut sets = self.sets_for(screen, small_card, below_16gb(memory));
+        clearer(name, &mut sets);
         let most = (name == PRO).then(|| rig::pixels_like_a_pro(&crate::render::card_name().unwrap_or_default(), memory));
         if let Some(most) = most {
             like_a_pro(&mut sets, screen, small_card, most);
@@ -676,13 +695,14 @@ mod tests {
         for (card, mib, radeon) in [("NVIDIA GeForce RTX 3080", 10_240, false), ("NVIDIA GeForce RTX 4060", 8_188, false), ("AMD Radeon RX 9070 XT", 16_304, true)] {
             assert_eq!(of(card, mib, radeon), (false, false, false), "{card}");
         }
-        // The rows and their steps are there. Shadows by rays, sharpening, the frame rate, generated pictures and Ray Reconstruction are the player's.
+        // The rows and their steps are there. Shadows by rays, the frame rate, generated pictures and Ray Reconstruction are the player's. (The sharpening comes
+        // from [`CLEARER`], which names `upscaler_sharpening` for "Max" and [`PRO`] alike, and is not of what is raised here.)
         let rows = &super::super::base::settings::SETTINGS;
         for (key, text) in FINER.into_iter().chain([STRUCTURES]) {
             assert!(rows.iter().any(|row| row.key == key && row.choices.iter().any(|c| c.text == text)), "{key} = {text}");
         }
         assert!(SHADOWS.into_iter().all(|key| rows.iter().any(|row| row.key == key)));
-        let theirs = ["rt_directional_shadows", "rt_local_shadows", "upscaler_sharpening", "frame_rate", "frame_generation"];
+        let theirs = ["rt_directional_shadows", "rt_local_shadows", "frame_rate", "frame_generation"];
         assert!(!FINER.iter().map(|(key, _)| *key).chain(SHADOWS).any(|key| theirs.contains(&key)));
     }
 
@@ -743,5 +763,36 @@ mod tests {
         assert_eq!(resolution_of("medium", Some((2560, 1600)), false), "1920x1200");
         assert_eq!(resolution_of("high", Some((2560, 1600)), false), "2560x1600");
         assert_eq!(resolution_of("max", Some((3840, 2400)), false), "3840x2400");
+    }
+
+    /// The sets of preset `name` as [`Preset::sets`] builds them but for the card and the screen (no screen, full card).
+    fn sets_of(name: &str) -> Vec<Set> {
+        let mut sets = PRESETS.iter().find(|(n, _)| *n == name).unwrap().1.sets_for(None, false, false);
+        clearer(name, &mut sets);
+        sets
+    }
+
+    #[test]
+    fn max_and_like_a_ps5_pro_add_the_clearer_picture_and_no_other_preset() {
+        for name in ["max", PRO] {
+            let sets = sets_of(name);
+            assert!(CLEARER.iter().all(|set| sets.contains(set)), "{name}");
+        }
+        // (The rest leave the sharpening and the filtering to the player, as they did.)
+        for (name, _) in PRESETS.iter().filter(|(n, _)| !["max", PRO].contains(n)) {
+            assert!(!sets_of(name).iter().any(|set| CLEARER.contains(set)), "{name}");
+        }
+        // Every row it names is one the menu has, with that text.
+        let rows = &super::super::base::settings::SETTINGS;
+        for set in CLEARER {
+            match set {
+                Set::Opt(key, text) => {
+                    let def = rows.iter().find(|row| row.key == key).unwrap_or_else(|| panic!("{key} has no row"));
+                    assert!(super::super::parse(def, text).is_some(), "{key} = {text}");
+                }
+                Set::Start(var, value) => assert!(start_of(var, value).is_some(), "{var} = {value}"),
+                Set::Console(_) => panic!("no console of its own: {set:?}"),
+            }
+        }
     }
 }
